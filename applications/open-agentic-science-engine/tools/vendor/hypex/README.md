@@ -20,13 +20,15 @@ Go module dependencies are fetched at build time via `go mod download`;
 `go.mod` and `go.sum` in each tool directory pin the exact dependency versions
 and checksums. Network access is already required during provisioning.
 
-The OASE patch level is `oase.3`: `hypothesis-explorer/tools/hypex/cmd/root.go`
+The OASE patch level is `oase.4`: `hypothesis-explorer/tools/hypex/cmd/root.go`
 makes the schema default resolve from the OASE tools installation while
-retaining the upstream source-tree fallback (`oase.2`), and
+retaining the upstream source-tree fallback (`oase.2`),
 `hypothesis-explorer/schemas/citation-manifest.schema.json` accepts optional
 `oase.citation-manifest.v1` fields and statuses alongside legacy manifests while
-preserving `additionalProperties: false` (`oase.3`). The OASE-installed `prox`
-launcher calls the upstream Click entry point directly because `prox.cli` is not
-an executable Python module.
+preserving `additionalProperties: false` (`oase.3`), and
+`hypothesis-explorer/tools/elo/cmd/pair.go` seeds unrated hypotheses at the
+default rating before Swiss pairing so a fresh run gets its first matches
+(`oase.4`). The OASE-installed `prox` launcher calls the upstream Click entry
+point directly because `prox.cli` is not an executable Python module.
 Literature tooling is intentionally not vendored: that capability is owned by
 the `oase` CLI and OASE's literature skills.
