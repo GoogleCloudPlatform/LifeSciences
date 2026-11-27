@@ -1,0 +1,672 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Scientist-to-Scientist collaboration models, SHA-256 attestations, and audit trail for oase.
+
+All records are stored as append-only NDJSON inside the shared `oase` campaign WebDAV
+workspace (`<program_slug>/program-state/*.ndjson` + `<program_slug>/wetlab-uploads/*`),
+so every scientist interacting through Gemini Agent, Antigravity, or Science Workbench shares the exact
+same tamper-evident record without needing direct admin access to the oase portal.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import uuid
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
+from typing import Any
+
+PEER_REVIEW_SCHEMA = "oase.peer-review.v1"
+COSIGN_GATE_SCHEMA = "oase.cosign-gate.v1"
+SCIENTIST_HANDOFF_SCHEMA = "oase.scientist-handoff.v1"
+SCIENTIST_NOTE_SCHEMA = "oase.scientist-note.v1"
+WETLAB_SUBMISSION_SCHEMA = "oase.wetlab-submission.v1"
+
+COLLAB_DAV_PATHS: dict[str, str] = {
+    "peer_reviews": "program-state/peer-reviews.ndjson",
+    "cosign_gates": "program-state/cosign-gates.ndjson",
+    "handoffs": "program-state/scientist-handoffs.ndjson",
+    "notes": "program-state/scientist-notes.ndjson",
+    "wetlab_submissions": "program-state/wetlab-submissions.ndjson",
+}
+
+VALID_REVIEW_TARGET_KINDS = ("work_order", "decision", "artifact")
+VALID_REVIEW_STANCES = ("COMMENT", "CONCUR", "REQUEST_CHANGES")
+VALID_COSIGN_ACTIONS = ("SIGN", "REQUEST_COSIGN", "DISSENT")
+VALID_HANDOFF_PRIORITIES = ("NORMAL", "URGENT")
+VALID_HANDOFF_STATUSES = ("OPEN", "ACKNOWLEDGED", "RESOLVED")
+
+_MENTION_RE = re.compile(r"@([A-Za-z0-9._+-]+(?:@[A-Za-z0-9.-]+)?)")
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _now_utc_iso() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _canonical_sha256(obj: Mapping[str, Any]) -> str:
+    clean = {k: v for k, v in obj.items() if k != "sha256"}
+    blob = json.dumps(
+        clean, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def normalize_scientist_principal(raw: Any) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if s.startswith("user:"):
+        return s
+    if s.startswith("@"):
+        s = s[1:].strip()
+    return f"user:{s}" if s else ""
+
+
+def extract_mentions(text: str) -> list[str]:
+    seen: list[str] = []
+    for m in _MENTION_RE.finditer(str(text or "")):
+        tok = "@" + m.group(1)
+        if tok not in seen:
+            seen.append(tok)
+    return seen
+
+
+def parse_ndjson_records(raw_text: str) -> list[dict[str, Any]]:
+    """Parses NDJSON lines deterministically, skipping blank lines and malformed lines."""
+    out: list[dict[str, Any]] = []
+    for ln in str(raw_text or "").splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, dict):
+                out.append(obj)
+        except ValueError:
+            continue
+    return out
+
+
+def build_peer_review_record(
+    *,
+    target_kind: str,
+    target_id: str,
+    author: str,
+    body: str,
+    stance: str = "COMMENT",
+    notify_agent: bool = False,
+    project_id: str | None = None,
+    program_slug: str | None = None,
+    timestamp_utc: str | None = None,
+) -> dict[str, Any]:
+    tk = str(target_kind or "").strip().lower()
+    if tk not in VALID_REVIEW_TARGET_KINDS:
+        raise ValueError(
+            f"Invalid target_kind {tk!r}; expected one of {VALID_REVIEW_TARGET_KINDS}."
+        )
+    tid = str(target_id or "").strip()
+    if not tid:
+        raise ValueError("`target_id` is required for peer review.")
+    clean_body = str(body or "").strip()
+    if not clean_body:
+        raise ValueError("`body` must be non-empty for peer review.")
+    st = str(stance or "COMMENT").strip().upper()
+    if st not in VALID_REVIEW_STANCES:
+        raise ValueError(
+            f"Invalid stance {st!r}; expected one of {VALID_REVIEW_STANCES}."
+        )
+    principal = normalize_scientist_principal(author)
+    if not principal:
+        raise ValueError("Authenticated scientist principal is required.")
+    rec: dict[str, Any] = {
+        "schema": PEER_REVIEW_SCHEMA,
+        "review_id": f"REV-{uuid.uuid4().hex[:10].upper()}",
+        "target_kind": tk,
+        "target_id": tid,
+        "author": principal,
+        "stance": st,
+        "body": clean_body,
+        "mentions": extract_mentions(clean_body),
+        "notify_agent": bool(notify_agent or st == "REQUEST_CHANGES"),
+        "project_id": project_id,
+        "program_slug": program_slug,
+        "timestamp_utc": timestamp_utc or _now_utc_iso(),
+    }
+    rec["sha256"] = _canonical_sha256(rec)
+    return rec
+
+
+def build_cosign_gate_record(
+    *,
+    stage_id: str,
+    stage_name: str,
+    actor: str,
+    actor_role: str,
+    action: str = "SIGN",
+    rationale: str = "",
+    required_roles: Sequence[str] | None = None,
+    quorum_min: int = 2,
+    requested_colleague: str | None = None,
+    project_id: str | None = None,
+    program_slug: str | None = None,
+    timestamp_utc: str | None = None,
+) -> dict[str, Any]:
+    sid = str(stage_id or "").strip()
+    if not sid:
+        raise ValueError("`stage_id` is required for co-sign gate record.")
+    sname = str(stage_name or sid).strip()
+    act = str(action or "SIGN").strip().upper()
+    if act not in VALID_COSIGN_ACTIONS:
+        raise ValueError(
+            f"Invalid co-sign action {act!r}; expected one of {VALID_COSIGN_ACTIONS}."
+        )
+    principal = normalize_scientist_principal(actor)
+    if not principal:
+        raise ValueError("Authenticated scientist principal is required.")
+    role = str(actor_role or "Scientist").strip()
+    rat = str(rationale or "").strip()
+    if act in ("SIGN", "DISSENT") and not rat:
+        raise ValueError(f"`rationale` is required for co-sign action {act!r}.")
+    req_col = (
+        normalize_scientist_principal(requested_colleague)
+        if requested_colleague
+        else None
+    )
+    if act == "REQUEST_COSIGN" and not req_col:
+        raise ValueError(
+            "`requested_colleague` is required for action 'REQUEST_COSIGN'."
+        )
+    norm_roles = [
+        str(r).strip() for r in (required_roles or []) if str(r or "").strip()
+    ]
+    qmin = max(2, int(quorum_min or 2))
+    rec: dict[str, Any] = {
+        "schema": COSIGN_GATE_SCHEMA,
+        "cosign_id": f"CSG-{uuid.uuid4().hex[:10].upper()}",
+        "stage_id": sid,
+        "stage_name": sname,
+        "action": act,
+        "actor": principal,
+        "actor_role": role,
+        "rationale": rat,
+        "required_roles": norm_roles,
+        "quorum_min": qmin,
+        "requested_colleague": req_col,
+        "project_id": project_id,
+        "program_slug": program_slug,
+        "timestamp_utc": timestamp_utc or _now_utc_iso(),
+    }
+    rec["sha256"] = _canonical_sha256(rec)
+    return rec
+
+
+def aggregate_cosign_gates(
+    records: Sequence[Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Computes live multi-scientist quorum status per `stage_id`."""
+    by_stage: dict[str, dict[str, Any]] = {}
+    for r in records or []:
+        if not isinstance(r, Mapping):
+            continue
+        sid = str(r.get("stage_id") or "").strip()
+        if not sid:
+            continue
+        entry = by_stage.setdefault(
+            sid,
+            {
+                "stage_id": sid,
+                "stage_name": str(r.get("stage_name") or sid),
+                "quorum_min": max(2, int(r.get("quorum_min") or 2)),
+                "required_roles": [],
+                "signatures": [],
+                "dissents": [],
+                "pending_requests": [],
+                "quorum_met": False,
+            },
+        )
+        if r.get("quorum_min"):
+            entry["quorum_min"] = max(entry["quorum_min"], int(r["quorum_min"]))
+        for role in r.get("required_roles") or []:
+            rs = str(role).strip()
+            if rs and rs not in entry["required_roles"]:
+                entry["required_roles"].append(rs)
+        act = str(r.get("action") or "").upper()
+        actor = str(r.get("actor") or "")
+        if act == "SIGN":
+            # Deduplicate by actor (latest vote wins; clears any prior DISSENT by the same actor)
+            entry["signatures"] = [
+                s for s in entry["signatures"] if s.get("actor") != actor
+            ]
+            entry["dissents"] = [
+                d for d in entry["dissents"] if d.get("actor") != actor
+            ]
+            entry["signatures"].append(
+                {
+                    "actor": actor,
+                    "actor_role": str(r.get("actor_role") or "Scientist"),
+                    "rationale": str(r.get("rationale") or ""),
+                    "timestamp_utc": str(r.get("timestamp_utc") or ""),
+                    "sha256": str(r.get("sha256") or ""),
+                }
+            )
+            entry["pending_requests"] = [
+                p
+                for p in entry["pending_requests"]
+                if p.get("requested_colleague") != actor
+            ]
+        elif act == "DISSENT":
+            # Deduplicate by actor (latest vote wins; clears any prior SIGN by the same actor)
+            entry["signatures"] = [
+                s for s in entry["signatures"] if s.get("actor") != actor
+            ]
+            entry["dissents"] = [
+                d for d in entry["dissents"] if d.get("actor") != actor
+            ]
+            entry["dissents"].append(
+                {
+                    "actor": actor,
+                    "actor_role": str(r.get("actor_role") or "Scientist"),
+                    "rationale": str(r.get("rationale") or ""),
+                    "timestamp_utc": str(r.get("timestamp_utc") or ""),
+                    "sha256": str(r.get("sha256") or ""),
+                }
+            )
+        elif act == "REQUEST_COSIGN" and r.get("requested_colleague"):
+            req_col = str(r.get("requested_colleague"))
+            if not any(s.get("actor") == req_col for s in entry["signatures"]):
+                entry["pending_requests"].append(
+                    {
+                        "requested_by": actor,
+                        "requested_colleague": req_col,
+                        "rationale": str(r.get("rationale") or ""),
+                        "timestamp_utc": str(r.get("timestamp_utc") or ""),
+                    }
+                )
+
+    for entry in by_stage.values():
+        signed_roles = {s["actor_role"].lower() for s in entry["signatures"]}
+        entry["pending_roles"] = [
+            role for role in entry["required_roles"] if role.lower() not in signed_roles
+        ]
+        entry["signed_count"] = len(entry["signatures"])
+        entry["dissent_count"] = len(entry["dissents"])
+        entry["quorum_met"] = (
+            entry["signed_count"] >= entry["quorum_min"]
+            and len(entry["pending_roles"]) == 0
+            and entry["dissent_count"] == 0
+        )
+    return by_stage
+
+
+def build_scientist_handoff_record(
+    *,
+    from_scientist: str,
+    to_scientist: str,
+    question: str,
+    target_ref: str | None = None,
+    priority: str = "NORMAL",
+    status: str = "OPEN",
+    handoff_id: str | None = None,
+    resolution_note: str | None = None,
+    resolved_by: str | None = None,
+    project_id: str | None = None,
+    program_slug: str | None = None,
+    timestamp_utc: str | None = None,
+) -> dict[str, Any]:
+    frm = normalize_scientist_principal(from_scientist)
+    to = normalize_scientist_principal(to_scientist)
+    if not frm:
+        raise ValueError("`from_scientist` is required.")
+    if not to:
+        raise ValueError("`to_scientist` (colleague email or @handle) is required.")
+    st = str(status or "OPEN").strip().upper()
+    if st not in VALID_HANDOFF_STATUSES:
+        raise ValueError(
+            f"Invalid status {st!r}; expected one of {VALID_HANDOFF_STATUSES}."
+        )
+    q = str(question or "").strip()
+    if not q and st == "OPEN":
+        raise ValueError("`question` is required for a scientist handoff.")
+    pri = str(priority or "NORMAL").strip().upper()
+    if pri not in VALID_HANDOFF_PRIORITIES:
+        raise ValueError(
+            f"Invalid priority {pri!r}; expected one of {VALID_HANDOFF_PRIORITIES}."
+        )
+    hid = str(handoff_id or "").strip() or f"HND-{uuid.uuid4().hex[:10].upper()}"
+    rec: dict[str, Any] = {
+        "schema": SCIENTIST_HANDOFF_SCHEMA,
+        "handoff_id": hid,
+        "from_scientist": frm,
+        "to_scientist": to,
+        "target_ref": str(target_ref or "").strip() or None,
+        "question": q,
+        "priority": pri,
+        "status": st,
+        "resolution_note": str(resolution_note or "").strip() or None,
+        "resolved_by": normalize_scientist_principal(resolved_by)
+        if resolved_by
+        else None,
+        "project_id": project_id,
+        "program_slug": program_slug,
+        "timestamp_utc": timestamp_utc or _now_utc_iso(),
+    }
+    rec["sha256"] = _canonical_sha256(rec)
+    return rec
+
+
+def collapse_scientist_handoffs(
+    records: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Folds append-only handoff updates by `handoff_id` into current state."""
+    by_id: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for r in records or []:
+        if not isinstance(r, Mapping):
+            continue
+        hid = str(r.get("handoff_id") or "").strip()
+        if not hid:
+            continue
+        if hid not in by_id:
+            order.append(hid)
+            by_id[hid] = dict(r)
+        else:
+            cur = by_id[hid]
+            if r.get("status"):
+                cur["status"] = str(r["status"]).upper()
+            if r.get("resolution_note"):
+                cur["resolution_note"] = r["resolution_note"]
+            if r.get("resolved_by"):
+                cur["resolved_by"] = r["resolved_by"]
+            if r.get("timestamp_utc"):
+                cur["updated_at_utc"] = r["timestamp_utc"]
+            if r.get("sha256"):
+                cur["latest_sha256"] = r["sha256"]
+    # Open/urgent first, then newest
+    items = [by_id[k] for k in order]
+    items.sort(
+        key=lambda x: str(x.get("updated_at_utc") or x.get("timestamp_utc") or ""),
+        reverse=True,
+    )
+    items.sort(
+        key=lambda x: (
+            0
+            if x.get("status") == "OPEN"
+            else (1 if x.get("status") == "ACKNOWLEDGED" else 2),
+            0 if x.get("priority") == "URGENT" else 1,
+        )
+    )
+    return items
+
+
+def build_scientist_note_record(
+    *,
+    author: str,
+    body: str,
+    topic: str = "Program Discussion",
+    promoted_to_agent: str | None = None,
+    project_id: str | None = None,
+    program_slug: str | None = None,
+    timestamp_utc: str | None = None,
+) -> dict[str, Any]:
+    principal = normalize_scientist_principal(author)
+    if not principal:
+        raise ValueError("Authenticated scientist principal is required.")
+    clean_body = str(body or "").strip()
+    if not clean_body:
+        raise ValueError("`body` must be non-empty for a discussion note.")
+    clean_topic = str(topic or "Program Discussion").strip() or "Program Discussion"
+    promo = str(promoted_to_agent or "").strip() or None
+    rec: dict[str, Any] = {
+        "schema": SCIENTIST_NOTE_SCHEMA,
+        "note_id": f"NOTE-{uuid.uuid4().hex[:10].upper()}",
+        "author": principal,
+        "topic": clean_topic,
+        "body": clean_body,
+        "mentions": extract_mentions(clean_body),
+        "promoted_to_agent": promo,
+        "project_id": project_id,
+        "program_slug": program_slug,
+        "timestamp_utc": timestamp_utc or _now_utc_iso(),
+    }
+    rec["sha256"] = _canonical_sha256(rec)
+    return rec
+
+
+def sanitize_wetlab_filename(filename: str) -> str:
+    base = str(filename or "").strip().split("/")[-1].split("\\")[-1]
+    cleaned = _SAFE_FILENAME_RE.sub("_", base).strip("._")
+    if not cleaned:
+        raise ValueError("A valid `filename` (e.g. 'spr_kinetics.csv') is required.")
+    return cleaned[:120]
+
+
+def build_wetlab_submission_record(
+    *,
+    submitted_by: str,
+    filename: str,
+    payload_text: str,
+    assay_name: str = "Wet-Lab Assay",
+    work_order_id: str | None = None,
+    summary: str = "",
+    resume_agents: bool = True,
+    project_id: str | None = None,
+    program_slug: str | None = None,
+    timestamp_utc: str | None = None,
+) -> tuple[dict[str, Any], str, bytes]:
+    principal = normalize_scientist_principal(submitted_by)
+    if not principal:
+        raise ValueError("Authenticated scientist principal is required.")
+    safe_name = sanitize_wetlab_filename(filename)
+    raw_bytes = str(payload_text or "").encode("utf-8")
+    if not raw_bytes.strip():
+        raise ValueError(
+            "`payload_text` must be non-empty wet-lab data (CSV/JSON/TSV/Markdown)."
+        )
+    if len(raw_bytes) > 200_000:
+        raise ValueError(
+            f"Wet-lab upload exceeds 200 KB inline limit ({len(raw_bytes)} bytes)."
+        )
+    sub_id = f"WET-{uuid.uuid4().hex[:10].upper()}"
+    rel_dav_path = f"wetlab-uploads/{sub_id}_{safe_name}"
+    payload_sha = hashlib.sha256(raw_bytes).hexdigest()
+    rec: dict[str, Any] = {
+        "schema": WETLAB_SUBMISSION_SCHEMA,
+        "submission_id": sub_id,
+        "work_order_id": str(work_order_id or "").strip() or None,
+        "assay_name": str(assay_name or "Wet-Lab Assay").strip() or "Wet-Lab Assay",
+        "filename": safe_name,
+        "artifact_dav_path": rel_dav_path,
+        "payload_sha256": payload_sha,
+        "payload_bytes": len(raw_bytes),
+        "summary": str(summary or "").strip()
+        or f"Uploaded {safe_name} ({len(raw_bytes)} bytes)",
+        "submitted_by": principal,
+        "resume_agents": bool(resume_agents),
+        "project_id": project_id,
+        "program_slug": program_slug,
+        "timestamp_utc": timestamp_utc or _now_utc_iso(),
+    }
+    rec["sha256"] = _canonical_sha256(rec)
+    return rec, rel_dav_path, raw_bytes
+
+
+def build_scientist_audit_trail(
+    *,
+    peer_reviews: Sequence[Mapping[str, Any]] = (),
+    cosign_gates: Sequence[Mapping[str, Any]] = (),
+    handoffs: Sequence[Mapping[str, Any]] = (),
+    notes: Sequence[Mapping[str, Any]] = (),
+    wetlab_submissions: Sequence[Mapping[str, Any]] = (),
+    decision_log: Sequence[Mapping[str, Any]] = (),
+    scientist_filter: str | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Builds a unified chronological audit trail of all scientist actions plus unique scientist list."""
+    entries: list[dict[str, Any]] = []
+    scientists_set = set()
+
+    def _add(
+        *,
+        kind: str,
+        actor: str,
+        timestamp: str,
+        title: str,
+        detail: str,
+        ref_id: str,
+        sha256: str = "",
+    ) -> None:
+        norm_actor = normalize_scientist_principal(actor)
+        if norm_actor:
+            scientists_set.add(norm_actor)
+        entries.append(
+            {
+                "kind": kind,
+                "actor": norm_actor or "unknown",
+                "timestamp_utc": str(timestamp or ""),
+                "title": title,
+                "detail": detail,
+                "ref_id": ref_id,
+                "sha256": sha256,
+            }
+        )
+
+    for r in peer_reviews or []:
+        _add(
+            kind="peer_review",
+            actor=str(r.get("author") or ""),
+            timestamp=str(r.get("timestamp_utc") or ""),
+            title=f"[{r.get('stance', 'COMMENT')}] Review on {r.get('target_id', '')}",
+            detail=str(r.get("body") or ""),
+            ref_id=str(r.get("target_id") or r.get("review_id") or ""),
+            sha256=str(r.get("sha256") or ""),
+        )
+    for c in cosign_gates or []:
+        _add(
+            kind="cosign_gate",
+            actor=str(c.get("actor") or ""),
+            timestamp=str(c.get("timestamp_utc") or ""),
+            title=f"[{c.get('action', 'SIGN')}] Stage Gate {c.get('stage_name') or c.get('stage_id', '')} ({c.get('actor_role', 'Scientist')})",
+            detail=str(
+                c.get("rationale")
+                or (
+                    f"Requested co-sign from {c.get('requested_colleague')}"
+                    if c.get("requested_colleague")
+                    else ""
+                )
+            ),
+            ref_id=str(c.get("stage_id") or c.get("cosign_id") or ""),
+            sha256=str(c.get("sha256") or ""),
+        )
+    for h in handoffs or []:
+        act = str(h.get("resolved_by") or h.get("from_scientist") or "")
+        _add(
+            kind="handoff",
+            actor=act,
+            timestamp=str(h.get("updated_at_utc") or h.get("timestamp_utc") or ""),
+            title=f"[{h.get('status', 'OPEN')}] Handoff {h.get('from_scientist', '')} -> {h.get('to_scientist', '')}",
+            detail=str(h.get("resolution_note") or h.get("question") or ""),
+            ref_id=str(h.get("target_ref") or h.get("handoff_id") or ""),
+            sha256=str(h.get("latest_sha256") or h.get("sha256") or ""),
+        )
+    for n in notes or []:
+        promo = (
+            f" (promoted -> @{n['promoted_to_agent']})"
+            if n.get("promoted_to_agent")
+            else ""
+        )
+        _add(
+            kind="scientist_note",
+            actor=str(n.get("author") or ""),
+            timestamp=str(n.get("timestamp_utc") or ""),
+            title=f"Discussion: {n.get('topic', 'Program Discussion')}{promo}",
+            detail=str(n.get("body") or ""),
+            ref_id=str(n.get("note_id") or ""),
+            sha256=str(n.get("sha256") or ""),
+        )
+    for w in wetlab_submissions or []:
+        _add(
+            kind="wetlab_submission",
+            actor=str(w.get("submitted_by") or ""),
+            timestamp=str(w.get("timestamp_utc") or ""),
+            title=f"Wet-Lab Upload: {w.get('assay_name', 'Assay')} ({w.get('filename', '')})",
+            detail=str(w.get("summary") or ""),
+            ref_id=str(w.get("work_order_id") or w.get("submission_id") or ""),
+            sha256=str(w.get("payload_sha256") or w.get("sha256") or ""),
+        )
+    for d in decision_log or []:
+        dec_by = str(d.get("decided_by") or d.get("owner") or "").strip()
+        if dec_by and ("@" in dec_by or dec_by.startswith("user:")):
+            _add(
+                kind="decision",
+                actor=dec_by,
+                timestamp=str(d.get("date") or ""),
+                title=f"[{d.get('id', 'DEC')}] {d.get('title', 'Decision')}",
+                detail=str(d.get("summary") or d.get("outcome") or ""),
+                ref_id=str(d.get("id") or ""),
+            )
+
+    entries.sort(key=lambda e: e["timestamp_utc"], reverse=True)
+    filt = normalize_scientist_principal(scientist_filter) if scientist_filter else ""
+    if filt:
+        entries = [e for e in entries if e["actor"].lower() == filt.lower()]
+    return entries, sorted(scientists_set)
+
+
+def build_collaboration_bundle(
+    *,
+    peer_reviews: Sequence[Mapping[str, Any]] = (),
+    cosign_gates: Sequence[Mapping[str, Any]] = (),
+    handoffs: Sequence[Mapping[str, Any]] = (),
+    notes: Sequence[Mapping[str, Any]] = (),
+    wetlab_submissions: Sequence[Mapping[str, Any]] = (),
+    decision_log: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
+    """Assembles the unified `collaboration` object attached to every Mission Control snapshot."""
+    norm_reviews = [dict(r) for r in peer_reviews or [] if isinstance(r, Mapping)]
+    norm_cosigns = [dict(c) for c in cosign_gates or [] if isinstance(c, Mapping)]
+    collapsed_handoffs = collapse_scientist_handoffs(handoffs)
+    norm_notes = sorted(
+        [dict(n) for n in notes or [] if isinstance(n, Mapping)],
+        key=lambda x: str(x.get("timestamp_utc") or ""),
+        reverse=True,
+    )
+    norm_wetlab = sorted(
+        [dict(w) for w in wetlab_submissions or [] if isinstance(w, Mapping)],
+        key=lambda x: str(x.get("timestamp_utc") or ""),
+        reverse=True,
+    )
+    audit_trail, scientists = build_scientist_audit_trail(
+        peer_reviews=norm_reviews,
+        cosign_gates=norm_cosigns,
+        handoffs=collapsed_handoffs,
+        notes=norm_notes,
+        wetlab_submissions=norm_wetlab,
+        decision_log=decision_log,
+    )
+    return {
+        "peer_reviews": norm_reviews,
+        "cosign_gates": aggregate_cosign_gates(norm_cosigns),
+        "cosign_records": norm_cosigns,
+        "handoffs": collapsed_handoffs,
+        "open_handoffs_count": sum(
+            1 for h in collapsed_handoffs if h.get("status") == "OPEN"
+        ),
+        "notes": norm_notes,
+        "wetlab_submissions": norm_wetlab,
+        "audit_trail": audit_trail,
+        "scientists": scientists,
+    }

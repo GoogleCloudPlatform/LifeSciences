@@ -1,0 +1,991 @@
+<!DOCTYPE html>
+<!--
+Copyright 2026 Google LLC
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>oase Mission Control</title>
+<style>
+:root{--b1:var(--color-background-primary,#fff);--b2:var(--color-background-secondary,#f8f9fa);--b3:var(--color-background-tertiary,#f1f3f4);--f1:var(--color-text-primary,#202124);--f2:var(--color-text-secondary,#5f6368);--bd:var(--color-border-primary,#dadce0);--fw:var(--color-text-warning,#b45309);--fs:var(--color-text-success,#047857);--fd:var(--color-text-danger,#b91c1c);--fa:var(--color-text-info,#1a73e8);--fu:var(--font-sans,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif);--fm:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace}
+[data-theme="dark"]{--b1:var(--color-background-primary,#0f172a);--b2:var(--color-background-secondary,#1e293b);--b3:var(--color-background-tertiary,#0b1120);--f1:var(--color-text-primary,#f1f5f9);--f2:var(--color-text-secondary,#94a3b8);--bd:var(--color-border-primary,#334155);--fw:var(--color-text-warning,#fbbf24);--fs:var(--color-text-success,#34d399);--fd:var(--color-text-danger,#f87171);--fa:var(--color-text-info,#60a5fa)}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;height:100%;background:var(--b1);color:var(--f1);font:13px/1.45 var(--fu)}
+.topbar,.drawer-tabs,.roster-row,.milestone-top,.tri-card-head,.storyline-header,.metric-chip{display:flex;align-items:center;justify-content:space-between}
+#app-shell,.inline-address-form,.left-rail,.main-canvas,.drawer,.tri-card,.bench-panel,.doc-modal-card{display:flex;flex-direction:column}
+.topbar-left,.topbar-right,.filter-pills,.chips-row,.metrics-row,.tab-group,.tri-actions,.inline-actions,.bench-actions{display:flex;flex-wrap:wrap}
+.topbar,.topbar-left,.topbar-right,.roster-row,.milestone-top,.drawer-tabs{flex-wrap:wrap}
+.status-item-card,.attention-card,.milestone-card,.tri-card,.stage-card,.pod-card{border:1px solid var(--bd);border-radius:8px;padding:8px 10px}
+#app-shell{height:100vh;min-height:560px;overflow:hidden}
+.topbar{gap:8px;padding:7px 12px;background:var(--b2);border-bottom:1px solid var(--bd)}
+.topbar-left,.topbar-right{align-items:center;gap:6px}
+.brand{font-weight:700;font-size:14px;letter-spacing:-.01em}
+.brand code{font-family:var(--fm);color:var(--fa);font-size:13px}
+select,input[type="text"]{background:var(--b1);color:var(--f1);border:1px solid var(--bd);border-radius:6px;padding:4px 8px;font:12px var(--fu)}
+input[readonly]{background:var(--b3);color:var(--f2);font:11px var(--fm)}
+button{background:var(--b1);color:var(--f1);border:1px solid var(--bd);border-radius:6px;padding:4px 9px;font:600 12px var(--fu);cursor:pointer}
+button:hover:not(:disabled){border-color:var(--fa)}
+button:disabled{opacity:.55;cursor:not-allowed}
+.btn-primary{background:var(--fa);color:#fff;border-color:var(--fa)}
+.btn-danger{background:var(--fd);color:#fff;border-color:var(--fd)}
+.btn-warning{background:var(--fw);color:#fff;border-color:var(--fw)}
+.btn-success{background:var(--fs);color:#fff;border-color:var(--fs)}
+.badge{display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:999px;font-size:11px;font-weight:600;border:1px solid var(--bd);background:var(--b1);color:var(--f2)}
+.badge-ok,.pill-done{color:var(--fs);border-color:var(--fs)}
+.badge-warn,.pill-needs-you{color:var(--fw);border-color:var(--fw)}
+.badge-err,.pill-alert{color:var(--fd);border-color:var(--fd)}
+.pill-needs-you,.pill-alert{font-weight:700}
+.pill-working{color:var(--fa);border-color:var(--fa)}
+.pill-waiting{color:var(--f2);border-color:var(--bd)}
+.summary-strip{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;padding:6px 12px;background:var(--b2);border-bottom:1px solid var(--bd)}
+.metric-chip{padding:4px 8px;border-radius:6px;background:var(--b1);border:1px solid var(--bd);font-size:11.5px;cursor:pointer}
+.metric-chip.active{border-color:var(--fa);box-shadow:0 0 0 1px var(--fa)}
+.metric-chip.needs-you .metric-value{color:var(--fw)}
+.metric-chip.working .metric-value{color:var(--fa)}
+.metric-chip.waiting .metric-value{color:var(--f2)}
+.metric-chip.done .metric-value{color:var(--fs)}
+.metric-chip.alert .metric-value{color:var(--fd)}
+.metric-value{font-weight:700;font-size:13px}
+#status-bucket-panel{display:none;padding:8px 12px;background:var(--b2);border-bottom:2px solid var(--fa);max-height:240px;overflow-y:auto}
+.status-item-card{background:var(--b1);margin-bottom:7px}
+.status-item-card.waiting-card{border-left:3px solid var(--fw)}
+.status-item-card.alert-card{border-left:3px solid var(--fd);border-color:var(--fd)}
+.alert-detail-box{margin:5px 0;padding:6px 8px;border-radius:5px;background:#fef2f2;color:#991b1b;border:1px solid #fecaca;font-size:11.5px;white-space:normal}
+[data-theme="dark"] .alert-detail-box{background:#450a0a;color:#fecaca;border-color:#991b1b}
+.inline-address-form{gap:6px;margin-top:6px}
+.inline-note-input{width:100%}
+.inline-actions{gap:5px;align-items:center;margin-top:4px}
+#status-toast{display:none;padding:6px 12px;font-size:12px;border-bottom:1px solid var(--bd);background:var(--b3)}
+#attention-banner{display:none;padding:8px 12px;background:var(--b2);border-bottom:2px solid var(--fw);max-height:210px;overflow-y:auto}
+.attention-card{background:var(--b1);margin-bottom:8px}
+.attention-card:last-child{margin-bottom:0}
+.gate-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:6px;margin:6px 0}
+.gate-field label{display:block;font-size:10px;text-transform:uppercase;color:var(--f2);margin-bottom:2px}
+.gate-field input{width:100%}
+.verbatim-pre{margin:6px 0;padding:7px;border-radius:6px;background:var(--b3);border:1px solid var(--bd);font:11.5px var(--fm);white-space:pre-wrap;word-break:break-word;max-height:105px;overflow-y:auto}
+.workspace-mid{display:grid;grid-template-columns:250px 1fr;flex:1;min-height:180px;overflow:hidden}
+@media(max-width:720px){.workspace-mid{grid-template-columns:1fr}.summary-strip{grid-template-columns:repeat(3,minmax(0,1fr))}}
+.left-rail{border-right:1px solid var(--bd);background:var(--b2);overflow:hidden}
+.rail-header{padding:7px 10px;border-bottom:1px solid var(--bd)}
+.filter-pills{gap:4px;margin-top:5px}
+.filter-btn{padding:2px 6px;font-size:11px;border-radius:999px}
+.filter-btn.active,.tab-btn.active{background:var(--fa);color:#fff;border-color:var(--fa)}
+.roster-list{flex:1;overflow-y:auto;padding:6px}
+.roster-item{border:1px solid var(--bd);background:var(--b1);border-radius:7px;padding:6px 8px;margin-bottom:5px;cursor:pointer}
+.roster-item.selected{border-color:var(--fa);box-shadow:0 0 0 1px var(--fa)}
+.roster-row{gap:4px}
+.roster-name{font-weight:700;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.roster-task{font-size:11px;color:var(--f2);margin-top:3px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.main-canvas{overflow:hidden;background:var(--b1)}
+.storyline-header{padding:7px 12px;border-bottom:1px solid var(--bd)}
+.storyline-feed{flex:1;overflow-y:auto;padding:8px 12px}
+.milestone-card{padding:9px 11px;margin-bottom:8px;background:var(--b2)}
+.milestone-top{gap:8px}
+.milestone-title{font-weight:700;font-size:13px}
+.chips-row{gap:5px;margin-top:6px}
+.prov-chip{font:11px var(--fm);padding:2px 7px;border-radius:5px;background:var(--b1);border:1px solid var(--bd);cursor:pointer}
+.prov-chip:hover{border-color:var(--fa);color:var(--fa)}
+.metrics-row{gap:5px;margin-top:5px}
+.metric-pill{font:11px var(--fm);padding:2px 6px;border-radius:4px;background:var(--b1);border:1px solid var(--bd)}
+.steer-bar{display:flex;align-items:center;gap:6px;padding:7px 12px;border-top:1px solid var(--bd);background:var(--b2)}
+.steer-bar input[type="text"]{flex:1}
+.drawer{height:205px;min-height:150px;border-top:2px solid var(--bd);background:var(--b2);overflow:hidden}
+.drawer-tabs{padding:4px 10px;border-bottom:1px solid var(--bd);gap:6px}
+.tab-group{gap:4px}
+.drawer-body{flex:1;overflow-y:auto;padding:8px 12px;background:var(--b1);font:11.5px var(--fm);white-space:pre-wrap;word-break:break-word}
+.empty-state{padding:16px;text-align:center;color:var(--f2);font-family:var(--fu)}
+.econ-table{width:100%;border-collapse:collapse;margin-top:6px;font:11px var(--fm)}
+.econ-table th,.econ-table td{text-align:left;padding:4px 6px;border-bottom:1px solid var(--bd);white-space:nowrap}
+.econ-table th{color:var(--f2);font-weight:700;background:var(--b2)}
+.econ-summary-line{font:11px var(--fm);color:var(--f1);margin-bottom:4px;white-space:normal}
+#wet-lab-banner{display:none;padding:7px 12px;background:#fef7e0;color:#7c2d12;border-bottom:2px solid var(--fw);font-size:12px}
+[data-theme="dark"] #wet-lab-banner{background:#422006;color:#fef3c7}
+.tri-card-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;padding:8px 12px;background:var(--b2);border-bottom:1px solid var(--bd)}
+@media(max-width:780px){.tri-card-grid{grid-template-columns:1fr}}
+.tri-card{background:var(--b1);gap:6px}
+.tri-card-head{gap:6px;font-weight:700;font-size:12px}
+.tri-card-body{font-size:11.5px;color:var(--f1);white-space:normal}
+.tri-actions{gap:5px;margin-top:auto}
+.svg-hierarchy-wrap{background:var(--b1);border:1px solid var(--bd);border-radius:8px;padding:6px;overflow-x:auto;font-family:var(--fu);white-space:normal}
+.stage-gate-list,.team-pod-grid,.wo-dec-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:8px;font-family:var(--fu);white-space:normal}
+.stage-card,.pod-card{background:var(--b2)}
+.stage-card.stage-blocked{border-left:3px solid var(--fd)}
+.stage-card.stage-signed{border-left:3px solid var(--fs)}
+.stage-card.stage-awaiting{border-left:3px solid var(--fw)}
+.bench-panel{gap:8px;font-family:var(--fu);white-space:normal}
+.bench-actions{gap:6px;align-items:center}
+.sop-preview{background:var(--b2);border:1px solid var(--bd);border-radius:6px;padding:8px;font:11.5px/1.45 var(--fu);white-space:normal;max-height:140px;overflow-y:auto}
+.meta-sm{font-size:11px;color:var(--f2);margin-top:3px}
+.mono-sm{font:11px var(--fm)}
+.doc-modal{position:fixed;inset:0;z-index:50;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:14px}
+.doc-modal[hidden]{display:none}
+.doc-modal-card{background:var(--b1);color:var(--f1);border:1px solid var(--bd);border-radius:10px;width:min(760px,100%);max-height:86vh;overflow:hidden;box-shadow:0 12px 32px rgba(0,0,0,.35)}
+.doc-modal-head{display:flex;justify-content:space-between;align-items:flex-start;gap:8px;padding:10px 12px;background:var(--b2);border-bottom:1px solid var(--bd)}
+.doc-modal-body{margin:0;padding:10px 12px;overflow:auto;flex:1;font:12px/1.55 var(--fu);white-space:normal;word-break:break-word;background:var(--b1)}
+.md{font:12px/1.5 var(--fu);white-space:normal}
+.md-wrap{font-size:11.5px;margin-top:4px}
+.md-p{margin:0 0 5px}
+.md-p:last-child{margin:0}
+.md-h{font-weight:700;margin:6px 0 3px;line-height:1.3}
+.md-h:first-child{margin-top:0}
+.md-h1{font-size:14px}
+.md-h2{font-size:13px}
+.md-ul,.md-ol{margin:3px 0 5px 18px;padding:0}
+.md-c{font:11px var(--fm);background:var(--b3);padding:1px 4px;border-radius:4px}
+.md-lk{color:var(--fa);text-decoration:underline;cursor:help}
+.md-bq{margin:4px 0;padding:3px 8px;border-left:3px solid var(--fa);color:var(--f2);background:var(--b2)}
+.md-hr{border:0;border-top:1px solid var(--bd);margin:6px 0}
+.md-pre{margin:4px 0;padding:6px;border-radius:6px;background:var(--b3);border:1px solid var(--bd);font:11px/1.4 var(--fm);white-space:pre-wrap;word-break:break-word;overflow-x:auto}
+.md-tbl th,.md-tbl td{white-space:normal}
+.md-det{margin-top:7px;border:1px solid var(--bd);border-radius:6px;padding:4px 8px;background:var(--b2)}
+.md-det summary{cursor:pointer;font-weight:600;font-size:11.5px;color:var(--f2)}
+</style>
+</head>
+<body>
+<div id="app-shell">
+  <div class="topbar">
+    <div class="topbar-left">
+      <span class="brand"><code>oase</code> Mission Control</span>
+      <select id="project-select" aria-label="Select campaign project"><option value="">(Loading projects...)</option></select>
+      <input id="program-slug-input" type="text" placeholder="program slug (optional)" style="width:150px">
+    </div>
+    <div class="topbar-right">
+      <span id="rbac-badge" class="badge" style="display:none"></span>
+      <span id="rtt-badge" class="badge">RTT: --</span>
+      <span id="sanitize-badge" class="badge">sanitizeView: 0/0</span>
+      <span id="economics-badge" class="badge" style="cursor:pointer" title="API &amp; Cache Economics (LOGGED_NOT_GATED)">API: 0 calls · NOT_ASSESSED · 0 B saved</span>
+      <button id="refresh-btn" type="button" title="Refresh live snapshot">&#8635; Refresh</button>
+      <button id="live-toggle-btn" type="button">Live 5s: Off</button>
+    </div>
+  </div>
+  <div class="summary-strip" id="summary-strip" aria-label="Campaign status summary">
+    <button type="button" class="metric-chip needs-you" data-status-bucket="needs_you" aria-pressed="false"><span>Needs You</span><span class="metric-value" id="count-needs-you">0</span></button>
+    <button type="button" class="metric-chip working" data-status-bucket="working" aria-pressed="false"><span>Working</span><span class="metric-value" id="count-working">0</span></button>
+    <button type="button" class="metric-chip waiting" data-status-bucket="waiting" aria-pressed="false"><span>Waiting</span><span class="metric-value" id="count-waiting">0</span></button>
+    <button type="button" class="metric-chip done" data-status-bucket="done" aria-pressed="false"><span>Done</span><span class="metric-value" id="count-done">0</span></button>
+    <button type="button" class="metric-chip alert" data-status-bucket="alert" aria-pressed="false"><span>Alert</span><span class="metric-value" id="count-alert">0</span></button>
+  </div>
+  <section id="status-bucket-panel"></section>
+  <div id="status-toast"></div>
+  <div id="wet-lab-banner"></div>
+  <section id="tri-card-grid" class="tri-card-grid" style="display:none"></section>
+  <div id="attention-banner"></div>
+  <div class="workspace-mid">
+    <aside class="left-rail">
+      <div class="rail-header">
+        <div class="roster-row"><strong>Agent Roster</strong><span id="roster-total-badge" class="badge">0</span></div>
+        <div id="roster-filters" class="filter-pills"></div>
+      </div>
+      <div id="roster-list" class="roster-list"></div>
+    </aside>
+    <main class="main-canvas">
+      <div class="storyline-header">
+        <div><strong>Scientific Storyline &amp; Evidence Feed</strong><span id="storyline-filter-chip" class="badge" style="display:none;cursor:pointer"></span></div>
+        <span id="updated-at-label" class="meta-sm"></span>
+      </div>
+      <div id="storyline-feed" class="storyline-feed"></div>
+      <form id="steer-form" class="steer-bar">
+        <select id="steer-agent-select" aria-label="Target agent"><option value="science-program-lead">@science-program-lead</option><option value="controller">@controller</option></select>
+        <input id="steer-msg-input" type="text" placeholder="Steer @agent via single-writer A2A message (<10 KB)...">
+        <span id="steer-bytes" class="meta-sm">0 B</span>
+        <button id="steer-send-btn" type="submit" class="btn-primary">Send</button>
+      </form>
+    </main>
+  </div>
+  <section class="drawer">
+    <div class="drawer-tabs">
+      <div class="tab-group">
+        <button type="button" class="tab-btn active" data-tab="verbatim">Bit-Exact Verbatim</button>
+        <button type="button" class="tab-btn" data-tab="work-orders">Work Orders</button>
+        <button type="button" class="tab-btn" data-tab="decision-log">Decision Log</button>
+        <button type="button" class="tab-btn" data-tab="liabilities" id="liab-tab-btn">Liabilities</button>
+        <button type="button" class="tab-btn" data-tab="collab">Collaborate</button>
+        <button type="button" class="tab-btn" data-tab="hierarchy">Hierarchy</button>
+        <button type="button" class="tab-btn" data-tab="stage-gates">Stage-Gates</button>
+        <button type="button" class="tab-btn" data-tab="team-pod">Team Pod</button>
+        <button type="button" class="tab-btn" data-tab="artifacts-eln">Artifacts &amp; ELN</button>
+        <button type="button" class="tab-btn" data-tab="artifact">WebDAV Artifact</button>
+        <button type="button" class="tab-btn" data-tab="events">Events Tail</button>
+        <button type="button" class="tab-btn" data-tab="economics">Economics</button>
+        <button type="button" class="tab-btn" data-tab="drafts">Staged Drafts</button>
+      </div>
+      <div class="tab-group">
+        <span id="drawer-meta" class="meta-sm mono-sm"></span>
+        <button id="copy-raw-btn" type="button">Copy Raw</button>
+      </div>
+    </div>
+    <div id="drawer-artifact-bar" style="display:none;padding:4px 10px;gap:6px;background:var(--b2);border-bottom:1px solid var(--bd);align-items:center">
+      <input id="artifact-path-input" type="text" placeholder="e.g. <program-slug>/program-state/decision-log.md" style="flex:1 1 auto">
+      <button id="artifact-fetch-btn" type="button">Fetch WebDAV</button>
+    </div>
+    <div id="drawer-body" class="drawer-body">Select an agent, attention gate, status chip, or provenance chip to inspect payloads.</div>
+  </section>
+</div>
+<div id="doc-modal" class="doc-modal" role="dialog" aria-modal="true" aria-labelledby="doc-modal-title" hidden>
+  <div class="doc-modal-card">
+    <div class="doc-modal-head">
+      <div><strong id="doc-modal-title"></strong><div id="doc-modal-meta" class="meta-sm mono-sm"></div></div>
+      <div class="tab-group"><button id="doc-modal-copy" type="button">Copy</button><button id="doc-modal-close" type="button">Close &#10005;</button></div>
+    </div>
+    <div id="doc-modal-body" class="doc-modal-body"></div>
+  </div>
+</div>
+<script>
+(function(){
+  "use strict";
+  const PV="2026-01-26",SVG_NS="http"+"://www.w3.org/2000/svg";
+  const $=(i)=>document.getElementById(i),Q=(s)=>document.querySelectorAll(s),A=(x)=>Array.isArray(x)?x:[],V=(x,d)=>x!==undefined&&x!==null?String(x):(d||"");
+  const mk=(t,c,x)=>{const n=document.createElement(t);if(c)n.className=c;if(x!==undefined&&x!==null)n.textContent=String(x);return n;};
+  const btn=(c,x,fn)=>{const b=mk("button",c,x);b.type="button";if(fn)b.addEventListener("click",fn);return b;};
+  const mkSvg=(t,a,x)=>{const n=document.createElementNS(SVG_NS,t);for(const[k,v]of Object.entries(a||{}))n.setAttribute(k,String(v));if(x!==undefined)n.textContent=x;return n;};
+  function mdInline(p,t){
+    const s=V(t);if(!s)return p;
+    const r=/\*\*([^*]+)\*\*|`([^`]+)`|\*([^\s*](?:[^*]*[^\s*])?)\*|\[([^\]]+)\]\(([^)]+)\)/g;
+    let i=0,m;
+    while((m=r.exec(s))){
+      if(m.index>i)p.appendChild(document.createTextNode(s.slice(i,m.index)));
+      if(m[1])p.appendChild(mk("strong","",m[1]));
+      else if(m[2])p.appendChild(mk("code","md-c",m[2]));
+      else if(m[3])p.appendChild(mk("em","",m[3]));
+      else{const a=mk("span","md-lk",m[4]);a.title=m[5];p.appendChild(a);}
+      i=r.lastIndex;
+    }
+    if(i<s.length)p.appendChild(document.createTextNode(s.slice(i)));
+    return p;
+  }
+  function mdBlock(t){
+    const root=mk("div","md"),raw=V(t).replace(/\r\n?/g,"\n"),rt=raw.trim();
+    if(!rt)return root;
+    const jm="\n--- Work Order JSON ---\n",ji=raw.indexOf(jm);
+    let main=raw,jt="";
+    if(ji>=0){main=raw.slice(0,ji);jt=raw.slice(ji+jm.length).trim();}
+    else if(rt.startsWith("{")||rt.startsWith("[")){root.appendChild(mk("pre","md-pre",rt));return root;}
+    const rH=/^(#{1,4})\s+(.+)$/,rU=/^[-*]\s+/,rO=/^\d+\.\s+/,rQ=/^>\s?/,rR=/^([-*_])\1{2,}$/;
+    const isT=(s)=>s.startsWith("|")&&s.includes("|",1);
+    const isB=(s)=>!s||s.startsWith("```")||rH.test(s)||rR.test(s)||rQ.test(s)||isT(s)||rU.test(s)||rO.test(s);
+    const ls=main.split("\n");let k=0;
+    while(k<ls.length){
+      const tr=ls[k].trim();
+      if(!tr){k++;continue;}
+      if(tr.startsWith("```")){
+        const b=[];k++;while(k<ls.length&&!ls[k].trim().startsWith("```"))b.push(ls[k++]);
+        if(k<ls.length)k++;root.appendChild(mk("pre","md-pre",b.join("\n")));continue;
+      }
+      const hm=tr.match(rH);
+      if(hm){const h=mk("div","md-h md-h"+hm[1].length);mdInline(h,hm[2]);root.appendChild(h);k++;continue;}
+      if(rR.test(tr)){root.appendChild(mk("hr","md-hr"));k++;continue;}
+      if(rQ.test(tr)){
+        const q=mk("blockquote","md-bq"),b=[];
+        while(k<ls.length&&rQ.test(ls[k].trim()))b.push(ls[k++].trim().replace(rQ,""));
+        mdInline(q,b.join(" "));root.appendChild(q);continue;
+      }
+      if(isT(tr)){
+        const rw=[];while(k<ls.length&&ls[k].trim().startsWith("|"))rw.push(ls[k++].trim().replace(/^\||\|$/g,"").split("|").map((x)=>x.trim()));
+        const tb=mk("table","econ-table md-tbl"),th=mk("thead"),hr=mk("tr"),bd=mk("tbody");
+        rw[0].forEach((c)=>hr.appendChild(mdInline(mk("th"),c)));th.appendChild(hr);tb.appendChild(th);
+        const st=rw.length>1&&rw[1].every((c)=>/^:?-{2,}:?$/.test(c))?2:1;
+        for(let i=st;i<rw.length;i++){const tr2=mk("tr");rw[i].forEach((c)=>tr2.appendChild(mdInline(mk("td"),c)));bd.appendChild(tr2);}
+        tb.appendChild(bd);root.appendChild(tb);continue;
+      }
+      if(rU.test(tr)||rO.test(tr)){
+        const isO=rO.test(tr),rx=isO?rO:rU,el=mk(isO?"ol":"ul",isO?"md-ol":"md-ul");
+        while(k<ls.length&&rx.test(ls[k].trim()))el.appendChild(mdInline(mk("li"),ls[k++].trim().replace(rx,"")));
+        root.appendChild(el);continue;
+      }
+      const pl=[];while(k<ls.length&&!isB(ls[k].trim()))pl.push(ls[k++].trim());
+      const p=mk("p","md-p");pl.forEach((l,j)=>{if(j)p.appendChild(mk("br"));mdInline(p,l);});root.appendChild(p);
+    }
+    if(jt){const d=mk("details","md-det");d.append(mk("summary","","Raw Work Order JSON"),mk("pre","md-pre",jt));root.appendChild(d);}
+    return root;
+  }
+  let seq=1,inF=0,sInF=false,liveT=null,liveOn=false,hostOrigin=null;
+  const pRpc=new Map(),qC=[];
+  const S={ti:{},snap:null,rf:"All",ag:null,bk:null,tab:"verbatim",env:null,art:{path:"",body:"",sha256:"",loading:false,error:""}};
+
+  function applyCtx(c){
+    if(!c||typeof c!=="object")return;
+    if(c.theme==="dark"||c.theme==="light")document.documentElement.setAttribute("data-theme",c.theme);
+    const v=c.styles&&c.styles.variables;
+    if(v&&typeof v==="object")for(const[k,val]of Object.entries(v))if(typeof k==="string"&&k.startsWith("--")&&typeof val==="string")document.documentElement.style.setProperty(k,val);
+  }
+  function post(p){if(window.parent&&window.parent!==window){const tgt=(hostOrigin&&hostOrigin!=="null")?hostOrigin:"*";window.parent.postMessage(p,tgt);}}
+  function rpc(m,p){return new Promise((r,j)=>{const id=seq++;pRpc.set(id,{r,j});post({jsonrpc:"2.0",id,method:m,params:p||{}});});}
+  function pump(){
+    while(inF<2&&qC.length){
+      const j=qC.shift();inF++;
+      rpc("tools/call",{name:j.n,arguments:j.a}).then(j.r,j.j).finally(()=>{inF=Math.max(0,inF-1);pump();});
+    }
+  }
+  function callTool(n,a){return new Promise((r,j)=>{qC.push({n,a:a||{},r,j});pump();});}
+  function toast(m,err){
+    const e=$("status-toast");if(!e)return;
+    if(!m){e.style.display="none";e.textContent="";return;}
+    e.style.display="block";e.style.color=err?"var(--fd)":"var(--f1)";e.textContent=m;
+  }
+  function pill(st){return "badge "+(st==="Needs You"?"pill-needs-you":st==="Working"?"pill-working":st==="Done"?"pill-done":st==="Alert"?"pill-alert":"pill-waiting");}
+  function fmtB(n){const v=Math.max(0,Math.floor(Number(n||0)));return v<1024?v+" B":v<1048576?(v/1024).toFixed(1)+" KiB":v<1073741824?(v/1048576).toFixed(2)+" MiB":(v/1073741824).toFixed(2)+" GiB";}
+  function curPid(){const s=$("project-select");return(s&&s.value)||(S.snap&&S.snap.selected_project_id)||S.ti.project_id||"";}
+  function curSlug(){const i=$("program-slug-input");return(i&&i.value.trim())||(S.snap&&S.snap.program_slug)||S.ti.program_slug||"";}
+
+  async function runAct(b,payload,okMsg,onOk,noRef){
+    b.disabled=true;
+    try{
+      const res=await callTool("oase_mission_action",payload);
+      if(res&&res.isError){
+        const sc=(res.structuredContent&&typeof res.structuredContent==="object")?res.structuredContent:{};
+        toast(sc.session_required?("SESSION_REQUIRED: "+(sc.message||"Interactive session required.")):(sc.message||(res.content&&res.content[0]&&res.content[0].text)||"Action failed"),true);
+      }
+      else{if(onOk)onOk(res);toast(typeof okMsg==="function"?okMsg(res):okMsg,false);if(!noRef)await refresh(payload.project_id||undefined);}
+    }catch(e){toast("RPC error: "+String(e),true);}
+    finally{b.disabled=false;}
+  }
+
+  function mkScionDec(d,host){
+    const acts=mk("div","inline-actions"),chs=A(d.choices),can=d.can_answer!==false;
+    let oI=null;
+    if(d.other_enabled){oI=mk("input","inline-note-input");oI.type="text";oI.placeholder=d.other_placeholder||d.other_label||"Other...";host.appendChild(oI);}
+    const ans=(b,cid,ot)=>runAct(b,{action:"answer_scion_decision",project_id:curPid(),row_id:d.row_id,choice_id:cid,other_text:ot||undefined,surface:"inbox"},"Submitted ("+cid+").");
+    if(d.is_single_choice_signoff&&chs.length===1){
+      const c=chs[0],b=btn("btn-primary","Sign Off: "+(c.label||c.id),()=>ans(b,c.id));b.disabled=!can;acts.appendChild(b);
+    }else chs.forEach((c)=>{
+      const isD=Boolean(d.default_choice_id&&c.id===d.default_choice_id),b=btn(isD?"btn-primary":"",V(c.label||c.id)+(isD?" (Default)":""),()=>ans(b,c.id));b.disabled=!can;acts.appendChild(b);
+    });
+    if(oI){const ob=btn("btn-success","Submit Other",()=>{const t=oI.value.trim();if(!t){toast("Enter Other text.",true);return;}ans(ob,"other",t);});ob.disabled=!can;acts.appendChild(ob);}
+    const db=btn("","Dismiss",()=>runAct(db,{action:"dismiss_scion_decision",project_id:curPid(),message_id:d.message_id,decision_ids:[d.row_id],reason:oI?oI.value.trim():"",surface:"inbox"},"Dismissed."));
+    acts.appendChild(db);host.appendChild(acts);
+    if(!can&&d.disabled_reason)host.appendChild(mk("div","meta-sm",d.disabled_reason));
+  }
+
+  function normBkt(raw){
+    const s=V(raw).trim().toUpperCase().replace(/[\s-]+/g,"_");if(!s)return null;
+    if(/ALERT|BLOCK|ERROR|FAIL|CRITICAL|ESCALAT/.test(s))return "alert";
+    if(/NEEDS_YOU|AWAITING_SIGN|AWAITING_APPROVAL|SIGN_OFF|GATE_REQUIRED|ACTION_REQUIRED/.test(s))return "needs_you";
+    if(/WAIT|PAUS|QUEUED|PENDING|IDLE|HOLD/.test(s))return "waiting";
+    if(/DONE|SIGNED_OFF|COMPLET|APPROV|PASS|RESOLVED/.test(s))return "done";
+    if(/WORK|RUN|IN_PROGRESS|ACTIVE|EXECUT|HYDRAT/.test(s))return "working";
+    return null;
+  }
+  const BM={needs_you:["Needs You","badge pill-needs-you",""],working:["Working","badge pill-working",""],waiting:["Waiting","badge pill-waiting","waiting-card"],done:["Done","badge pill-done",""],alert:["Alert","badge pill-alert","alert-card"]};
+
+  function bktItems(snap,bk){
+    if(!snap||typeof snap!=="object")return[];
+    const m=new Map();
+    const put=(it)=>{
+      if(it.b!==bk)return;
+      const k=(it.ag?it.ag.toLowerCase():"")+"::"+(it.wo?it.wo.toUpperCase():"")+"::"+(!it.ag&&!it.wo?V(it.id||it.t).toLowerCase():"");
+      if(!m.has(k)){m.set(k,it);return;}
+      const p=m.get(k);
+      if(!p.role&&it.role)p.role=it.role;if(!p.wo&&it.wo)p.wo=it.wo;if(!p.st&&it.st)p.st=it.st;
+      if(!p.rs&&it.rs)p.rs=it.rs;else if(it.rs&&p.rs&&!p.rs.includes(it.rs))p.rs+="\n"+it.rs;
+      if(!p.err&&it.err)p.err=it.err;if(!p.env&&it.env)p.env=it.env;
+    };
+    A(snap.roster).forEach((r)=>{if(!r||typeof r!=="object")return;const b=normBkt(r.state||r.status||r.phase),nm=V(r.name||r.id,"agent"),eh=(r.latest_envelope&&r.latest_envelope.human_view&&r.latest_envelope.human_view.headline)||"",rr=V(r.waiting_reason||r.status_message||r.blocker||r.reason),ts=V(r.task_summary);if(b)put({id:V(r.id||nm),src:"roster",t:nm,ag:nm,role:V(r.role||r.template,"Agent"),wo:V(r.work_order_id),wot:V(r.work_order_title),st:V(r.stage||r.work_order_stage),sr:V(r.state||r.status),act:V(r.activity),lts:V(r.last_task_summary),b,rs:rr||((ts&&ts.toLowerCase()!=="blocked")?ts:(eh||ts)),err:V(r.error||r.alert_message||r.blocker),env:r.latest_envelope||null});});
+    A(snap.attention_queue).forEach((q)=>{if(!q||typeof q!=="object")return;const b=normBkt(q.state||q.status||q.severity)||"needs_you",ag=V(q.agent||q.agent_name||q.owner);put({id:V(q.message_id||q.id||q.work_order_id||ag,"att"),src:"attention_queue",t:V((q.human_view&&q.human_view.headline)||q.title||ag||q.work_order_id,"Attention"),ag,role:V(q.role,"Attention Queue"),wo:V(q.work_order_id),st:V(q.stage),sr:V(q.state||q.status,"Needs You"),b,rs:V(q.reason||q.summary||q.verbatim_raw),err:V(q.error||q.alert_message||q.verbatim_raw),env:q});});
+    A(snap.staged_drafts).forEach((d)=>{if(!d||typeof d!=="object")return;const b=normBkt(d.status||d.state)||"needs_you";put({id:V(d.receipt_id||d.id,"draft"),src:"staged_drafts",t:d.target_system?(d.target_system+" · "+V(d.receipt_id,"draft")):V(d.title||d.receipt_id,"Staged Draft"),ag:V(d.agent),role:"Staged Draft",wo:V(d.work_order_id),st:V(d.stage),sr:V(d.status,"Needs You"),b,rs:V(d.summary||d.draft_format||d.receipt_path),err:V(d.error),draft:d});});
+    A(snap.scion_decisions&&snap.scion_decisions.pending).forEach((d)=>{if(!d||typeof d!=="object")return;put({id:V(d.row_id||d.ref,"sdec"),src:"scion_decisions",t:V(d.question||d.ref,"Scion Signoff"),ag:V(d.asker_agent_name),role:"Scion Signoff",wo:V(d.ref),st:V(d.conversation_label),sr:d.waiting_on_you?"Waiting on You":"Waiting on Others",b:"needs_you",rs:V(d.waiting_reason||d.disabled_reason),sdec:d});});
+    const ops=(snap.operating_plan&&A(snap.operating_plan.stages).length)?snap.operating_plan.stages:A(snap.operating_plan).length?snap.operating_plan:A(snap.stage_gates);
+    ops.forEach((g)=>{if(!g||typeof g!=="object")return;const b=normBkt(g.blocker_reason?"BLOCKED":(g.status||g.gate_status||g.state));if(b)put({id:V(g.stage_id||g.id||g.title,"stage"),src:"operating_plan",t:V(g.title||g.name||g.stage_id,"Stage Gate"),ag:"",role:A(g.required_signoff_roles).join(", ")||V(g.sign_off_role,"Stage Gate"),wo:V(g.work_order_id),st:V(g.stage_id||g.name),sr:V(g.status||g.state),b,rs:V(g.blocker_reason||g.objective||g.summary),err:V(g.blocker_reason||g.error)});});
+    A(snap.work_orders).forEach((w)=>{if(!w||typeof w!=="object")return;const b=normBkt(w.status||w.state),wid=V(w.work_order_id||w.id);if(b)put({id:wid||V(w.title,"wo"),src:"work_orders",t:V(w.title||wid,"Work Order"),ag:V(w.assigned_agent||w.agent||(A(w.agents)[0])),role:V(w.stage,"Work Order"),wo:wid,st:V(w.stage),sr:V(w.status||w.state),b,rs:V(w.waiting_reason||w.blocker||w.summary),err:V(w.error||w.blocker)});});
+    return Array.from(m.values());
+  }
+
+  async function inspectLogs(ag,wo){
+    if(!ag){S.tab="events";renderDrawer();return;}
+    S.ag=ag;renderRoster();
+    const hd="Logs — @"+ag;
+    openDocModal(hd,"Fetching live tail…","Loading live logs…");
+    try{
+      const r=await callTool("oase_mission_action",{action:"inspect_agent_logs",project_id:curPid(),agent:ag,tail:120});
+      if(r&&r.isError){openDocModal(hd,"Hub error",(r.content&&r.content[0]&&r.content[0].text)||"Log fetch failed");return;}
+      const sc=(r&&r.structuredContent)||{},lg=V(sc.logs||(r&&r.content&&r.content[0]&&r.content[0].text),"(Empty logs)");
+      const safeLg=lg.replace(/```/g,"`\u200b``");
+      openDocModal(hd,(sc.returned_lines?("Last "+sc.returned_lines+"/"+(sc.total_lines||sc.returned_lines)+" lines"):"Live")+(wo?(" · "+wo):""),"```text\n"+safeLg+"\n```");
+    }catch(e){openDocModal(hd,"RPC error",String(e));}
+  }
+
+  async function refresh(expPid,manual){
+    if(sInF)return;sInF=true;
+    const rb=$("refresh-btn");if(rb){rb.disabled=true;rb.textContent="\u21BB Refreshing\u2026";}
+    try{
+      const a={},pid=expPid!==undefined?expPid:curPid(),sl=curSlug();
+      if(pid)a.project_id=pid;if(sl)a.program_slug=sl;if(S.ti&&S.ti.session_id)a.session_id=S.ti.session_id;
+      const res=await callTool("oase_mission_snapshot",a);
+      if(res&&res.isError)toast((res.content&&res.content[0]&&res.content[0].text)||"Snapshot refresh failed",true);
+      else if(res&&res.structuredContent){ingest(res.structuredContent);if(manual)toast("Snapshot refreshed.",false);}
+    }catch(e){toast("Snapshot RPC error: "+String(e),true);}
+    finally{sInF=false;if(rb){rb.disabled=false;rb.textContent="\u21BB Refresh";}}
+  }
+
+  function ingest(snap){
+    if(!snap||typeof snap!=="object")return;
+    S.snap=snap;
+    toast(snap.hub_error?("Hub unavailable (fail-closed): "+snap.hub_error):"",Boolean(snap.hub_error));
+    const si=$("program-slug-input");if(si&&snap.program_slug&&!si.value)si.value=snap.program_slug;
+    if(!S.env){
+      if(A(snap.attention_queue).length)S.env=snap.attention_queue[0];
+      else if(A(snap.storyline).length&&A(snap.storyline[0].envelopes).length)S.env=snap.storyline[0].envelopes[0];
+    }
+    renderAll();
+  }
+
+  function mkTbl(cols,rows){
+    const t=mk("table","econ-table"),th=mk("thead"),hr=mk("tr"),tb=mk("tbody");
+    cols.forEach((c)=>hr.appendChild(mk("th","",c)));th.appendChild(hr);t.appendChild(th);
+    rows.forEach((r)=>{const tr=mk("tr");r.forEach((v)=>tr.appendChild(mk("td","",v)));tb.appendChild(tr);});
+    t.appendChild(tb);return t;
+  }
+
+  function roGrid(fields){
+    const g=mk("div","gate-grid");
+    fields.forEach((f)=>{const w=mk("div","gate-field"),i=mk("input");i.type="text";i.readOnly=true;i.value=V(f.value);w.append(mk("label","",f.label||f.key||"Field"),i);g.appendChild(w);});
+    return g;
+  }
+
+  function renderTop(){
+    const sn=S.snap,sel=$("project-select");
+    if(sel&&sn){
+      sel.textContent="";
+      const ps=A(sn.projects);
+      if(!ps.length){const o=mk("option","",sn.selected_project_id?(sn.selected_project_name||sn.selected_project_id):"(No accessible projects)");o.value=sn.selected_project_id||"";sel.appendChild(o);}
+      else{
+        const e=mk("option","","-- Select Campaign Project --");e.value="";sel.appendChild(e);
+        ps.forEach((p)=>{const o=mk("option","",p.name&&p.name!==p.id?(p.name+" ("+p.id.slice(0,8)+")"):p.id);o.value=p.id;if(p.id===sn.selected_project_id)o.selected=true;sel.appendChild(o);});
+      }
+    }
+    const rtt=$("rtt-badge");if(rtt)rtt.textContent=(sn&&typeof sn.rtt_ms==="number")?("RTT: "+sn.rtt_ms.toFixed(0)+" ms"):"RTT: --";
+    const sb=$("sanitize-badge");
+    if(sb&&sn&&sn.sanitize_summary){const ss=sn.sanitize_summary;sb.textContent="sanitizeView: "+ss.verified_envelopes+"/"+ss.total_envelopes+" verified";sb.className=ss.unverified_envelopes>0?"badge badge-warn":"badge badge-ok";}
+    const eb=$("economics-badge");
+    if(eb){
+      const ec=sn&&sn.economics;
+      if(ec&&typeof ec==="object"){
+        const hs=typeof ec.cache_hit_rate_pct==="number"?(ec.cache_hit_rate_pct.toFixed(1)+"% hit"):V(ec.cache_hit_rate_pct,"NOT_ASSESSED");
+        eb.textContent="API: "+Number(ec.total_api_calls||0)+" calls · "+hs+" · "+fmtB(ec.total_bytes_avoided)+" saved";
+        eb.className=Number(ec.cache_hits||0)>0?"badge badge-ok":"badge";
+      }else{eb.textContent="API: 0 calls · NOT_ASSESSED · 0 B saved";eb.className="badge";}
+    }
+    const rb=$("rbac-badge");
+    if(rb){const rc=sn&&sn.rbac;if(rc&&rc.hub_role&&rc.hub_role!=="unknown"){rb.style.display="inline-flex";rb.textContent=rc.can_kickoff_campaign?"Admin·Kickoff":rc.hub_role;rb.className=rc.can_kickoff_campaign?"badge badge-ok":"badge";}else rb.style.display="none";}
+    const lb=$("liab-tab-btn");
+    if(lb){const c2=(sn&&sn.summary_counts)||{},lt=Number(c2.liabilities||0);lb.textContent=lt?("Liabilities ("+Number(c2.liabilities_open||0)+"/"+lt+")"):"Liabilities";}
+    const u=$("updated-at-label");if(u&&sn)u.textContent=sn.generated_at_utc?("Snapshot: "+sn.generated_at_utc):"";
+  }
+
+  function renderStrip(){
+    const c=(S.snap&&S.snap.summary_counts)||{};
+    [["count-needs-you",c.needs_you],["count-working",c.working],["count-waiting",c.waiting],["count-done",c.done],["count-alert",c.alert]].forEach(([i,v])=>{const n=$(i);if(n)n.textContent=V(v,"0");});
+    Q(".metric-chip[data-status-bucket]").forEach((b)=>{const on=S.bk===b.getAttribute("data-status-bucket");b.classList.toggle("active",on);b.setAttribute("aria-pressed",on?"true":"false");});
+  }
+
+  function renderBucket(){
+    const p=$("status-bucket-panel");if(!p)return;p.textContent="";
+    const bk=S.bk;if(!bk){p.style.display="none";return;}
+    p.style.display="block";
+    const [lbl,pl,cls]=BM[bk]||BM.working,items=bktItems(S.snap,bk);
+    const hdr=mk("div","roster-row");hdr.style.marginBottom="6px";
+    const l=mk("div"),cnt=mk("span",pl,String(items.length));cnt.style.marginLeft="6px";
+    l.append(mk("strong","",lbl+" Items"),cnt);
+    hdr.append(l,btn("","Close \u2715",()=>{S.bk=null;renderStrip();renderBucket();}));
+    p.appendChild(hdr);
+    if(!items.length){p.appendChild(mk("div","empty-state","No items currently in "+lbl+"."));return;}
+
+    items.forEach((it)=>{
+      const card=mk("div","status-item-card"+(cls?" "+cls:"")),top=mk("div","roster-row"),tw=mk("div"),ct=mk("strong");
+      mdInline(ct,it.t||it.ag||it.id);tw.appendChild(ct);
+      if(it.wo){const wb=mk("span","badge mono-sm",it.wo);wb.style.marginLeft="6px";tw.appendChild(wb);}
+      top.append(tw,mk("span",pl,it.sr||lbl));card.appendChild(top);
+      const mp=[];if(it.role)mp.push("Role: "+it.role);if(it.ag&&it.ag!==it.t)mp.push("Agent: @"+it.ag);if(it.st&&it.st!==it.t)mp.push("Stage: "+it.st);if(it.act)mp.push("Activity: "+it.act);
+      if(mp.length)card.appendChild(mk("div","meta-sm",mp.join(" · ")));
+      if(bk==="alert"){const ab=mk("div","alert-detail-box");ab.appendChild(mdBlock(it.err||it.rs||"Alert reported; inspect logs."));card.appendChild(ab);}
+      else if(bk==="waiting"){const wb2=mk("div","alert-detail-box");wb2.style.background="var(--b2)";wb2.style.borderColor="var(--fw)";wb2.style.color="var(--f1)";wb2.appendChild(mdBlock(it.rs&&!/^(blocked|waiting|idle)$/i.test(it.rs)?it.rs:"Agent waiting ("+(it.act||"blocked")+") with no status message yet; inspect logs or send guidance."));card.appendChild(wb2);}
+      else if(it.rs){const rd=mdBlock(it.rs);rd.className="md md-wrap";card.appendChild(rd);}
+      if(bk==="waiting"||bk==="alert"){
+        const cx=[];if(it.lts&&it.lts!==it.rs)cx.push("Last: "+it.lts);if(it.wot)cx.push("WO: "+it.wot);
+        const eh=it.env&&it.env.human_view&&it.env.human_view.headline;if(eh&&eh!==it.rs)cx.push("Update: "+eh);
+        if(cx.length){const cd=mk("div","meta-sm");mdInline(cd,cx.join(" · "));card.appendChild(cd);}
+      }
+
+      const tgt=it.ag||"science-program-lead";
+      if(bk==="needs_you"&&it.sdec){mkScionDec(it.sdec,card);}
+      else if(bk==="waiting"||bk==="alert"||bk==="needs_you"){
+        const f=mk("div","inline-address-form"),inp=mk("input","inline-note-input"),acts=mk("div","inline-actions");
+        inp.type="text";
+        inp.placeholder=bk==="waiting"?"Send instruction, answer, or unblock guidance...":bk==="alert"?"Enter remediation guidance or override rationale...":"Enter sign-off rationale or revision note...";
+        f.appendChild(inp);
+        if(bk==="waiting"){
+          const wGo=(b,res,req)=>{const nt=inp.value.trim();if(req&&!nt){toast("Enter guidance before Send & Wake.",true);return;}runAct(b,{action:"address_waiting_item",project_id:curPid(),agent:tgt,recipient:tgt,work_order_id:it.wo||undefined,note:nt||undefined,resolution:res},"Dispatched "+res+" to @"+tgt+".",()=>{inp.value="";});};
+          const b1=btn("btn-primary","Send & Wake"),b2=btn("btn-success","Approve / Continue");
+          b1.addEventListener("click",()=>wGo(b1,"send_and_wake",true));b2.addEventListener("click",()=>wGo(b2,"approve_continue",false));
+          acts.append(b1,b2,btn("","Inspect Logs",()=>inspectLogs(it.ag,it.wo)));
+        }else if(bk==="alert"){
+          const aGo=(b,res)=>{const nt=inp.value.trim();if(!nt){toast("Enter remediation note before '"+res+"'.",true);return;}runAct(b,{action:"address_alert_item",project_id:curPid(),agent:tgt,recipient:tgt,work_order_id:it.wo||undefined,note:nt,resolution:res},"Alert "+res+" dispatched.",()=>{inp.value="";});};
+          const b1=btn("btn-danger","Resolve / Unblock"),b2=btn("btn-warning","Retry"),b3=btn("","Escalate to Lead");
+          b1.addEventListener("click",()=>aGo(b1,"resolve"));b2.addEventListener("click",()=>aGo(b2,"retry"));b3.addEventListener("click",()=>aGo(b3,"escalate"));
+          acts.append(b1,b2,b3,btn("","Inspect Logs",()=>inspectLogs(it.ag,it.wo)));
+        }else{
+          const nGo=(b,ok)=>{
+            const nt=inp.value.trim();if(!nt){toast("Enter rationale or revision note first.",true);return;}
+            const pid=curPid(),pl=it.src==="staged_drafts"&&it.draft?{action:"draft_sign_off",project_id:pid,receipt_path:it.draft.receipt_path||"",receipt_id:it.draft.receipt_id||"",payload_sha256:it.draft.payload_sha256||"",decision:ok?"APPROVE":"REJECT",rationale:nt}:it.env&&it.env.sha256_verbatim?{action:"gate_decision",project_id:pid,program_slug:curSlug(),agent:tgt,work_order_id:it.wo||"UNSPECIFIED",decision:ok?"APPROVE":"REVISE",sha256_verbatim:it.env.sha256_verbatim,rationale:nt}:{action:ok?"approve_advance_gate":"request_revision",project_id:pid,program_slug:curSlug(),stage_id:it.st||undefined,work_order_id:it.wo||undefined,rationale:nt,note:nt};
+            runAct(b,pl,(ok?"Approval":"Revision")+" dispatched.",()=>{inp.value="";});
+          };
+          const b1=btn("btn-success","Approve"),b2=btn("btn-warning","Request Revision");
+          b1.addEventListener("click",()=>nGo(b1,true));b2.addEventListener("click",()=>nGo(b2,false));
+          acts.append(b1,b2,btn("","Inspect Logs",()=>inspectLogs(it.ag,it.wo)));
+        }
+        f.appendChild(acts);card.appendChild(f);
+      }else{
+        const acts=mk("div","inline-actions");
+        acts.append(btn("","Inspect Logs",()=>inspectLogs(it.ag,it.wo)),btn("btn-primary","Inspect Output",()=>{S.tab=it.wo?"work-orders":"verbatim";if(it.env)S.env=it.env;renderDrawer();}));
+        card.appendChild(acts);
+      }
+      p.appendChild(card);
+    });
+  }
+
+  function renderWetLab(){
+    const e=$("wet-lab-banner");if(!e)return;e.textContent="";
+    const w=S.snap&&S.snap.wet_lab_gate;
+    if(!w||typeof w!=="object"||w.wet_lab_gate_reached!==true){e.style.display="none";return;}
+    e.style.display="block";e.appendChild(mk("strong","","Wet-Lab Gate Reached — Autonomous Compute Paused"));
+    if(w.reason){const sp=mk("span","",w.reason);sp.style.marginLeft="8px";e.appendChild(sp);}
+  }
+
+  function renderTri(){
+    const g=$("tri-card-grid");if(!g)return;g.textContent="";
+    const t=S.snap&&S.snap.tri_card_summary;if(!t||typeof t!=="object"){g.style.display="none";return;}
+    g.style.display="grid";
+
+    const rc=mk("div","tri-card"),rb=mk("div","tri-card-body"),rd=t.results;
+    rc.appendChild(mk("div","tri-card-head","Results"));
+    if(rd&&typeof rd==="object"){
+      if(rd.headline||rd.summary)rb.appendChild(mdBlock(rd.headline||rd.summary));
+      if(A(rd.bullets).length){const ul=mk("ul","md-ul");rd.bullets.slice(0,4).forEach((b)=>{const li=mk("li");mdInline(li,b);ul.appendChild(li);});rb.appendChild(ul);}
+      if(A(rd.metrics).length){const mr=mk("div","metrics-row");rd.metrics.slice(0,6).forEach((m)=>mr.appendChild(mk("span","metric-pill",(m.key||m.label||"metric")+"="+V(m.value))));rb.appendChild(mr);}
+    }else rb.appendChild(mdBlock(V(rd,"No structured results yet.")));
+    rc.appendChild(rb);g.appendChild(rc);
+
+    const ac=mk("div","tri-card"),ad=t.analysis_ai&&typeof t.analysis_ai==="object"?t.analysis_ai:{summary:V(t.analysis_ai)},ah=mk("div","tri-card-head"),vs=(ad.verification&&ad.verification.status)||"NOT_ASSESSED";
+    ah.append(mk("span","","Analysis (AI)"),mk("span","badge "+(vs==="VERIFIED"?"badge-ok":vs==="UNVERIFIED_CLAIMS"?"badge-err":"badge-warn"),vs));
+    const ab=mk("div","tri-card-body");ab.appendChild(mdBlock(ad.summary||ad.headline||ad.text||"No AI synthesis available."));
+    ac.append(ah,ab);
+    if(ad.verbatim_raw){
+      const aa=mk("div","tri-actions");
+      aa.appendChild(btn("","View Verbatim",()=>{S.env={agent:ad.agent||"science-program-lead",verbatim_raw:ad.verbatim_raw,sha256_verbatim:ad.sha256_verbatim||"",verification:ad.verification||{status:vs}};S.tab="verbatim";renderDrawer();}));
+      ac.appendChild(aa);
+    }
+    g.appendChild(ac);
+
+    const dc=mk("div","tri-card"),dd=t.decisions_needed;
+    dc.appendChild(mk("div","tri-card-head","Decisions Needed"));
+    let ds="",dw="",dt="No pending decisions.";
+    if(dd&&typeof dd==="object"&&!Array.isArray(dd)){ds=V(dd.stage_id);dw=V(dd.work_order_id);dt=V(dd.summary||dd.headline||dd.prompt,"Sponsor decision required.");}
+    else if(Array.isArray(dd))dt=dd.map((x)=>x&&typeof x==="object"?(x.title||x.summary||""):V(x)).filter(Boolean).join(" · ")||"Sponsor decision required.";
+    else if(dd)dt=V(dd);
+    const db2=mk("div","tri-card-body");db2.appendChild(mdBlock(dt));dc.appendChild(db2);
+    const ni=mk("input");ni.type="text";ni.placeholder="Rationale, revision note, or question...";ni.style.width="100%";dc.appendChild(ni);
+    const aw=mk("div","tri-actions");
+    [["approve_advance_gate","Approve & Advance Gate","btn-primary"],["request_revision","Request Revision","btn-warning"],["ask_science_lead","Ask Science Program Lead",""]].forEach(([act,lbl,cls])=>{
+      const b=btn(cls,lbl);
+      b.addEventListener("click",()=>{
+        const nt=ni.value.trim();if(!nt){toast("Enter a rationale, note, or question before '"+lbl+"'.",true);return;}
+        const pl={action:act,project_id:curPid(),program_slug:curSlug(),stage_id:ds||undefined,work_order_id:dw||undefined};
+        if(act==="approve_advance_gate")pl.rationale=nt;else if(act==="request_revision"){pl.note=nt;pl.rationale=nt;}else{pl.question=nt;pl.note=nt;}
+        runAct(b,pl,lbl+" dispatched.",()=>{ni.value="";});
+      });
+      aw.appendChild(b);
+    });
+    dc.appendChild(aw);g.appendChild(dc);
+  }
+
+  function renderAttn(){
+    const c=$("attention-banner");if(!c)return;c.textContent="";
+    const q=A(S.snap&&S.snap.attention_queue),pd=A(S.snap&&S.snap.staged_drafts).filter((d)=>d&&d.status==="STAGED_AWAITING_SIGN_OFF"),sdecs=A(S.snap&&S.snap.scion_decisions&&S.snap.scion_decisions.pending);
+    if(!q.length&&!pd.length&&!sdecs.length){c.style.display="none";return;}
+    c.style.display="block";
+    sdecs.forEach((d)=>{
+      const card=mk("div","attention-card"),h=mk("div","roster-row"),l=mk("div"),ts=mk("strong","",V(d.question||d.ref,"Scion Signoff"));
+      ts.style.marginLeft="8px";l.append(mk("span","badge pill-needs-you",d.is_single_choice_signoff?"Scion Signoff":"Scion Decision"),ts);
+      h.append(l,mk("span","meta-sm mono-sm",(d.asker_agent_name?("@"+d.asker_agent_name+" · "):"")+V(d.ref||d.row_id)));
+      card.appendChild(h);mkScionDec(d,card);c.appendChild(card);
+    });
+    q.forEach((aq)=>{
+      const card=mk("div","attention-card"),h=mk("div","roster-row"),l=mk("div"),ts=mk("strong","","@"+(aq.agent||"agent")+(aq.work_order_id?(" · "+aq.work_order_id):""));
+      ts.style.marginLeft="8px";l.append(mk("span",pill(aq.state||"Needs You"),aq.state||"Needs You"),ts);
+      h.append(l,mk("span","meta-sm mono-sm","sha256:"+V(aq.sha256_verbatim).slice(0,16)+"\u2026"));
+      const gf=aq.human_view&&A(aq.human_view.gate_fields).length?aq.human_view.gate_fields:[{label:"Agent",value:aq.agent||""},{label:"Work Order",value:aq.work_order_id||"UNSPECIFIED"},{label:"SHA-256 Lock",value:aq.sha256_verbatim||""}];
+      const row=mk("div","inline-actions"),ni=mk("input");ni.type="text";ni.placeholder="Optional gate rationale / conditions...";ni.style.flex="1 1 180px";row.appendChild(ni);
+      [["APPROVE","Approve","btn-primary"],["REVISE","Revise","btn-warning"],["DEFER","Defer",""]].forEach(([dec,lbl,cls])=>{
+        const b=btn(cls,lbl);
+        b.addEventListener("click",()=>runAct(b,{action:"gate_decision",project_id:curPid()||aq.project_id||"",program_slug:curSlug(),agent:aq.agent||"science-program-lead",work_order_id:aq.work_order_id||"UNSPECIFIED",decision:dec,sha256_verbatim:aq.sha256_verbatim||"",rationale:ni.value.trim()},"Signed GATE_DECISION ("+dec+") dispatched."));
+        row.appendChild(b);
+      });
+      card.append(h,mk("pre","verbatim-pre",aq.verbatim_raw||""),roGrid(gf),row);c.appendChild(card);
+    });
+    pd.forEach((sd)=>{
+      const card=mk("div","attention-card"),h=mk("div","roster-row"),l=mk("div"),ts=mk("strong","",(sd.target_system||"target")+" · "+(sd.receipt_id||"draft"));
+      ts.style.marginLeft="8px";l.append(mk("span","badge pill-needs-you","Draft Sign-Off"),ts);
+      h.append(l,mk("span","meta-sm mono-sm","sha256:"+V(sd.payload_sha256).slice(0,16)+"\u2026"));
+      const df=A(sd.readonly_review_fields).length?sd.readonly_review_fields:[{label:"Target System",value:sd.target_system||""},{label:"Draft Format",value:sd.draft_format||""},{label:"Payload SHA-256",value:sd.payload_sha256||""},{label:"Human Sign-Off Required",value:"true"}];
+      const row=mk("div","inline-actions"),ni=mk("input");ni.type="text";ni.placeholder="Required human sign-off rationale...";ni.style.flex="1 1 180px";row.appendChild(ni);
+      [["APPROVE","Approve Draft","btn-primary"],["REJECT","Reject Draft","btn-warning"]].forEach(([dec,lbl,cls])=>{
+        const b=btn(cls,lbl);
+        b.addEventListener("click",()=>{const r=ni.value.trim();if(!r){toast("Enter human rationale first.",true);return;}runAct(b,{action:"draft_sign_off",project_id:curPid(),receipt_path:sd.receipt_path||"",receipt_id:sd.receipt_id||"",payload_sha256:sd.payload_sha256||"",decision:dec,rationale:r},"Recorded DraftStagingReceipt sign-off ("+dec+").");});
+        row.appendChild(b);
+      });
+      card.append(h,roGrid(df),row);c.appendChild(card);
+    });
+  }
+
+  function renderRoster(){
+    const r=A(S.snap&&S.snap.roster),tot=$("roster-total-badge");if(tot)tot.textContent=String(r.length);
+    const fw=$("roster-filters");
+    if(fw){fw.textContent="";["All","Needs You","Working","Waiting","Done","Alert"].forEach((t)=>{const n=t==="All"?r.length:r.filter((x)=>x.state===t).length;fw.appendChild(btn("filter-btn"+(S.rf===t?" active":""),t+" ("+n+")",()=>{S.rf=t;renderRoster();}));});}
+    const ss=$("steer-agent-select");
+    if(ss){
+      const pv=ss.value,ns=["science-program-lead","controller"];r.forEach((x)=>{if(x.name&&!ns.includes(x.name))ns.push(x.name);});
+      ss.textContent="";ns.forEach((n)=>{const o=mk("option","","@"+n);o.value=n;if(n===pv||(S.ag&&n===S.ag))o.selected=true;ss.appendChild(o);});
+    }
+    const le=$("roster-list");if(!le)return;le.textContent="";
+    const fl=S.rf==="All"?r:r.filter((x)=>x.state===S.rf);
+    if(!fl.length){le.appendChild(mk("div","empty-state",!r.length?"No active agents in selected project.":"No agents in state '"+S.rf+"'."));return;}
+    fl.forEach((ag)=>{
+      const it=mk("div","roster-item"+(S.ag===ag.name?" selected":"")),top=mk("div","roster-row");
+      top.append(mk("span","roster-name",ag.name),mk("span",pill(ag.state),ag.state));it.appendChild(top);
+      if(ag.work_order_id)it.appendChild(mk("div","mono-sm",ag.work_order_id));
+      const rt=mk("div","roster-task");mdInline(rt,ag.task_summary||ag.phase||"");it.appendChild(rt);
+      it.addEventListener("click",()=>{S.ag=S.ag===ag.name?null:ag.name;if(ag.latest_envelope){S.env=ag.latest_envelope;S.tab="verbatim";}renderRoster();renderStory();renderDrawer();});
+      le.appendChild(it);
+    });
+  }
+
+  async function openArt(p){
+    S.tab="artifact";S.art={path:p,body:"",sha256:"",loading:true,error:""};
+    const i=$("artifact-path-input");if(i)i.value=p;renderDrawer();
+    try{
+      const r=await callTool("oase_mission_action",{action:"read_artifact",project_id:curPid(),path:p});
+      if(r&&r.isError)S.art={path:p,body:"",sha256:"",loading:false,error:(r.content&&r.content[0]&&r.content[0].text)||"WebDAV read failed"};
+      else if(r&&r.structuredContent)S.art={path:r.structuredContent.path||p,body:r.structuredContent.body||"",sha256:r.structuredContent.sha256||"",loading:false,error:""};
+      else S.art={path:p,body:(r&&r.content&&r.content[0]&&r.content[0].text)||"",sha256:"",loading:false,error:""};
+    }catch(e){S.art={path:p,body:"",sha256:"",loading:false,error:String(e)};}
+    renderDrawer();
+  }
+
+  function renderStory(){
+    const feed=$("storyline-feed"),fc=$("storyline-filter-chip");
+    if(fc){fc.style.display=S.ag?"inline-flex":"none";if(S.ag)fc.textContent="Filtered: @"+S.ag+" \u2715";}
+    if(!feed)return;feed.textContent="";
+    const all=A(S.snap&&S.snap.storyline),vis=S.ag?all.filter((m)=>A(m.agents).includes(S.ag)):all;
+    if(!vis.length){feed.appendChild(mk("div","empty-state",S.ag?("No milestones for @"+S.ag+"."):"No scientific storyline milestones yet."));return;}
+    vis.forEach((ms)=>{
+      const card=mk("div","milestone-card"),top=mk("div","milestone-top"),tw=mk("div"),sb=mk("span","badge",ms.stage||"Stage"),mt=mk("span","milestone-title");
+      sb.style.marginRight="6px";mdInline(mt,ms.title||ms.work_order_id||"Milestone");tw.append(sb,mt);
+      top.append(tw,mk("span",pill(ms.status||"Working"),ms.status||"Working"));card.appendChild(top);
+      if(A(ms.agents).length)card.appendChild(mk("div","meta-sm","Agents: "+ms.agents.map((a)=>"@"+a).join(", ")+(ms.updated_at?(" · "+ms.updated_at):"")));
+      if(A(ms.envelopes).length){
+        const hv=ms.envelopes[0].human_view||{};
+        if(A(hv.summary_bullets).length){const ul=mk("ul","md-ul");hv.summary_bullets.slice(0,3).forEach((b)=>{const li=mk("li");mdInline(li,b);ul.appendChild(li);});card.appendChild(ul);}
+        if(A(hv.metrics).length){const mr=mk("div","metrics-row");hv.metrics.forEach((m)=>mr.appendChild(mk("span","metric-pill"+(m.verified===false?" badge-warn":""),(m.key||"metric")+"="+m.value+(m.verified===false?" [UNVERIFIED]":""))));card.appendChild(mr);}
+      }
+      const ch=A(ms.provenance_chips);
+      if(ch.length||A(ms.envelopes).length){
+        const cr=mk("div","chips-row");
+        if(A(ms.envelopes).length)cr.appendChild(btn("prov-chip","[Verbatim SHA-256 \u2197]",()=>{S.env=ms.envelopes[0];S.tab="verbatim";renderDrawer();}));
+        ch.forEach((c)=>cr.appendChild(btn("prov-chip","["+(c.label||c.ref||"ref")+" \u2197]",()=>{if(c.artifact_path)openArt(c.artifact_path);else if(A(ms.envelopes).length){S.env=ms.envelopes[0];S.tab="verbatim";renderDrawer();}})));
+        card.appendChild(cr);
+      }
+      feed.appendChild(card);
+    });
+  }
+
+  function renderDrawer(){
+    Q(".tab-btn").forEach((b)=>b.classList.toggle("active",b.getAttribute("data-tab")===S.tab));
+    const ab=$("drawer-artifact-bar");if(ab)ab.style.display=S.tab==="artifact"?"flex":"none";
+    const me=$("drawer-meta"),be=$("drawer-body");if(!be||!me)return;
+
+    if(S.tab==="verbatim"){
+      const e=S.env;if(!e){me.textContent="No verbatim message selected";be.textContent="Click any agent or milestone to inspect bit-exact verbatim text.";return;}
+      me.textContent="@"+(e.agent||"agent")+" | sha256:"+(e.sha256_verbatim||"")+" | "+((e.verification&&e.verification.status)||"VERIFIED");
+      be.textContent=e.verbatim_raw||"";return;
+    }
+    if(S.tab==="work-orders"){
+      be.textContent="";const wos=A(S.snap&&S.snap.work_orders);me.textContent="Work Orders ("+wos.length+")";
+      if(!wos.length){be.textContent="No WO-* work orders in the live campaign snapshot yet.";return;}
+      const g=mk("div","wo-dec-list");
+      wos.forEach((w)=>{
+        const wid=V(w.work_order_id||w.id,"WO"),st=V(w.status||w.state,"Working"),c=mk("div","stage-card"),top=mk("div","roster-row"),tw=mk("div"),wb=mk("span","badge mono-sm",wid),wt=mk("strong");
+        wb.style.marginRight="6px";mdInline(wt,w.title||wid);tw.append(wb,wt);top.append(tw,mk("span",pill(st),st));c.appendChild(top);
+        const ags=A(w.agents).length?w.agents:(w.agent?[w.agent]:[]),mp=[];
+        if(w.stage)mp.push("Stage: "+w.stage);if(ags.length)mp.push("Agents: "+ags.map((a)=>"@"+a).join(", "));if(w.updated_at||w.updated_at_utc)mp.push("Updated: "+(w.updated_at||w.updated_at_utc));
+        if(mp.length)c.appendChild(mk("div","meta-sm",mp.join(" · ")));
+        if(w.summary&&w.summary!==w.title){const sm=mdBlock(w.summary);sm.className="md md-wrap";c.appendChild(sm);}
+        const ch=A(w.provenance_chips);
+        if(ch.length){const cr=mk("div","chips-row");ch.forEach((x)=>cr.appendChild(btn("prov-chip","["+(x.label||x.ref||"ref")+" \u2197]",()=>{if(x.artifact_path)openArt(x.artifact_path);})));c.appendChild(cr);}
+        const acts=mk("div","inline-actions");
+        acts.appendChild(btn("btn-primary","Inspect WO",()=>{
+          const txt=V(w.full_text)||JSON.stringify(w,null,2);
+          const meta=[wid,w.revision!=null?("r"+w.revision):"",st,w.stage||"",w.source_path||""].filter(Boolean).join(" · ");
+          openDocModal(wid+" — "+V(w.title||wid),meta,txt);
+        }));
+        c.appendChild(acts);g.appendChild(c);
+      });
+      be.appendChild(g);return;
+    }
+    if(S.tab==="decision-log"){
+      be.textContent="";const ds=A(S.snap&&S.snap.decision_log);me.textContent="Decision Log ("+ds.length+")";
+      if(!ds.length){be.textContent="No DEC-* decision log entries in the live campaign snapshot yet.";return;}
+      const g=mk("div","wo-dec-list");
+      ds.forEach((d,i)=>{
+        const did=V(d.decision_id||d.id,"DEC-"+String(i+1).padStart(3,"0")),st=V(d.outcome||d.status,"Recorded"),bk=normBkt(st),c=mk("div","stage-card"),top=mk("div","roster-row"),tw=mk("div"),db=mk("span","badge mono-sm",did),dt=mk("strong");
+        db.style.marginRight="6px";mdInline(dt,d.title||did);tw.append(db,dt);top.append(tw,mk("span",bk?BM[bk][1]:"badge",st));c.appendChild(top);
+        const mp=[];if(d.date||d.timestamp_utc)mp.push("Date: "+(d.date||d.timestamp_utc));if(d.owner||d.decided_by||d.approver)mp.push("Owner: "+(d.owner||d.decided_by||d.approver));
+        if(mp.length)c.appendChild(mk("div","meta-sm",mp.join(" · ")));
+        const bt=V(d.rationale||d.summary||d.body);if(bt){const bd=mdBlock(bt);bd.className="md md-wrap";c.appendChild(bd);}
+        const wos=[];A(d.work_orders).forEach((w)=>{if(w&&!wos.includes(V(w)))wos.push(V(w));});if(d.work_order_id&&!wos.includes(V(d.work_order_id)))wos.push(V(d.work_order_id));
+        (bt.match(/\bWO-\d+(?:-r\d+)?\b/gi)||[]).forEach((w)=>{const u=w.toUpperCase();if(!wos.includes(u))wos.push(u);});
+        if(wos.length){const wr=mk("div","chips-row");wos.forEach((w)=>wr.appendChild(btn("prov-chip",w,()=>{S.tab="work-orders";renderDrawer();})));c.appendChild(wr);}
+        const acts=mk("div","inline-actions");
+        acts.appendChild(btn("btn-primary","Inspect Decision",()=>{
+          const txt=V(d.full_text)||V(d.rationale||d.summary||d.body)||JSON.stringify(d,null,2);
+          const meta=[did,st,d.date||d.timestamp_utc||"",d.source_path||""].filter(Boolean).join(" · ");
+          openDocModal(did+" — "+V(d.title||did),meta,txt);
+        }));
+        c.appendChild(acts);g.appendChild(c);
+      });
+      be.appendChild(g);return;
+    }
+    if(S.tab==="liabilities"){
+      be.textContent="";const ls=A(S.snap&&S.snap.liabilities),lo=Number((S.snap&&S.snap.summary_counts&&S.snap.summary_counts.liabilities_open)||0);
+      me.textContent="Liabilities ("+lo+"/"+ls.length+")";if(!ls.length){be.textContent="No liabilities.";return;}
+      const g=mk("div","wo-dec-list");
+      ls.forEach((x)=>{
+        const c=mk("div","stage-card"),top=mk("div","roster-row"),tw=mk("div"),ib=mk("span","badge mono-sm",V(x.id,"L")),st=V(x.status,"Open"),cl=/mitigated|closed/i.test(st);
+        ib.style.marginRight="6px";tw.append(ib,mk("strong","",V(x.title||x.id)));top.append(tw,mk("span",cl?"badge badge-ok":"badge badge-warn",(x.severity?x.severity+"·":"")+st));c.appendChild(top);
+        if(x.liability)c.appendChild(mk("div","meta-sm",x.liability));
+        if(x.resolution)c.appendChild(mk("div","meta-sm",x.resolution));
+        if(x.body_markdown)c.appendChild(btn("btn-primary","Inspect",()=>openDocModal(V(x.id)+" — "+V(x.title),V(x.severity)+" · "+st,x.body_markdown)));
+        g.appendChild(c);
+      });
+      be.appendChild(g);return;
+    }
+    if(S.tab==="artifact"){
+      const a=S.art;me.textContent=a.path?(a.path+(a.sha256?(" | sha256:"+a.sha256.slice(0,16)+"\u2026"):"")):"WebDAV Layer-0";
+      be.textContent=a.loading?("Fetching WebDAV artifact: "+a.path+" ..."):a.error?("FAIL-CLOSED WEBDAV ERROR:\n"+a.error):(a.body||"Enter a /workspace path above or click an [artifact \u2197] chip.");return;
+    }
+    if(S.tab==="economics"){
+      const ec=S.snap&&S.snap.economics;be.textContent="";
+      if(!ec||typeof ec!=="object"){me.textContent="Economics: NOT_ASSESSED";be.textContent="No campaign economics ledger snapshot yet (NOT_ASSESSED).";return;}
+      me.textContent="gate_policy: "+V(ec.gate_policy,"LOGGED_NOT_GATED")+" | "+V(ec.schema,"oase.economics-ledger.v1");
+      const hs=typeof ec.cache_hit_rate_pct==="number"?(ec.cache_hit_rate_pct.toFixed(2)+"%"):V(ec.cache_hit_rate_pct,"NOT_ASSESSED"),ls=typeof ec.mean_latency_ms==="number"?(ec.mean_latency_ms.toFixed(2)+" ms"):V(ec.mean_latency_ms,"NOT_ASSESSED");
+      let ts="NOT_ASSESSED";if(ec.tokens&&typeof ec.tokens==="object"){const tc=ec.tokens.estimated_cost_usd;ts=Number(ec.tokens.total_tokens||0)+" tok ("+Number(ec.tokens.total_calls||0)+" calls, cost="+(typeof tc==="number"?("$"+tc.toFixed(6)):V(tc,"NOT_ASSESSED"))+")";}
+      be.appendChild(mk("div","econ-summary-line","Total API Calls: "+Number(ec.total_api_calls||0)+" | Cache Hits: "+Number(ec.cache_hits||0)+" ("+hs+") | Bytes Rx: "+fmtB(ec.total_bytes_received)+" | Bytes Saved: "+fmtB(ec.total_bytes_avoided)+" | Mean Latency: "+ls+" | Metered Tokens: "+ts));
+      const ph=ec.per_host&&typeof ec.per_host==="object"?ec.per_host:{},ks=Object.keys(ph).sort();
+      if(!ks.length){be.appendChild(mk("div","meta-sm","No external API or WebDAV host calls recorded yet (NOT_ASSESSED)."));return;}
+      be.appendChild(mkTbl(["Host","Calls","Hits (304 / 206 / Local)","Hit %","Bytes Rx","Bytes Saved","Mean Latency"],ks.map((hk)=>{
+        const h=ph[hk]||{},m=h.cache_hits_by_mode||{};
+        return[hk,V(Number(h.calls||0)),Number(h.cache_hits||0)+" ("+Number(m.etag_304||0)+" / "+Number(m.range_206||0)+" / "+Number(m.local_cache||0)+")",typeof h.cache_hit_rate_pct==="number"?(h.cache_hit_rate_pct.toFixed(1)+"%"):V(h.cache_hit_rate_pct,"NOT_ASSESSED"),fmtB(h.bytes_received),fmtB(h.bytes_avoided),typeof h.mean_latency_ms==="number"?(h.mean_latency_ms.toFixed(1)+" ms"):V(h.mean_latency_ms,"NOT_ASSESSED")];
+      })));return;
+    }
+    if(S.tab==="drafts"){
+      const ds=A(S.snap&&S.snap.staged_drafts);be.textContent="";me.textContent="oase.draft-staging-receipt.v1 ("+ds.length+" staged)";
+      if(!ds.length){be.textContent="No staged drafts in the active workspace staging directory.";return;}
+      be.appendChild(mkTbl(["Receipt ID","Target","Format","Status","Payload SHA-256","Sign-Off"],ds.map((d)=>[V(d.receipt_id),V(d.target_system),V(d.draft_format),V(d.status),V(d.payload_sha256).slice(0,16)+"\u2026",d.sign_off&&typeof d.sign_off==="object"?(V(d.sign_off.decision)+" by "+V(d.sign_off.reviewer)):"Awaiting human sign-off"])));return;
+    }
+    if(S.tab==="hierarchy"){
+      be.textContent="";
+      const rn=A(S.snap&&S.snap.agent_hierarchy).length?S.snap.agent_hierarchy:A(S.snap&&S.snap.roster).map((r)=>({agent_id:r.name||r.id||"agent",role:r.template||r.name||"agent",tier:(r.name==="science-program-lead"||r.name==="controller")?"core":"specialist",parent_agent:(r.name==="science-program-lead"||r.name==="controller")?null:"science-program-lead",lifecycle_state:r.state==="Done"?"DEHYDRATED_VAULT":"RUNNING",active_work_order:r.work_order_id||null,vault_artifact_uri:null}));
+      const tp=rn.length,ap=rn.filter((n)=>V(n.lifecycle_state).toUpperCase()!=="DEHYDRATED_VAULT").length;
+      me.textContent="Active Pods: "+ap+" / "+tp;if(!tp){be.textContent="No agent hierarchy nodes reported.";return;}
+      const w=mk("div","svg-hierarchy-wrap"),hd=mk("div","roster-row");hd.style.marginBottom="6px";
+      hd.append(mk("strong","","oase Agent Hierarchy (Leadership Core -> Parallel Specialists)"),mk("span","badge badge-ok","Active Pods: "+ap+" / "+tp));w.appendChild(hd);
+      const cn=rn.filter((n)=>V(n.tier).toLowerCase()==="core"),sn=rn.filter((n)=>V(n.tier).toLowerCase()!=="core");
+      const bw=164,bh=54,gx=18,cols=Math.max(cn.length,sn.length,1),sw=Math.max(540,cols*(bw+gx)+32),sh=sn.length?176:92;
+      const svg=mkSvg("svg",{viewBox:"0 0 "+sw+" "+sh,width:sw,height:sh});svg.style.cssText="display:block;background:#fff";
+      const pm=new Map(),pl=(ls,y)=>{const sx=Math.max(16,Math.floor((sw-(ls.length*bw+Math.max(0,ls.length-1)*gx))/2));ls.forEach((n,i)=>pm.set(V(n.agent_id||n.role||i),{x:sx+i*(bw+gx),y,n}));};
+      pl(cn,12);pl(sn,108);
+      rn.forEach((n)=>{const cp=pm.get(V(n.agent_id)),pp=n.parent_agent?pm.get(V(n.parent_agent)):null;if(!cp||!pp)return;const x1=pp.x+bw/2,y1=pp.y+bh,x2=cp.x+bw/2,y2=cp.y,my=Math.floor((y1+y2)/2),iv=V(n.lifecycle_state).toUpperCase()==="DEHYDRATED_VAULT",pa={d:"M "+x1+" "+y1+" C "+x1+" "+my+", "+x2+" "+my+", "+x2+" "+y2,fill:"none",stroke:iv?"#9aa0a6":"#1a73e8","stroke-width":"1.5"};if(iv)pa["stroke-dasharray"]="4 3";svg.appendChild(mkSvg("path",pa));});
+      pm.forEach((p)=>{const n=p.n,st=V(n.lifecycle_state,"RUNNING").toUpperCase(),iv=st==="DEHYDRATED_VAULT",g=mkSvg("g");if(n.vault_artifact_uri){g.style.cursor="pointer";g.addEventListener("click",()=>openArt(V(n.vault_artifact_uri)));}const ra={x:p.x,y:p.y,width:bw,height:bh,rx:7,fill:iv?"#f1f3f4":"#fff",stroke:iv?"#9aa0a6":(st==="HYDRATING"?"#b45309":"#1a73e8"),"stroke-width":"1.5"};if(iv)ra["stroke-dasharray"]="5 3";g.append(mkSvg("rect",ra),mkSvg("text",{x:p.x+8,y:p.y+18,fill:iv?"#5f6368":"#202124","font-size":"11","font-weight":"700"},V(n.agent_id||n.role,"agent").slice(0,22)),mkSvg("text",{x:p.x+8,y:p.y+33,fill:"#5f6368","font-size":"9.5"},V(n.role).slice(0,26)),mkSvg("text",{x:p.x+8,y:p.y+46,fill:iv?"#5f6368":(st==="HYDRATING"?"#b45309":"#047857"),"font-size":"9.5","font-weight":"600"},iv?"Saved to Vault":(st+(n.active_work_order?(" · "+n.active_work_order):""))));svg.appendChild(g);});
+      w.appendChild(svg);be.appendChild(w);return;
+    }
+    if(S.tab==="stage-gates"){
+      be.textContent="";const sts=A(S.snap&&S.snap.operating_plan&&S.snap.operating_plan.stages);me.textContent="Stage-Gate Tracker ("+sts.length+" stages)";
+      if(!sts.length){be.textContent="No company operating plan stages loaded.";return;}
+      const ls=mk("div","stage-gate-list");
+      sts.forEach((st)=>{
+        const up=V(st.status,"PENDING").toUpperCase(),ib=up==="BLOCKED"||Boolean(st.blocker_reason),is=up==="SIGNED_OFF"||Boolean(st.sign_off&&st.sign_off.signed_at_utc),ia=!ib&&!is&&(up.includes("AWAITING")||up.includes("GATE")||up==="READY_FOR_SIGNOFF");
+        const c=mk("div","stage-card "+(ib?"stage-blocked":is?"stage-signed":ia?"stage-awaiting":"")),top=mk("div","roster-row");
+        top.append(mk("strong","",V(st.stage_id,"Stage")+" · "+V(st.title)),mk("span","badge "+(ib?"badge-err":is?"badge-ok":ia?"badge-warn":""),ib?"BLOCKED":is?"Signed Off":ia?"Awaiting Sign-Off":V(st.status,"PENDING")));c.appendChild(top);
+        if(st.objective){const o=mk("div","md-wrap");mdInline(o,st.objective);c.appendChild(o);}
+        const dn=Number(st.work_orders_completed||0),tn=Number(st.work_orders_total||0);
+        c.appendChild(mk("div","meta-sm","WO Progress: "+dn+"/"+tn+(tn>0&&dn>=tn?" \u2713":"")+" · Sign-Off Role: "+(A(st.required_signoff_roles).join(", ")||"Unspecified")));
+        if(ib&&st.blocker_reason){const b=mk("div","meta-sm");b.style.color="var(--fd)";mdInline(b,"Blocker: "+st.blocker_reason);c.appendChild(b);}
+        if(is&&st.sign_off){const s=mk("div","meta-sm","\u2713 Signed Off: "+V(st.sign_off.role||st.sign_off.reviewer,"Sponsor")+" · "+V(st.sign_off.signed_at_utc));s.style.color="var(--fs)";c.appendChild(s);}
+        ls.appendChild(c);
+      });
+      be.appendChild(ls);return;
+    }
+    if(S.tab==="team-pod"){
+      be.textContent="";const pod=A(S.snap&&S.snap.team_pod);me.textContent="Authenticated Team Pod ("+pod.length+" members)";
+      if(!pod.length){be.textContent="No authenticated team pod members attached.";return;}
+      const g=mk("div","team-pod-grid");
+      pod.forEach((m)=>{
+        const c=mk("div","pod-card"),top=mk("div","roster-row");
+        top.append(mk("strong","",m.display_name||m.principal_id||"Scientist"),mk("span","badge "+(m.authenticated?"badge-ok":"badge-warn"),m.authenticated?"Authenticated":"Unverified"));
+        c.append(top,mk("div","meta-sm",V(m.role,"Scientist")+" · "+V(m.principal_id)));
+        if(m.can_sign_gates){const sb=mk("span","badge badge-ok","Gate-Signing Authority");sb.style.marginTop="5px";c.appendChild(sb);}
+        g.appendChild(c);
+      });
+      be.appendChild(g);return;
+    }
+    if(S.tab==="artifacts-eln"){
+      be.textContent="";const ba=S.snap&&S.snap.bench_artifacts,fs=A(ba&&ba.files);
+      me.textContent="Artifacts & ELN ("+fs.length+" files"+(ba&&ba.eln_target?(" · target: "+ba.eln_target):"")+")";
+      const p=mk("div","bench-panel"),ab2=mk("div","bench-actions");
+      const eb=btn("btn-primary","Export Bench Package"),lb=btn("","Sync to Lab Notebook");
+      eb.addEventListener("click",()=>runAct(eb,{action:"export_bench_package",project_id:curPid(),campaign_dir:(ba&&ba.campaign_dir)||""},(r)=>"Exported bench package: "+((r&&r.structuredContent&&r.structuredContent.archive_path)||"ok"),null,true));
+      lb.addEventListener("click",()=>runAct(lb,{action:"sync_to_eln_draft",project_id:curPid(),campaign_dir:(ba&&ba.campaign_dir)||"",eln_target:(ba&&ba.eln_target)||"benchling-eln",sop_markdown:(ba&&ba.sop_markdown)||""},(r)=>"Staged ELN draft receipt: "+((r&&r.structuredContent&&r.structuredContent.receipt_id)||"ok")));
+      ab2.append(eb,lb);p.appendChild(ab2);
+      if(fs.length){const fr=mk("div","chips-row");fs.forEach((f)=>{const fp=typeof f==="string"?f:V(f.path||f.name);fr.appendChild(btn("prov-chip",fp,()=>openArt(fp)));});p.appendChild(fr);}
+      if(ba&&ba.sop_markdown){const sl=mk("strong","","Experiment SOP Preview");sl.style.fontSize="11px";const sp=mk("div","sop-preview");sp.appendChild(mdBlock(ba.sop_markdown));p.append(sl,sp);}
+      else if(!fs.length)p.appendChild(mk("div","meta-sm","No bench handoff artifacts or SOP markdown attached yet."));
+      be.appendChild(p);return;
+    }
+    if(S.tab==="collab"){
+      be.textContent="";
+      const cl=(S.snap&&S.snap.collaboration)||{},nts=A(cl.notes),revs=A(cl.peer_reviews),hnds=A(cl.handoffs),wls=A(cl.wetlab_submissions),aud=A(cl.audit_trail),scis=A(cl.scientists);
+      me.textContent="Collab ("+nts.length+"N · "+revs.length+"R · "+hnds.filter((h)=>h.status!=="RESOLVED").length+"H · "+aud.length+"A)";
+      const wr=mk("div","bench-panel"),fr=mk("div","inline-actions"),ms=mk("select");
+      [["note","Note"],["review","Review"],["handoff","Handoff"],["cosign","Co-Sign"],["wetlab","Wet-Lab"]].forEach(([v,l])=>{const o=mk("option","",l);o.value=v;ms.appendChild(o);});
+      const tg=mk("input");tg.type="text";tg.placeholder="Topic / WO / @user / Stage / file";tg.style.flex="1 1 140px";
+      const tx=mk("input");tx.type="text";tx.placeholder="Message, review, rationale, or data...";tx.style.flex="2 1 190px";
+      const go=btn("btn-primary","Post");
+      go.addEventListener("click",()=>{
+        const m=ms.value,t=tg.value.trim(),b=tx.value.trim(),pid=curPid(),sl=curSlug();
+        if(!b){toast("Enter text.",true);return;}
+        const base={project_id:pid,program_slug:sl};
+        const pl=m==="review"?{...base,action:"post_peer_review",target_kind:/^DEC-/i.test(t)?"decision":"work_order",target_id:t||"WO-001",stance:"COMMENT",body:b}
+          :m==="handoff"?{...base,action:"assign_scientist_handoff",to_scientist:t,question:b}
+          :m==="cosign"?{...base,action:"cosign_stage_gate",stage_id:t||"Stage 1",stage_name:t||"Stage 1",cosign_action:"SIGN",rationale:b}
+          :m==="wetlab"?{...base,action:"submit_wetlab_result",filename:t||"wetlab.csv",payload_text:b,resume_agents:true}
+          :{...base,action:"post_scientist_note",topic:t||"Discussion",body:b};
+        runAct(go,pl,"Recorded.",()=>{tx.value="";});
+      });
+      fr.append(ms,tg,tx,go);wr.appendChild(fr);
+      hnds.slice(0,6).forEach((h)=>{
+        const r=mk("div","roster-row");
+        r.append(mk("span","meta-sm","["+V(h.status)+"] "+V(h.from_scientist)+"->"+V(h.to_scientist)+": "+V(h.question)));
+        if(h.status!=="RESOLVED"){const rb=btn("btn-success","Resolve");rb.addEventListener("click",()=>runAct(rb,{action:"resolve_scientist_handoff",project_id:curPid(),program_slug:curSlug(),handoff_id:h.handoff_id,from_scientist:h.from_scientist,to_scientist:h.to_scientist,question:h.question,status:"RESOLVED",resolution_note:"Resolved"},"Resolved."));r.appendChild(rb);}
+        wr.appendChild(r);
+      });
+      if(nts.length||revs.length||wls.length){
+        const ul=mk("ul","md-ul");
+        nts.slice(0,4).forEach((n)=>ul.appendChild(mdInline(mk("li"),"**"+V(n.topic)+"** ("+V(n.author)+"): "+V(n.body))));
+        revs.slice(0,4).forEach((rv)=>ul.appendChild(mdInline(mk("li"),"`"+V(rv.stance)+"` **"+V(rv.target_id)+"** ("+V(rv.author)+"): "+V(rv.body))));
+        wls.slice(0,3).forEach((w)=>ul.appendChild(mdInline(mk("li"),"Wet-Lab `"+V(w.filename)+"` sha256:"+V(w.payload_sha256).slice(0,10))));
+        wr.appendChild(ul);
+      }
+      if(aud.length){
+        const fs=mk("select"),ao=mk("option","","Audit ("+scis.length+")");ao.value="";fs.appendChild(ao);
+        scis.forEach((sc)=>{const o=mk("option","",sc);o.value=sc;if(S.sf===sc)o.selected=true;fs.appendChild(o);});
+        fs.addEventListener("change",()=>{S.sf=fs.value;renderDrawer();});wr.appendChild(fs);
+        wr.appendChild(mkTbl(["Time","Scientist","Kind","Action"],(S.sf?aud.filter((e)=>e.actor===S.sf):aud).slice(0,10).map((e)=>[V(e.timestamp_utc).slice(0,19),V(e.actor),V(e.kind),V(e.title)])));
+      }
+      be.appendChild(wr);return;
+    }
+    const evs=A(S.snap&&S.snap.events_tail);me.textContent="events.ndjson Range tail ("+evs.length+" lines)";
+    be.textContent=evs.length?evs.map((e)=>e.raw_line||JSON.stringify(e)).join("\n"):"No .oase/control/events.ndjson lines returned.";
+  }
+
+  function renderAll(){renderTop();renderStrip();renderBucket();renderWetLab();renderTri();renderAttn();renderRoster();renderStory();renderDrawer();}
+
+  let docBody="";
+  function openDocModal(t,m,b){
+    docBody=V(b);const md=$("doc-modal");if(!md)return;
+    const ti=$("doc-modal-title");ti.textContent="";mdInline(ti,V(t,"Document"));
+    $("doc-modal-meta").textContent=V(m);
+    const bd=$("doc-modal-body");bd.textContent="";
+    bd.appendChild(docBody?mdBlock(docBody):mk("div","empty-state","No embedded document text available."));
+    md.hidden=false;const cb=$("doc-modal-close");if(cb)cb.focus();
+  }
+  function closeDocModal(){const md=$("doc-modal");if(md)md.hidden=true;}
+  function copyText(raw){
+    const fb=()=>{const ta=mk("textarea");ta.value=raw||"";ta.style.cssText="position:fixed;opacity:0";document.body.appendChild(ta);ta.select();try{document.execCommand("copy");toast("Copied raw payload.",false);}catch(_){toast("Clipboard copy blocked.",true);}document.body.removeChild(ta);};
+    if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(raw||"").then(()=>toast("Copied raw payload.",false),fb);else fb();
+  }
+  function copyDrawer(){
+    const be=$("drawer-body");if(!be)return;
+    let raw=be.textContent;
+    if(S.tab==="verbatim"&&S.env)raw=S.env.verbatim_raw;
+    else if(S.tab==="work-orders"&&S.snap)raw=JSON.stringify(S.snap.work_orders||[],null,2);
+    else if(S.tab==="decision-log"&&S.snap)raw=JSON.stringify(S.snap.decision_log||[],null,2);
+    else if(S.tab==="economics"&&S.snap&&S.snap.economics)raw=JSON.stringify(S.snap.economics,null,2);
+    else if(S.tab==="drafts"&&S.snap)raw=JSON.stringify(S.snap.staged_drafts||[],null,2);
+    copyText(raw);
+  }
+
+  window.addEventListener("message",(ev)=>{
+    if(ev.source!==window.parent)return;
+    if(hostOrigin!==null&&ev.origin!==hostOrigin)return;
+    const m=ev.data;if(!m||typeof m!=="object"||m.jsonrpc!=="2.0")return;
+    if(hostOrigin===null&&ev.origin)hostOrigin=ev.origin;
+    if(m.id!==undefined&&m.method===undefined){const w=pRpc.get(m.id);if(w){pRpc.delete(m.id);if(m.error)w.j(new Error(m.error.message||"RPC error"));else w.r(m.result);}return;}
+    if(m.method==="ping"){post({jsonrpc:"2.0",id:m.id,result:{}});return;}
+    if(m.method==="ui/resource-teardown"){if(liveT){clearInterval(liveT);liveT=null;}liveOn=false;post({jsonrpc:"2.0",id:m.id,result:{}});return;}
+    const p=m.params||{};
+    if(m.method==="ui/notifications/host-context-changed"){applyCtx(p);return;}
+    if(m.method==="ui/notifications/tool-input"){S.ti=(p&&p.arguments)?p.arguments:p;return;}
+    if(m.method==="ui/notifications/tool-result"){
+      if(p&&p.structuredContent)ingest(p.structuredContent);
+      else if(p&&A(p.content).length&&p.content[0]&&p.content[0].text){
+        try{const pr=JSON.parse(p.content[0].text);if(pr&&pr.schema==="oase.mission-control-snapshot.v1")ingest(pr);}
+        catch(_){if(p.isError)toast(p.content[0].text,true);}
+      }return;
+    }
+    if(m.method==="ui/notifications/tool-cancelled")toast("Tool execution cancelled by host.",true);
+  });
+
+  $("project-select").addEventListener("change",(e)=>{S.ag=null;S.env=null;refresh(e.target.value);});
+  $("refresh-btn").addEventListener("click",()=>refresh(undefined,true));
+  $("live-toggle-btn").addEventListener("click",(e)=>{
+    liveOn=!liveOn;e.target.textContent=liveOn?"Live 5s: On":"Live 5s: Off";e.target.classList.toggle("btn-primary",liveOn);
+    if(liveT){clearInterval(liveT);liveT=null;}if(liveOn)liveT=setInterval(()=>refresh(),5000);
+  });
+  Q(".metric-chip[data-status-bucket]").forEach((c)=>c.addEventListener("click",()=>{const b=c.getAttribute("data-status-bucket");S.bk=S.bk===b?null:b;renderStrip();renderBucket();}));
+  $("storyline-filter-chip").addEventListener("click",()=>{S.ag=null;renderRoster();renderStory();});
+  $("economics-badge").addEventListener("click",()=>{S.tab="economics";renderDrawer();});
+  Q(".tab-btn").forEach((b)=>b.addEventListener("click",()=>{S.tab=b.getAttribute("data-tab")||"verbatim";renderDrawer();}));
+  $("copy-raw-btn").addEventListener("click",copyDrawer);
+  $("doc-modal-close").addEventListener("click",closeDocModal);
+  $("doc-modal-copy").addEventListener("click",()=>copyText(docBody));
+  $("doc-modal").addEventListener("click",(e)=>{if(e.target===$("doc-modal"))closeDocModal();});
+  document.addEventListener("keydown",(e)=>{if(e.key==="Escape")closeDocModal();});
+  $("artifact-fetch-btn").addEventListener("click",()=>{const i=$("artifact-path-input"),r=i?i.value.trim():"";if(!r){toast("Enter a /workspace file path.",true);return;}openArt(r);});
+
+  const si=$("steer-msg-input"),sb=$("steer-bytes");
+  si.addEventListener("input",()=>{const n=new TextEncoder().encode(si.value).length;sb.textContent=n+" / 10240 B";sb.style.color=n>10240?"var(--fd)":"var(--f2)";});
+  $("steer-form").addEventListener("submit",(e)=>{
+    e.preventDefault();const pid=curPid(),ag=$("steer-agent-select").value,tx=si.value.trim();
+    if(!pid){toast("Select a campaign project first.",true);return;}if(!tx)return;
+    const n=new TextEncoder().encode(tx).length;if(n>10240){toast("Exceeds 10,240-byte limit ("+n+" B).",true);return;}
+    runAct($("steer-send-btn"),{action:"steer_agent",project_id:pid,agent:ag,message:tx},"Dispatched steering message to @"+ag+".",()=>{si.value="";sb.textContent="0 B";});
+  });
+
+  rpc("ui/initialize",{appInfo:{name:"oase-mission-control",version:"1.0.0"},appCapabilities:{},protocolVersion:PV})
+    .then((r)=>{if(r&&r.hostContext)applyCtx(r.hostContext);post({jsonrpc:"2.0",method:"ui/notifications/initialized",params:{}});})
+    .catch(()=>{});
+})();
+</script>
+</body>
+</html>

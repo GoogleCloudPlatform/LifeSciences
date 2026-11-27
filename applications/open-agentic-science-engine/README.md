@@ -184,6 +184,16 @@ You can now message the `controller` directly in this thread with a program dire
 
 ---
 
+### Part 3: Connecting External Agent Harnesses (`surface-bridge/`)
+
+To start new OASE projects, inspect `/workspace/` artifacts over WebDAV, dispatch decision-grade work orders, and receive verbatim campaign alerts directly from **Antigravity**, **Gemini Agent**, **Science Workbench**, or any MCP-compatible agent harness — without modifying Scion — use the standalone client bridge in [`surface-bridge/`](surface-bridge/README.md):
+
+- **MCP Server (`scion`)**: [`surface-bridge/tools/scion_mcp_server.py`](surface-bridge/tools/scion_mcp_server.py) exposes 18 MCP tools (`hub_status`, `create_project`, `bootstrap_campaign`, `list_projects`, `list_agents`, `agent_logs`, `decision_log`, `dav_list`, `dav_read`, `dde_finding`, `request_work_order`, `send_message`, `get_messages`, `list_conversations`, `start_agent`, and Mission Control tools) over standard HTTPS REST/WebDAV (using Application Default Credentials or bearer tokens) with pure-Python fallback.
+- **Installer & Diagnostics**: [`surface-bridge/scripts/install_oase.py`](surface-bridge/scripts/install_oase.py) and [`oase-bridge`](surface-bridge/tools/oase_cli.py) configure `~/.config/oase/config.toml`, register the `scion` MCP server and client skill across Antigravity, Gemini Agent, and Science Workbench, and run pre-flight health checks (`oase-bridge doctor`).
+- **Examples & Walkthrough**: See [`surface-bridge/README.md`](surface-bridge/README.md) and [`surface-bridge/examples/oase_interaction/README.md`](surface-bridge/examples/oase_interaction/README.md) for setup instructions, conversational prompts, and an offline MCP verification walkthrough.
+
+---
+
 ## Project Status
 
 The design is settled and recorded in the plan. The build is in progress.
@@ -333,6 +343,7 @@ open-agentic-science-engine/
 │       ├── cli.py      # Click entry point; one command group per tool
 │       ├── core/       # Project root, HTTP, provenance, thresholds, output
 │       └── commands/   # One module per tool; phases as subcommands
+├── surface-bridge/     # External agent-harness bridge (MCP server, CLI, installer, client skill)
 ├── docs/               # Design documents
 ├── LICENSE
 └── README.md

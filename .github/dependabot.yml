@@ -131,6 +131,18 @@ updates:
           - "*"
 
   - package-ecosystem: "uv"
+    directory: "/applications/open-agentic-science-engine/surface-bridge"
+    schedule:
+      interval: "weekly"
+    versioning-strategy: "increase-if-necessary"
+    open-pull-requests-limit: 0
+    groups:
+      uv-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+
+  - package-ecosystem: "uv"
     directory: "/applications/sentinel"
     schedule:
       interval: "weekly"

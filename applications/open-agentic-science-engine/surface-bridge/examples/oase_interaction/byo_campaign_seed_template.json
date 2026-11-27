@@ -1,0 +1,49 @@
+{
+  "_comment": "Template for seed_mode='bring_your_own' (oase.campaign-seed.v1). Replace every <REPLACE_WITH_...> placeholder with real, verified campaign inputs before passing --seed-file to bootstrap_campaign. If stage_entry_point is 'stage1_direct', every hypothesis must carry verification_status in ('SUPPORTED', 'PARTIALLY_SUPPORTED') and a non-empty verification_justification; otherwise use 'stage0_verification'. Omit provenance.checksum when authoring so validate_campaign_seed computes the canonical SHA-256 checksum automatically.",
+  "schema": "oase.campaign-seed.v1",
+  "version": 1,
+  "seed_mode": "bring_your_own",
+  "stage_entry_point": "stage0_verification",
+  "program_context": {
+    "indication": "<REPLACE_WITH_DISEASE_INDICATION>",
+    "scientific_objective": "<REPLACE_WITH_DECISION_GRADE_SCIENTIFIC_OBJECTIVE>",
+    "modality": "<REPLACE_WITH_MODALITY>"
+  },
+  "ranked_hypotheses": [
+    {
+      "id": "H-001",
+      "rank": 1,
+      "statement": "<REPLACE_WITH_MECHANISTIC_HYPOTHESIS_STATEMENT>",
+      "mechanism_of_action": {
+        "target_gene": "<REPLACE_WITH_APPROVED_HGNC_SYMBOL>",
+        "modulation_direction": "inhibition",
+        "pathway_summary": "<REPLACE_WITH_SIGNALING_OR_DISEASE_PATHWAY_SUMMARY>"
+      },
+      "falsifiable_predictions": [
+        "<REPLACE_WITH_CONCRETE_QUANTITATIVE_FALSIFIABLE_PREDICTION_1>",
+        "<REPLACE_WITH_CONCRETE_QUANTITATIVE_FALSIFIABLE_PREDICTION_2>"
+      ],
+      "citations": {
+        "cited_pmids": [
+          "<REPLACE_WITH_VERIFIED_TARGET_SPECIFIC_PMID_1>",
+          "<REPLACE_WITH_VERIFIED_TARGET_SPECIFIC_PMID_2>",
+          "<REPLACE_WITH_VERIFIED_TARGET_SPECIFIC_PMID_3>"
+        ]
+      },
+      "verification_status": "UNVERIFIED",
+      "verification_justification": ""
+    }
+  ],
+  "concept_mapping": [
+    {
+      "concept_id": "IC-001",
+      "target_gene": "<REPLACE_WITH_APPROVED_HGNC_SYMBOL>",
+      "source_hypotheses": [
+        "H-001"
+      ]
+    }
+  ],
+  "provenance": {
+    "source_system": "user_authored"
+  }
+}
