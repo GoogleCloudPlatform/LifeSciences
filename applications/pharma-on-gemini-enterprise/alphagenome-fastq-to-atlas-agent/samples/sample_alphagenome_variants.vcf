@@ -1,0 +1,11 @@
+##fileformat=VCFv4.2
+##reference=GRCh38
+##INFO=<ID=AVI_PHRED,Number=A,Type=Float,Description="AlphaGenome Variant Impact Phred-scaled score">
+##INFO=<ID=AVI_RAW,Number=A,Type=Float,Description="AlphaGenome Variant Impact raw composite score">
+##INFO=<ID=AVI_QUANTILE,Number=A,Type=Float,Description="AlphaGenome Variant Impact genome-wide quantile">
+##INFO=<ID=TOP_MODALITY,Number=A,Type=String,Description="Top contributing AlphaGenome feature modality">
+##INFO=<ID=GENE,Number=1,Type=String,Description="Target or overlapping HGNC gene symbol">
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO
+chr1	109274968	rs12740374	G	T	.	PASS	GENE=SORT1;AVI_PHRED=28.4;AVI_RAW=0.742;AVI_QUANTILE=0.998555;TOP_MODALITY=MAX_ABS_RNA_SEQ
+chr10	94781859	rs4244285	G	A	.	PASS	GENE=CYP2C19;AVI_PHRED=31.2;AVI_RAW=0.834;AVI_QUANTILE=0.999241;TOP_MODALITY=MERGED_SPLICING
+chr11	5227002	rs334	T	A	.	PASS	GENE=HBB;AVI_PHRED=26.8;AVI_RAW=0.695;AVI_QUANTILE=0.997911;TOP_MODALITY=ALPHAMISSENSE

@@ -1,0 +1,39 @@
+{
+  "catalog_version": "1.0.0",
+  "nvidia_gcp_guide": "https://docs.nvidia.com/clara/parabricks/tutorials/cloud-usage-guides/gcp",
+  "built_in_datasets": [
+    {
+      "dataset_id": "nvidia_parabricks_grch38_wgs_sample",
+      "name": "NVIDIA Clara Parabricks Official GRCh38 Sample Dataset",
+      "source_archive_url": "https://s3.amazonaws.com/parabricks.sample/parabricks_sample.tar.gz",
+      "reference_build": "GRCh38",
+      "reference_fasta": "parabricks_sample/Ref/Homo_sapiens_assembly38.fasta",
+      "fastq_r1": "parabricks_sample/Data/sample_1.fq.gz",
+      "fastq_r2": "parabricks_sample/Data/sample_2.fq.gz",
+      "local_sample_vcf": "samples/parabricks_called_variants.vcf",
+      "recommended_caller": "deepvariant"
+    },
+    {
+      "dataset_id": "cardio_pharmacogenomics_grch38_sample",
+      "name": "Cardiovascular & Pharmacogenomics GRCh38 Targeted Panel",
+      "source_archive_url": "samples/sample_alphagenome_variants.vcf",
+      "reference_build": "GRCh38",
+      "reference_fasta": "Homo_sapiens_assembly38.fasta",
+      "fastq_r1": "samples/parabricks_sample_R1.fastq",
+      "fastq_r2": "samples/parabricks_sample_R2.fastq",
+      "local_sample_vcf": "samples/sample_alphagenome_variants.vcf",
+      "recommended_caller": "germline"
+    },
+    {
+      "dataset_id": "splicing_regulatory_grch38_sample",
+      "name": "Deep Intronic & Splice-Disrupting GRCh38 Benchmark Panel",
+      "source_archive_url": "samples/parabricks_called_variants.vcf",
+      "reference_build": "GRCh38",
+      "reference_fasta": "Homo_sapiens_assembly38.fasta",
+      "fastq_r1": "samples/parabricks_sample_R1.fastq",
+      "fastq_r2": "samples/parabricks_sample_R2.fastq",
+      "local_sample_vcf": "samples/parabricks_called_variants.vcf",
+      "recommended_caller": "deepvariant"
+    }
+  ]
+}

@@ -1,0 +1,86 @@
+{
+  "source": "AlphaGenome SDK analyze_variant_effects & AVI Pipeline (GRCh38)",
+  "variants": [
+    {
+      "variant_id": "chr1:109274968:G>T",
+      "rsid": "rs12740374",
+      "gene_symbol": "SORT1",
+      "avi_phred": 28.4,
+      "avi_raw": 0.742,
+      "avi_quantile": 0.998555,
+      "top_modality": "MAX_ABS_RNA_SEQ",
+      "features": {
+        "MAX_ABS_RNA_SEQ": 0.712,
+        "MAX_ABS_CHIP_TF": 0.684,
+        "MAX_ABS_DNASE": 0.541,
+        "MAX_ABS_ATAC": 0.518,
+        "MAX_ABS_CAGE": 0.489,
+        "MAX_ABS_CHIP_HISTONE": 0.412,
+        "MERGED_SPLICING": 0.014,
+        "ALPHAMISSENSE": 0.0,
+        "CACTUS_241_WAY": 0.31,
+        "PHASTCONS_470_WAY": 0.28
+      },
+      "track_attributions": [
+        {
+          "modality": "RNA_SEQ",
+          "avi_feature": "MAX_ABS_RNA_SEQ",
+          "effect_size": 0.712,
+          "tissue": "UBERON:0002107 (liver)",
+          "track_name": "Hepatocyte polyA+ RNA-seq",
+          "target_gene": "SORT1"
+        },
+        {
+          "modality": "CHIP_TF",
+          "avi_feature": "MAX_ABS_CHIP_TF",
+          "effect_size": 0.684,
+          "tissue": "UBERON:0002107 (liver)",
+          "track_name": "CEBPA ChIP-seq",
+          "target_gene": "SORT1"
+        }
+      ]
+    },
+    {
+      "variant_id": "chr11:5227002:T>A",
+      "rsid": "rs334",
+      "gene_symbol": "HBB",
+      "avi_phred": 26.8,
+      "avi_raw": 0.695,
+      "avi_quantile": 0.997911,
+      "top_modality": "ALPHAMISSENSE",
+      "features": {
+        "ALPHAMISSENSE": 0.892,
+        "CACTUS_241_WAY": 0.815,
+        "PHASTCONS_470_WAY": 0.79,
+        "MAX_ABS_RNA_SEQ": 0.142,
+        "MERGED_SPLICING": 0.051
+      }
+    },
+    {
+      "variant_id": "chr10:94781859:G>A",
+      "rsid": "rs4244285",
+      "gene_symbol": "CYP2C19",
+      "avi_phred": 31.2,
+      "avi_raw": 0.834,
+      "avi_quantile": 0.999241,
+      "top_modality": "MERGED_SPLICING",
+      "features": {
+        "MERGED_SPLICING": 0.915,
+        "MAX_ABS_RNA_SEQ": 0.438,
+        "CACTUS_241_WAY": 0.42,
+        "PHASTCONS_470_WAY": 0.39,
+        "ALPHAMISSENSE": 0.0
+      },
+      "track_attributions": [
+        {
+          "modality": "SPLICE_SITES",
+          "avi_feature": "MERGED_SPLICING",
+          "effect_size": 0.915,
+          "tissue": "UBERON:0002107 (liver)",
+          "track_name": "Cryptic 3' splice acceptor activation in exon 5 (CYP2C19*2)",
+          "target_gene": "CYP2C19"
+        }
+      ]
+    }
+  ]
+}

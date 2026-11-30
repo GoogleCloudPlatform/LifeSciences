@@ -1,0 +1,28 @@
+##fileformat=VCFv4.2
+##source=NVIDIA_Clara_Parabricks_v4.8.0-1_pbrun_deepvariant
+##reference=file:///workdir/parabricks_sample/Ref/Homo_sapiens_assembly38.fasta
+##contig=<ID=chr1,length=248956422>
+##contig=<ID=chr10,length=133797422>
+##contig=<ID=chr11,length=135086622>
+##contig=<ID=chr15,length=101991189>
+##INFO=<ID=GENE,Number=1,Type=String,Description="HGNC Gene Symbol">
+##INFO=<ID=AVI_PHRED,Number=1,Type=Float,Description="AlphaGenome Variant Impact Phred Score (-10*log10(1-quantile))">
+##INFO=<ID=AVI_RAW,Number=1,Type=Float,Description="AlphaGenome Variant Impact Raw Score">
+##INFO=<ID=AVI_QUANTILE,Number=1,Type=Float,Description="AlphaGenome Variant Impact Genome-Wide Quantile">
+##INFO=<ID=TOP_MODALITY,Number=1,Type=String,Description="Primary AlphaGenome Modality Driving Variant Impact">
+##INFO=<ID=MERGED_SPLICING,Number=1,Type=Float,Description="AlphaGenome Splicing Feature Attribution">
+##INFO=<ID=MAX_ABS_RNA_SEQ,Number=1,Type=Float,Description="AlphaGenome RNA-seq Expression Feature Attribution">
+##INFO=<ID=MAX_ABS_CHIP_TF,Number=1,Type=Float,Description="AlphaGenome TF Binding Feature Attribution">
+##INFO=<ID=MAX_ABS_ATAC,Number=1,Type=Float,Description="AlphaGenome ATAC Chromatin Accessibility Attribution">
+##INFO=<ID=MAX_ABS_DNASE,Number=1,Type=Float,Description="AlphaGenome DNase Accessibility Attribution">
+##INFO=<ID=ALPHAMISSENSE,Number=1,Type=Float,Description="AlphaMissense Coding Pathogenicity Attribution">
+##INFO=<ID=CACTUS_241_WAY,Number=1,Type=Float,Description="241-Way Mammalian Conservation Attribution">
+##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">
+##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Read Depth">
+##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="Genotype Quality">
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO	FORMAT	PARABRICKS_SAMPLE_01
+chr10	94781859	rs4244285	G	A	99.0	PASS	GENE=CYP2C19;AVI_PHRED=31.2;AVI_RAW=0.892;AVI_QUANTILE=0.999241;TOP_MODALITY=MERGED_SPLICING;MERGED_SPLICING=0.915;MAX_ABS_RNA_SEQ=0.438;CACTUS_241_WAY=0.512	GT:DP:GQ	0/1:64:99
+chr15	42387805	rs80356699	C	G	99.0	PASS	GENE=CAPN3;AVI_PHRED=29.8;AVI_RAW=0.845;AVI_QUANTILE=0.998953;TOP_MODALITY=MERGED_SPLICING;MERGED_SPLICING=0.884;MAX_ABS_RNA_SEQ=0.412;CACTUS_241_WAY=0.610	GT:DP:GQ	0/1:58:99
+chr1	109274968	rs12740374	G	T	99.0	PASS	GENE=SORT1;AVI_PHRED=28.4;AVI_RAW=0.785;AVI_QUANTILE=0.998555;TOP_MODALITY=MAX_ABS_RNA_SEQ;MAX_ABS_RNA_SEQ=0.712;MAX_ABS_CHIP_TF=0.684;MAX_ABS_ATAC=0.518;MAX_ABS_DNASE=0.491	GT:DP:GQ	1/1:72:99
+chr11	5227002	rs334	T	A	99.0	PASS	GENE=HBB;AVI_PHRED=26.8;AVI_RAW=0.731;AVI_QUANTILE=0.997911;TOP_MODALITY=ALPHAMISSENSE;ALPHAMISSENSE=0.942;CACTUS_241_WAY=0.811;MAX_ABS_RNA_SEQ=0.214	GT:DP:GQ	0/1:81:99
+chr11	116837648	rs1799837	G	A	98.4	PASS	GENE=APOA1;AVI_PHRED=22.4;AVI_RAW=0.612;AVI_QUANTILE=0.994246;TOP_MODALITY=MAX_ABS_RNA_SEQ;MAX_ABS_RNA_SEQ=0.635;MAX_ABS_CHIP_TF=0.520;MAX_ABS_DNASE=0.440	GT:DP:GQ	0/1:54:98
