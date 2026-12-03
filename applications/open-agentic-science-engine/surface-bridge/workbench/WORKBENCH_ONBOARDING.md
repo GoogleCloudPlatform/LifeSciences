@@ -10,9 +10,14 @@ Open **Settings** in Science Workbench and configure:
 
 1. **Settings > Permissions > Allowed domains**:
    - Add your OASE Scion Hub hostname (for example, `<your-scion-hub-host>`, without `https://`) so the Workbench sandbox permits HTTPS/WebDAV calls to your Hub.
+   - If your Hub is behind IAP and you use refresh-token auto-minting (`SCION_IAP_*`), also add `oauth2.googleapis.com` so `oase-bridge` can mint fresh 1-hour user ID tokens automatically.
 2. **Settings > Credentials**:
    - Add **`SCION_HUB_URL`** set to your full HTTPS Scion Hub endpoint (`https://<your-scion-hub-host>`).
-   - Add **`SCION_BEARER_TOKEN`** if your Scion Hub requires a bearer token; if your Workbench service account authenticates directly to the Hub via Google ADC, `scion_mcp_server` and `oase-bridge` automatically exchange `gcloud auth application-default print-access-token` at `/api/v1/auth/login`.
+   - **If your Hub is behind Identity-Aware Proxy (IAP)** *(default OASE deployment)*:
+     - **Option 1 — User-identity OAuth refresh (recommended)**: Create a Desktop OAuth client allowlisted in IAP `accessSettings.oauthSettings.programmaticClients`, run `oase-bridge iap-login --client-secrets-file /path/to/client_secret.json` once on your workstation to obtain a refresh token (`~/.config/oase/iap_credentials.json`), and add **`SCION_IAP_CLIENT_ID`**, **`SCION_IAP_CLIENT_SECRET`**, and **`SCION_IAP_REFRESH_TOKEN`** in Workbench Credentials. For a Hub running `auth.mode: proxy`, no separate `SCION_BEARER_TOKEN` / `SCION_HUB_TOKEN` is required.
+     - **Option 2 — Transport token / SA impersonation**: Add **`SCION_TRANSPORT_MODE=iap`** and **`SCION_TRANSPORT_TOKEN`** (or **`SCION_TRANSPORT_TOKEN_FILE`**), plus **`SCION_HUB_TOKEN`** (or **`SCION_BEARER_TOKEN`**) with your Hub User Access Token (UAT) if the transport token belongs to a shared service account.
+   - **If your Hub is reachable without IAP**:
+     - Add **`SCION_BEARER_TOKEN`** (or **`SCION_HUB_TOKEN`**); plain Google ADC (`gcloud auth application-default login`) only works against non-IAP Hubs where `/api/v1/auth/login` is directly reachable.
    - *(Optional, for creating new Scion Hub projects)* Add **`SCION_GCP_PROJECT_ID`** and **`SCION_SERVICE_ACCOUNT_EMAIL`** so `create-project` and `bootstrap-campaign --create-project` know which GCP agent identity to register and assign.
 3. **Settings > Capabilities**:
    - Enable **Subagents** if you want parallel synthesis alongside OASE campaigns.

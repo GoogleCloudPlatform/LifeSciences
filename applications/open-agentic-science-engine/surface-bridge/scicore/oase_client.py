@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from scicore import hub_transport as _ht
+from scicore import iap_transport as _iap
 from scicore import timeouts as _timeouts
 from scicore.sciarchitect_bundle import (
     build_seed_bundle_from_sciarchitect_run,
@@ -199,9 +200,33 @@ class HubToken:
                     timeout=_timeouts.get("auth_token_s"),
                 )
                 if ans.status < 200 or ans.status >= 300:
+                    rejection = _iap.detect_iap_response(
+                        ans.status,
+                        getattr(ans, "headers", None),
+                        getattr(ans, "body", None),
+                    )
+                    if rejection is not None:
+                        t_mode = str(getattr(ans, "transport_mode", "") or "")
+                        raise RuntimeError(
+                            _iap.format_iap_error(
+                                refresh_url,
+                                "POST",
+                                rejection,
+                                body=str(getattr(ans, "body", "") or ""),
+                                transport_sent=bool(t_mode),
+                                transport_mode=t_mode,
+                                transport_source=str(
+                                    getattr(ans, "transport_source", "") or ""
+                                ),
+                            )
+                        )
                     return None
                 ref_resp = json.loads(ans.body)
-        except Exception:
+        except Exception as exc:
+            # IAP / transport-auth failures are not a reason to fall back to another
+            # login method: surface them instead of masking the real cause.
+            if _iap.is_transport_error(exc):
+                raise
             return None
         if not isinstance(ref_resp, dict):
             return None
@@ -247,7 +272,10 @@ class HubToken:
         return ref_access
 
     def get(self) -> str:
-        explicit = os.environ.get("SCION_BEARER_TOKEN", "").strip()
+        explicit = (
+            os.environ.get("SCION_BEARER_TOKEN", "").strip()
+            or os.environ.get("SCION_HUB_TOKEN", "").strip()
+        )
         if explicit:
             return explicit
         tok, exp, refresh_tok, cached_user = self._read_entry()

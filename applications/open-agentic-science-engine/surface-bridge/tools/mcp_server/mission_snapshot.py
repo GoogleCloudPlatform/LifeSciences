@@ -1529,8 +1529,13 @@ def _collect_mission_control_snapshot(
             snap["capability_state"] = "DEPENDENCY_UNAVAILABLE"
             snap["hub_status"] = "UNREACHABLE"
             snap["hub_error"] = (
-                f"{type(exc).__name__}: {exc}. Remediation: verify `SCION_HUB_URL` / `[oase] hub_url` "
-                "in `~/.config/oase/config.toml` and run `gcloud auth application-default login` or set `SCION_BEARER_TOKEN`."
+                f"{type(exc).__name__}: {exc}"
+                if _scicore_module("iap_transport").is_transport_error(exc)
+                else (
+                    f"{type(exc).__name__}: {exc}. Remediation: verify `SCION_HUB_URL` / `[oase] hub_url` "
+                    "in `~/.config/oase/config.toml` and run `gcloud auth application-default login` or set `SCION_BEARER_TOKEN` "
+                    "(or configure IAP transport via `oase-bridge iap-login` if your Hub is behind IAP)."
+                )
             )
             _persist_latest_snapshot_for_sidecar(snap)
             return snap

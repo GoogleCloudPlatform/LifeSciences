@@ -62,17 +62,46 @@ from tools.mcp_server.session_store import (
 )
 
 
-def _scion_bin(home: str) -> str:
-    explicit = os.environ.get("SCION_BIN")
-    if explicit:
-        return explicit
-    for cand in (
-        os.path.join(home, ".local", "bin", "scion-bin"),
-        os.path.join(home, ".local", "bin", "scion"),
+def _normalize_resolved_bin(resolved: str | None) -> str | None:
+    if not resolved:
+        return None
+    if os.path.isabs(resolved) or (
+        len(resolved) >= 3 and resolved[1] == ":" and resolved[2] in ("/", "\\")
     ):
-        if os.path.exists(cand):
-            return cand
-    return shutil.which("scion-bin") or shutil.which("scion") or "scion"
+        return resolved
+    return os.path.abspath(resolved)
+
+
+def _resolve_scion_bin(home: str) -> str | None:
+    """Resolve an executable `scion` binary via `shutil.which` (POSIX + Windows PATHEXT parity)."""
+    explicit = os.environ.get("SCION_BIN", "").strip()
+    local_bin = os.path.join(home, ".local", "bin")
+    raw_path = os.environ.get("PATH", "")
+    parts = [p for p in raw_path.split(os.pathsep) if p]
+    if local_bin and local_bin not in parts:
+        parts.insert(0, local_bin)
+    search_path = os.pathsep.join(parts)
+    if explicit:
+        return _normalize_resolved_bin(shutil.which(explicit, path=search_path))
+    for cand in (
+        os.path.join(local_bin, "scion-bin"),
+        os.path.join(local_bin, "scion"),
+    ):
+        resolved = shutil.which(cand)
+        if resolved:
+            return _normalize_resolved_bin(resolved)
+    resolved = shutil.which("scion-bin", path=search_path) or shutil.which(
+        "scion", path=search_path
+    )
+    return _normalize_resolved_bin(resolved)
+
+
+def _scion_bin(home: str) -> str:
+    explicit = os.environ.get("SCION_BIN", "").strip()
+    resolved = _resolve_scion_bin(home)
+    if resolved:
+        return resolved
+    return explicit or "scion"
 
 
 def _has_scion_cli(home: str | None = None) -> bool:
@@ -80,20 +109,7 @@ def _has_scion_cli(home: str | None = None) -> bool:
     if os.environ.get("SCION_FORCE_HUB_REST", "").strip() == "1":
         return False
     h = home or _home_dir()
-    explicit = os.environ.get("SCION_BIN", "").strip()
-    if explicit:
-        return (
-            os.path.isfile(explicit) and os.access(explicit, os.X_OK)
-        ) or shutil.which(explicit) is not None
-    for cand in (
-        os.path.join(h, ".local", "bin", "scion-bin"),
-        os.path.join(h, ".local", "bin", "scion"),
-    ):
-        if os.path.isfile(cand) and os.access(cand, os.X_OK):
-            return True
-    return (shutil.which("scion-bin") is not None) or (
-        shutil.which("scion") is not None
-    )
+    return _resolve_scion_bin(h) is not None
 
 
 def _credentials_path(home: str) -> str:
@@ -142,6 +158,35 @@ def _hub_transport():
     return _scicore_module("hub_transport")
 
 
+def _iap_transport():
+    """`scicore.iap_transport`: IAP / Cloud Run transport auth headers, OAuth refresh, and error detection."""
+    return _scicore_module("iap_transport")
+
+
+def _raise_if_iap_rejection(ans: Any, url: str, method: str) -> None:
+    """Fail closed with actionable IAP remediation if ``ans`` came from Google Cloud IAP."""
+    iap = _iap_transport()
+    rejection = iap.detect_iap_response(
+        getattr(ans, "status", None),
+        getattr(ans, "headers", None),
+        getattr(ans, "body", None),
+    )
+    if rejection is not None:
+        t_mode = str(getattr(ans, "transport_mode", "") or "")
+        t_source = str(getattr(ans, "transport_source", "") or "")
+        raise RuntimeError(
+            iap.format_iap_error(
+                url,
+                method,
+                rejection,
+                body=str(getattr(ans, "body", "") or ""),
+                transport_sent=bool(t_mode),
+                transport_mode=t_mode,
+                transport_source=t_source,
+            )
+        )
+
+
 def _is_transient_status(status: int | None) -> bool:
     return status in _scicore_module("transient").TRANSIENT_STATUSES
 
@@ -181,13 +226,14 @@ def _direct_https_request(
 
 
 def _direct_body(ans: Any, url: str, method: str) -> str:
-    """Return the body of a direct-HTTPS answer, raising on HTTP errors or sign-in redirects."""
+    """Return the body of a direct-HTTPS answer, raising on IAP rejections, HTTP errors, or sign-in pages."""
+    _raise_if_iap_rejection(ans, url, method)
     if ans.status >= 400:
         raise RuntimeError(
             f"HTTPS {method} {url} failed with HTTP {ans.status} after {ans.attempts} attempt(s): "
             f"{ans.body[:400] or '(empty body)'}. "
-            "Remediation: run `gcloud auth application-default login`, set `SCION_BEARER_TOKEN`, "
-            "or mount `~/.scion/credentials.json`."
+            "Remediation: run `gcloud auth application-default login`, set `SCION_BEARER_TOKEN` "
+            "(or `SCION_HUB_TOKEN`), or mount `~/.scion/credentials.json`."
         )
     body = ans.body
     if (
@@ -205,9 +251,87 @@ def _direct_body(ans: Any, url: str, method: str) -> str:
 _TOKEN_REFRESH_LOCK = threading.Lock()
 
 
+def _explicit_app_token() -> str:
+    """Return explicit app-layer Hub bearer token (`SCION_BEARER_TOKEN` or `SCION_HUB_TOKEN`)."""
+    return (
+        os.environ.get("SCION_BEARER_TOKEN", "").strip()
+        or os.environ.get("SCION_HUB_TOKEN", "").strip()
+    )
+
+
+def _lookup_hub_cred(hubs: Any, hub_key: str) -> dict[str, Any] | None:
+    """Look up a Hub entry in ``credentials.json`` preferring exact key then canonical origin."""
+    if not isinstance(hubs, dict):
+        return None
+    direct = hubs.get(hub_key)
+    if isinstance(direct, dict):
+        return direct
+    iap = _iap_transport()
+    target_origin = iap.normalize_origin(hub_key)
+    if not target_origin:
+        return None
+    canonical = hubs.get(target_origin)
+    if isinstance(canonical, dict):
+        return canonical
+    for k, v in hubs.items():
+        if isinstance(v, dict) and iap.normalize_origin(str(k)) == target_origin:
+            return v
+    return None
+
+
+def _has_app_layer_credentials(hub_url: str | None = None) -> bool:
+    """Return True if an explicit Hub token or cached `~/.scion/credentials.json` entry exists."""
+    if _explicit_app_token():
+        return True
+    home = _home_dir()
+    cred_path = _credentials_path(home)
+    if not os.path.isfile(cred_path):
+        return False
+    hub_key = (hub_url or _safe_hub_url() or "").rstrip("/")
+    if not hub_key:
+        return False
+    try:
+        with open(cred_path, encoding="utf-8-sig") as fh:
+            data = json.load(fh)
+        hub_cred = (
+            _lookup_hub_cred(data.get("hubs"), hub_key)
+            if isinstance(data, dict)
+            else None
+        )
+        if isinstance(hub_cred, dict) and (
+            str(hub_cred.get("accessToken") or "").strip()
+            or str(hub_cred.get("refreshToken") or "").strip()
+        ):
+            return True
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    return False
+
+
+def _resolve_app_auth_headers(hub_url: str | None = None) -> dict[str, str]:
+    """Return app-layer `Authorization` header, bypassing ADC login in proxy/IAP-only mode.
+
+    When IAP or Cloud Run transport auth is configured and no explicit app-layer
+    credential (`SCION_BEARER_TOKEN`, `SCION_HUB_TOKEN`, or `~/.scion/credentials.json`)
+    is present, omit `Authorization` so Hubs running `auth.mode: proxy` authenticate
+    the user directly from the verified IAP assertion.
+    """
+    hub_key = (hub_url or _safe_hub_url() or "").rstrip("/")
+    iap = _iap_transport()
+    transport_active = bool(hub_key and iap.is_transport_configured(hub_key))
+    if transport_active:
+        if not _has_app_layer_credentials(hub_key):
+            return {}
+        # Validate explicit transport overrides before attempting app-layer token
+        # refresh / gcloud ADC login so broken transport config is never masked.
+        iap.resolve_transport_for_url(hub_key, mint_from_audience=False)
+    token = _ensure_hub_token(hub_url)
+    return {"Authorization": f"Bearer {token}"}
+
+
 def _ensure_hub_token(hub_url: str | None = None) -> str:
     """Return a valid Scion Hub Bearer accessToken, refreshing via ADC over HTTPS if expired."""
-    explicit_tok = os.environ.get("SCION_BEARER_TOKEN", "").strip()
+    explicit_tok = _explicit_app_token()
     if explicit_tok:
         return explicit_tok
     with _TOKEN_REFRESH_LOCK:
@@ -224,9 +348,13 @@ def _ensure_hub_token_locked(hub_url: str | None = None) -> str:
     cached_user: dict[str, Any] = {}
     if os.path.exists(cred_path):
         try:
-            with open(cred_path, encoding="utf-8") as f:
+            with open(cred_path, encoding="utf-8-sig") as f:
                 data = json.load(f)
-            hub_cred = data.get("hubs", {}).get(hub_key, {})
+            hub_cred = (
+                _lookup_hub_cred(data.get("hubs"), hub_key)
+                if isinstance(data, dict)
+                else None
+            ) or {}
             tok = hub_cred.get("accessToken", "")
             exp_str = hub_cred.get("expiresAt", "")
             refresh_tok = str(hub_cred.get("refreshToken") or "").strip()
@@ -263,6 +391,9 @@ def _ensure_hub_token_locked(hub_url: str | None = None) -> str:
             if rotated:
                 return rotated
         except Exception as refresh_exc:
+            # Do not mask an IAP / transport-auth failure behind an ADC login attempt.
+            if _iap_transport().is_transport_error(refresh_exc):
+                raise
             print(
                 f"[scion_mcp_server] Hub refresh token exchange fell back to ADC login: {refresh_exc}",
                 file=sys.stderr,
@@ -347,6 +478,8 @@ def _ensure_hub_token_locked(hub_url: str | None = None) -> str:
         _scicore_module("figure_waiver").write_private_json(cred_path, existing)
         return access_token
     except Exception as exc:
+        if _iap_transport().is_transport_error(exc):
+            raise
         raise RuntimeError(f"SCION_HUB_AUTH_ERROR: {exc}") from exc
 
 
@@ -359,8 +492,7 @@ def _impl_sso_http(
 ) -> str:
     """Execute an authenticated Scion Hub HTTPS request."""
     _ensure_host_env()
-    token = _ensure_hub_token()
-    hdr_dict: dict[str, str] = {"Authorization": f"Bearer {token}"}
+    hdr_dict = _resolve_app_auth_headers()
     for h in headers or []:
         if ":" in h:
             k, v = h.split(":", 1)
@@ -387,8 +519,7 @@ def _impl_sso_http_status(
 ) -> tuple[int | None, str]:
     """Like `_sso_http` but returns `(http_status, body)` for writes without JSON bodies."""
     _ensure_host_env()
-    token = _ensure_hub_token()
-    hdr_dict: dict[str, str] = {"Authorization": f"Bearer {token}"}
+    hdr_dict = _resolve_app_auth_headers()
     for h in headers or []:
         if ":" in h:
             k, v = h.split(":", 1)
@@ -396,6 +527,7 @@ def _impl_sso_http_status(
     ans = _direct_https_answer(
         url, method=method, headers=hdr_dict, data=data, timeout=timeout
     )
+    _raise_if_iap_rejection(ans, url, method)
     return ans.status, ans.body
 
 
@@ -409,7 +541,34 @@ def _sso_http_status(*args: Any, **kwargs: Any) -> Any:
 def _impl_run_scion(argv: list[str], timeout: float | None = SERVICE_CALL_S) -> str:
     """Runs the `scion` CLI binary with a fresh Hub token and isolated per-project `.scion` dir."""
     env = _ensure_host_env()
-    _ensure_hub_token()
+    hub_key = (env.get("SCION_HUB_ENDPOINT") or _safe_hub_url() or "").rstrip("/")
+    iap = _iap_transport()
+    transport_active = bool(hub_key and iap.is_transport_configured(hub_key, env))
+    tr = None
+    if transport_active:
+        # Validate the transport config first (before any app-layer token refresh), and
+        # apply the same precedence as the REST path, but leave audience-based minting
+        # to the `scion` CLI itself.
+        tr = iap.resolve_transport_for_url(hub_key, env, mint_from_audience=False)
+    if not transport_active or _has_app_layer_credentials(hub_key):
+        _ensure_hub_token()
+    if tr is not None:
+        if tr.active:
+            env["SCION_TRANSPORT_MODE"] = tr.mode
+            if tr.source.startswith(("iap_oauth:", "env:SCION_IAP_")):
+                env.pop("SCION_TRANSPORT_TOKEN_FILE", None)
+                env.pop("SCION_TRANSPORT_TOKEN", None)
+            token_file = os.path.expanduser(tr.token_file) if tr.token_file else ""
+            if (
+                token_file
+                and os.path.isfile(token_file)
+                and not os.path.islink(token_file)
+            ):
+                if not (env.get("SCION_TRANSPORT_TOKEN_FILE") or "").strip():
+                    env["SCION_TRANSPORT_TOKEN_FILE"] = token_file
+            elif tr.token and not (env.get("SCION_TRANSPORT_TOKEN_FILE") or "").strip():
+                if not (env.get("SCION_TRANSPORT_TOKEN") or "").strip():
+                    env["SCION_TRANSPORT_TOKEN"] = tr.token
     bin_path = _scion_bin(env["HOME"])
     effective_argv = list(argv)
     cwd = _scion_cwd(env["HOME"])
@@ -902,11 +1061,8 @@ def _impl_dav_put(
 ) -> tuple[int, str]:
     """Authenticated WebDAV PUT returning `(status_code, response_body)`. Fails closed on error."""
     _ensure_host_env()
-    token = _ensure_hub_token()
-    hdr_dict = {
-        "Authorization": f"Bearer {token}",
-        "Content-Type": content_type,
-    }
+    hdr_dict = _resolve_app_auth_headers()
+    hdr_dict["Content-Type"] = content_type
     if extra_headers:
         hdr_dict.update(extra_headers)
     ans = _direct_https_answer(
@@ -916,6 +1072,7 @@ def _impl_dav_put(
         data=content_bytes,
         timeout=timeout or SERVICE_CALL_S,
     )
+    _raise_if_iap_rejection(ans, url, "PUT")
     return int(ans.status or 0), str(ans.body or "")
 
 
@@ -929,13 +1086,14 @@ def _dav_put(*args: Any, **kwargs: Any) -> Any:
 def _impl_dav_mkcol(url: str, timeout: float | None = SERVICE_CALL_S) -> int:
     """Issue a WebDAV MKCOL and fail closed on unexpected HTTP/network errors."""
     _ensure_host_env()
-    token = _ensure_hub_token()
+    hdr_dict = _resolve_app_auth_headers()
     ans = _direct_https_answer(
         url,
         method="MKCOL",
-        headers={"Authorization": f"Bearer {token}"},
+        headers=hdr_dict,
         timeout=timeout or SERVICE_CALL_S,
     )
+    _raise_if_iap_rejection(ans, url, "MKCOL")
     status = int(ans.status or 0)
     if status not in (200, 201, 204, 405):
         raise RuntimeError(
@@ -1074,10 +1232,10 @@ def _impl_dav_get(
 ) -> tuple[int | None, dict[str, str], str]:
     """One authenticated WebDAV GET returning ``(status, lower-cased headers, body)``."""
     _ensure_host_env()
-    token = _ensure_hub_token()
-    hdr_dict: dict[str, str] = {"Authorization": f"Bearer {token}"}
+    hdr_dict = _resolve_app_auth_headers()
     hdr_dict.update(extra_headers or {})
     ans = _direct_https_answer(url, method="GET", headers=hdr_dict, timeout=timeout)
+    _raise_if_iap_rejection(ans, url, "GET")
     if (
         "401 Unauthorized" in ans.body[:200]
         or "<title>Signin</title>" in ans.body[:500]

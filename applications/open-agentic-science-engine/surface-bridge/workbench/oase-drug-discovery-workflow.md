@@ -13,9 +13,11 @@ Use this workflow whenever the scientist wants to start, monitor, steer, or audi
    ```bash
    oase-bridge status || python3 /workspace/skills/scion/runtime/oase_cli.py status
    ```
-   - If `OaseHubNotConfigured` or HTTP 401/403 is returned, stop immediately (never fabricate campaign output) and tell the scientist which Science Workbench UI setting is needed:
-     - **Settings > Permissions > Allowed domains**: add your OASE Scion Hub hostname (without `https://`).
-     - **Settings > Credentials**: add `SCION_HUB_URL` (full `https://...` URL) and `SCION_BEARER_TOKEN` (or ensure Google ADC is enabled for your Hub).
+   - If `OaseHubNotConfigured`, `SCION_HUB_IAP_ERROR`, or HTTP 401/403 is returned, stop immediately (never fabricate campaign output) and tell the scientist which Science Workbench UI setting is needed:
+     - **Settings > Permissions > Allowed domains**: add your OASE Scion Hub hostname (without `https://`), plus `oauth2.googleapis.com` if using IAP OAuth refresh credentials.
+     - **Settings > Credentials**: add `SCION_HUB_URL` (full `https://...` URL), plus:
+       - For an **IAP-protected Hub** (`SCION_HUB_IAP_ERROR`): add `SCION_IAP_CLIENT_ID`, `SCION_IAP_CLIENT_SECRET`, and `SCION_IAP_REFRESH_TOKEN` (from a Desktop OAuth client allowlisted in IAP `programmaticClients`), or `SCION_TRANSPORT_MODE=iap` + `SCION_TRANSPORT_TOKEN` (with `SCION_HUB_TOKEN` / `SCION_BEARER_TOKEN` if using service-account impersonation).
+       - For a **Hub reachable without IAP**: add `SCION_BEARER_TOKEN` (or ensure Google ADC is enabled for your Hub).
 
 ## Step 2 — Bind or Bootstrap One Dedicated OASE Project for This Session
 1. List accessible projects with `oase-bridge projects`.

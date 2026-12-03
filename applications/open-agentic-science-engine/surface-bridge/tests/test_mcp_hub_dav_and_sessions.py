@@ -22,6 +22,7 @@ import os
 import sqlite3
 import stat
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -49,7 +50,17 @@ _ENV_VARS_TO_CLEAR = (
     "SCION_HUB_URL",
     "SCION_HUB_ENDPOINT",
     "SCION_BEARER_TOKEN",
+    "SCION_HUB_TOKEN",
     "SCION_USE_ADC_BEARER",
+    "SCION_TRANSPORT_MODE",
+    "SCION_TRANSPORT_TOKEN_FILE",
+    "SCION_TRANSPORT_TOKEN",
+    "SCION_TRANSPORT_AUDIENCE",
+    "SCION_CONTEXT_PATH",
+    "OASE_IAP_CREDENTIALS_PATH",
+    "SCION_IAP_CLIENT_ID",
+    "SCION_IAP_CLIENT_SECRET",
+    "SCION_IAP_REFRESH_TOKEN",
     "SCION_PREFER_CLI",
     "SCION_FORCE_HUB_REST",
     "SCION_BIN",
@@ -160,9 +171,15 @@ def _sample_byo_seed() -> dict[str, Any]:
 
 
 def _make_fake_scion_bin(tmp_path: Path) -> Path:
-    fake_bin = tmp_path / "fake-scion"
-    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    fake_bin.chmod(0o755)
+    is_win = sys.platform == "win32" or os.name == "nt"
+    fake_bin = tmp_path / ("fake-scion.cmd" if is_win else "fake-scion")
+    fake_bin.write_text(
+        "@echo off\r\nexit /b 0\r\n" if is_win else "#!/bin/sh\nexit 0\n",
+        encoding="utf-8",
+        newline="",
+    )
+    if not is_win:
+        fake_bin.chmod(0o755)
     return fake_bin
 
 
@@ -177,7 +194,9 @@ class TestHubAuthAndDirectTransport:
     ) -> None:
         env = hub_dav._ensure_host_env(require_hub_url=True)
         assert env["SCION_HUB_ENDPOINT"] == HUB_URL
-        assert str(tmp_path / "home" / ".local" / "bin") in env["PATH"].split(":")
+        assert str(tmp_path / "home" / ".local" / "bin") in env["PATH"].split(
+            os.pathsep
+        )
 
         monkeypatch.delenv("SCION_HUB_URL", raising=False)
         env_optional = hub_dav._ensure_host_env(require_hub_url=False)
@@ -200,11 +219,22 @@ class TestHubAuthAndDirectTransport:
         # Local ~/.local/bin/scion detection when SCION_BIN unset.
         monkeypatch.delenv("SCION_BIN", raising=False)
         monkeypatch.delenv("SCION_FORCE_HUB_REST", raising=False)
-        local_scion = tmp_path / "home" / ".local" / "bin" / "scion"
+        is_win = sys.platform == "win32" or os.name == "nt"
+        local_scion = (
+            tmp_path / "home" / ".local" / "bin" / ("scion.cmd" if is_win else "scion")
+        )
         local_scion.parent.mkdir(parents=True, exist_ok=True)
-        local_scion.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        local_scion.chmod(0o755)
-        assert hub_dav._scion_bin(str(tmp_path / "home")) == str(local_scion)
+        local_scion.write_text(
+            "@echo off\r\nexit /b 0\r\n" if is_win else "#!/bin/sh\nexit 0\n",
+            encoding="utf-8",
+            newline="",
+        )
+        if not is_win:
+            local_scion.chmod(0o755)
+        # normcase: on Windows shutil.which appends the PATHEXT casing (e.g. `.CMD`).
+        assert os.path.normcase(
+            hub_dav._scion_bin(str(tmp_path / "home"))
+        ) == os.path.normcase(str(local_scion))
         assert hub_dav._has_scion_cli() is True
 
     def test_ensure_host_env_windows_pathsep_and_gcloud_bin_resolution(

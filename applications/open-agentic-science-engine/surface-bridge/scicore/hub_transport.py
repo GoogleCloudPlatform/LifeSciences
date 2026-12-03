@@ -24,6 +24,7 @@ Capability state: ``LOCAL_DETERMINISTIC`` (stdlib HTTP and cache plumbing).
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import random
@@ -40,6 +41,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from scicore import economics_ledger as _econ
+from scicore import iap_transport as _iap
 from scicore import transient as _transient
 
 ENV_MAX_RESPONSE_BYTES = "OASE_HUB_MAX_RESPONSE_BYTES"
@@ -186,6 +188,8 @@ class HttpAnswer:
     attempts: int = 1
     retried: list[str] = field(default_factory=list)
     transport_tier: str = "direct_https"
+    transport_mode: str = ""
+    transport_source: str = ""
 
 
 Urlopen = Callable[..., Any]
@@ -210,6 +214,127 @@ IDEMPOTENT_HTTP_METHODS: frozenset[str] = frozenset(
 )
 
 
+def _get_header_ci(req: urllib.request.Request, name: str) -> str | None:
+    target = name.lower()
+    for store in (req.headers, req.unredirected_hdrs):
+        for k, v in store.items():
+            if k.lower() == target:
+                return v
+    return None
+
+
+def _pop_header_ci(req: urllib.request.Request, name: str) -> str | None:
+    target = name.lower()
+    found: str | None = None
+    for store in (req.headers, req.unredirected_hdrs):
+        for k in [key for key in store if key.lower() == target]:
+            val = store.pop(k)
+            if found is None:
+                found = val
+    return found
+
+
+class _OriginProxyAuthHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that sends origin IAP Proxy-Authorization strictly inside TLS."""
+
+    def __init__(
+        self,
+        host: str,
+        *,
+        origin_proxy_auth: str,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(host, **kwargs)
+        self._origin_proxy_auth = origin_proxy_auth
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        body: Any = None,
+        headers: Mapping[str, str] = (),  # type: ignore[assignment]
+        *,
+        encode_chunked: bool = False,
+    ) -> None:
+        inner_headers = dict(headers)
+        for existing_k in [
+            k for k in inner_headers if k.lower() == "proxy-authorization"
+        ]:
+            del inner_headers[existing_k]
+        inner_headers["Proxy-Authorization"] = self._origin_proxy_auth
+        super().request(
+            method,
+            url,
+            body=body,
+            headers=inner_headers,
+            encode_chunked=encode_chunked,
+        )
+
+
+class _IapSafeProxyHandler(urllib.request.ProxyHandler):
+    """ProxyHandler that keeps origin IAP Proxy-Authorization off HTTP CONNECT tunnels."""
+
+    handler_order = 100
+
+    def __init__(self, proxies: Mapping[str, str] | None = None) -> None:
+        self._explicit_proxies = (
+            {k.lower(): v for k, v in proxies.items()} if proxies is not None else None
+        )
+        super().__init__(
+            dict(self._explicit_proxies) if self._explicit_proxies is not None else {}
+        )
+
+    def https_open(self, req: urllib.request.Request) -> Any:
+        proxies = (
+            self._explicit_proxies
+            if self._explicit_proxies is not None
+            else {k.lower(): v for k, v in urllib.request.getproxies().items()}
+        )
+        proxy_url = proxies.get("https")
+        if not proxy_url:
+            return None
+        return self.proxy_open(req, proxy_url, "https")
+
+    def proxy_open(
+        self,
+        req: urllib.request.Request,
+        proxy: str,
+        type: str,
+    ) -> Any:
+        origin_pa = _pop_header_ci(req, "Proxy-Authorization")
+        if origin_pa is not None:
+            req._oase_origin_proxy_auth = origin_pa  # type: ignore[attr-defined]
+        try:
+            return super().proxy_open(req, proxy, type)
+        finally:
+            if not getattr(req, "_tunnel_host", None):
+                stashed = getattr(req, "_oase_origin_proxy_auth", None)
+                if stashed is not None:
+                    req.add_header("Proxy-Authorization", stashed)
+                    delattr(req, "_oase_origin_proxy_auth")
+
+
+class _IapSafeHTTPSHandler(urllib.request.HTTPSHandler):
+    """HTTPSHandler that attaches origin IAP Proxy-Authorization strictly inside TLS."""
+
+    def https_open(self, req: urllib.request.Request) -> Any:
+        origin_pa: str | None = getattr(req, "_oase_origin_proxy_auth", None)
+        if origin_pa is None and getattr(req, "_tunnel_host", None):
+            hdr_val = _get_header_ci(req, "Proxy-Authorization")
+            if hdr_val is not None and not hdr_val.lower().startswith("basic "):
+                origin_pa = _pop_header_ci(req, "Proxy-Authorization")
+
+        if origin_pa is None:
+            return super().https_open(req)
+
+        def _conn_factory(host: str, **conn_kwargs: Any) -> http.client.HTTPSConnection:
+            return _OriginProxyAuthHTTPSConnection(
+                host, origin_proxy_auth=origin_pa, **conn_kwargs
+            )
+
+        return self.do_open(_conn_factory, req, context=self._context)
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Refuse automatic redirects so Authorization headers are never leaked cross-origin."""
 
@@ -225,7 +350,11 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+_NO_REDIRECT_OPENER = urllib.request.build_opener(
+    _IapSafeProxyHandler(),
+    _IapSafeHTTPSHandler(),
+    _NoRedirectHandler(),
+)
 
 
 def _default_https_urlopen(
@@ -251,6 +380,7 @@ def direct_https(
     urlopen: Urlopen = _default_https_urlopen,
     max_bytes: int | None = None,
     allow_non_idempotent_retry: bool = False,
+    include_transport_auth: bool = True,
 ) -> HttpAnswer:
     """Execute one Hub HTTPS request with transient retries (idempotent methods only by default) and bounded reads."""
     t0 = time.monotonic()
@@ -266,8 +396,20 @@ def direct_https(
     last_answer: HttpAnswer | None = None
     last_exc: BaseException | None = None
     for attempt in range(1, attempts + 1):
+        req_headers = dict(headers or {})
+        transport_mode = ""
+        transport_source = ""
+        if include_transport_auth:
+            tr = _iap.resolve_transport_for_url(url)
+            if tr.active:
+                transport_mode = tr.mode
+                transport_source = tr.source
+                existing_lower = {k.lower() for k in req_headers}
+                for hk, hv in tr.headers().items():
+                    if hk.lower() not in existing_lower:
+                        req_headers[hk] = hv
         req = urllib.request.Request(
-            url, data=payload, headers=dict(headers or {}), method=method
+            url, data=payload, headers=req_headers, method=method
         )
         hint: float | None = None
         try:
@@ -282,6 +424,8 @@ def direct_https(
                     attempt,
                     retried,
                     transport_tier="direct_https",
+                    transport_mode=transport_mode,
+                    transport_source=transport_source,
                 )
                 _record_transport_economics(
                     method, url, ans, (time.monotonic() - t0) * 1000.0
@@ -310,6 +454,8 @@ def direct_https(
                 attempt,
                 retried,
                 transport_tier="direct_https",
+                transport_mode=transport_mode,
+                transport_source=transport_source,
             )
             last_exc = None
             if int(exc.code) not in _transient.TRANSIENT_STATUSES:

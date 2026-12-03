@@ -23,6 +23,7 @@ __all__ = [
     "economics_ledger",
     "figure_waiver",
     "hub_transport",
+    "iap_transport",
     "mission_a2ui",
     "mission_snapshot",
     "numeric",

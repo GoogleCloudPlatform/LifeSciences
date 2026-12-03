@@ -22,6 +22,7 @@ Gemini Agent, Science Workbench, and any MCP-compatible harness for:
   `request-work-order`, `message`, `start-agent`, `create-project`,
   `bootstrap-campaign`, `poll-inbound`)
 - Interactive-free TOML configuration (`configure --hub-url ... --gcp-project ...`)
+- User-identity IAP programmatic OAuth login (`iap-login --client-secrets-file ...`)
 - Fail-closed preflight diagnostics (`doctor [--json] [--live]`)
 - Inbound verbatim wakeup relay management (`relay install|check|once|run|render`)
 - Multi-surface installer forwarding (`install ...`)
@@ -30,6 +31,7 @@ Gemini Agent, Science Workbench, and any MCP-compatible harness for:
 from __future__ import annotations
 
 import argparse
+import getpass
 import importlib
 import importlib.util
 import json
@@ -53,7 +55,7 @@ for _cand in (
     if _cand and os.path.isdir(_cand) and _cand not in sys.path:
         sys.path.insert(0, _cand)
 
-from scicore import platform_config  # noqa: E402
+from scicore import iap_transport, platform_config  # noqa: E402
 from tools import oase_inbound_relay, scion_mcp_server  # noqa: E402
 
 
@@ -342,7 +344,10 @@ def run_oase_doctor(*, live: bool = False) -> dict[str, Any]:
         }
     )
 
-    has_bearer = bool(os.environ.get("SCION_BEARER_TOKEN", "").strip())
+    has_bearer = bool(
+        os.environ.get("SCION_BEARER_TOKEN", "").strip()
+        or os.environ.get("SCION_HUB_TOKEN", "").strip()
+    )
     cred_file = Path(scion_mcp_server._credentials_path(str(home)))
     has_cached_creds = cred_file.is_file()
     host_path = scion_mcp_server._ensure_host_env(require_hub_url=False).get("PATH")
@@ -352,8 +357,13 @@ def run_oase_doctor(*, live: bool = False) -> dict[str, Any]:
     else:
         has_gcloud = shutil.which("gcloud", path=host_path) is not None
     gcloud_override_invalid = bool(explicit_gcloud and not has_gcloud)
+    iap_status = iap_transport.describe_transport_status(hub_url)
+    iap_configured = bool(iap_status.get("configured"))
+    iap_ok = bool(iap_status.get("ok", True))
     auth_ready = bool(
-        (has_bearer or has_cached_creds or has_gcloud) and not gcloud_override_invalid
+        (has_bearer or has_cached_creds or has_gcloud or iap_configured)
+        and iap_ok
+        and not gcloud_override_invalid
     )
     checks.append(
         {
@@ -363,10 +373,25 @@ def run_oase_doctor(*, live: bool = False) -> dict[str, Any]:
             "gcloud_present": has_gcloud,
             "scion_bearer_token_set": has_bearer,
             "cached_scion_credentials": has_cached_creds,
+            "iap_transport": iap_status,
             "transport_mode": (
-                "scion_cli + https"
-                if scion_mcp_server._has_scion_cli(str(home))
-                else "pure_python_hub_rest (scion Go binary not required)"
+                f"{iap_status.get('mode')} ({iap_status.get('header')}) + "
+                + (
+                    "scion_cli + https"
+                    if scion_mcp_server._has_scion_cli(str(home))
+                    else "pure_python_hub_rest"
+                )
+                if iap_configured and iap_status.get("mode")
+                else (
+                    "scion_cli + https"
+                    if scion_mcp_server._has_scion_cli(str(home))
+                    else "pure_python_hub_rest (scion Go binary not required)"
+                )
+            ),
+            **(
+                {"error": str(iap_status["error"])}
+                if (iap_configured and not iap_ok and iap_status.get("error"))
+                else {}
             ),
         }
     )
@@ -376,10 +401,16 @@ def run_oase_doctor(*, live: bool = False) -> dict[str, Any]:
             "executable. Point `GCLOUD_BIN` to a valid `gcloud` executable (e.g. `gcloud.cmd` "
             "on Windows) or unset it."
         )
-    elif not auth_ready:
+    if iap_configured and not iap_ok:
         remediations.append(
-            "Authenticate to Google Cloud (`gcloud auth application-default login`) "
-            "or set `SCION_BEARER_TOKEN` in container/Workbench environments."
+            f"Fix IAP transport configuration ({iap_status.get('error', 'invalid IAP config')}): "
+            "run `oase-bridge iap-login` or refresh `SCION_TRANSPORT_TOKEN_FILE`."
+        )
+    elif not gcloud_override_invalid and not auth_ready:
+        remediations.append(
+            "Configure Scion Hub authentication: for an IAP-protected Hub, run `oase-bridge iap-login` "
+            "(or set `SCION_TRANSPORT_MODE=iap` + `SCION_TRANSPORT_TOKEN_FILE`); for a Hub reachable "
+            "without IAP, run `gcloud auth application-default login` or set `SCION_BEARER_TOKEN`."
         )
 
     ag_home = Path(
@@ -493,10 +524,19 @@ def run_oase_doctor(*, live: bool = False) -> dict[str, Any]:
                         "error": str(exc),
                     }
                 )
-                remediations.append(
-                    "Live Scion Hub probe failed: verify `gcloud auth application-default login`, "
-                    "Science Workbench Allowed domains, or `SCION_BEARER_TOKEN`."
-                )
+                if iap_transport.is_transport_error(exc):
+                    remediations.append(
+                        "Live Scion Hub probe was blocked by Identity-Aware Proxy (IAP): "
+                        "run `oase-bridge iap-login` (recommended, using a Desktop OAuth client "
+                        "allowlisted in IAP `programmaticClients`) or set `SCION_TRANSPORT_MODE=iap` "
+                        "with `SCION_TRANSPORT_TOKEN_FILE` / `SCION_TRANSPORT_TOKEN`."
+                    )
+                else:
+                    remediations.append(
+                        "Live Scion Hub probe failed: verify `gcloud auth application-default login`, "
+                        "Science Workbench Allowed domains, `SCION_BEARER_TOKEN`, or IAP transport "
+                        "(`oase-bridge iap-login`) if the Hub is behind IAP."
+                    )
 
     failed_checks = [c["check"] for c in checks if not c.get("ok")]
     return {
@@ -940,6 +980,68 @@ def _register_oase_commands(subparsers: Any, *, include_admin: bool = True) -> N
         help="Also execute live Hub status + project list probe",
     )
 
+    iap_p = subparsers.add_parser(
+        "iap-login",
+        help=(
+            "Sign in with a Desktop OAuth client allowlisted in IAP programmaticClients "
+            "so requests authenticate to IAP as your user account"
+        ),
+    )
+    iap_p.add_argument(
+        "--hub-url",
+        default=None,
+        help="Target HTTPS Scion Hub URL (defaults to SCION_HUB_URL or config.toml)",
+    )
+    iap_p.add_argument(
+        "--client-secrets-file",
+        default=None,
+        help="Path to Google Cloud Console Desktop OAuth client_secret_*.json file",
+    )
+    iap_p.add_argument(
+        "--client-id",
+        default=None,
+        help="Desktop OAuth 2.0 client ID (or set SCION_IAP_CLIENT_ID)",
+    )
+    iap_p.add_argument(
+        "--client-secret",
+        default=None,
+        help=(
+            "Desktop OAuth 2.0 client secret (prefer --client-secrets-file, "
+            "SCION_IAP_CLIENT_SECRET, or interactive prompt to keep secrets out of shell history)"
+        ),
+    )
+    iap_p.add_argument(
+        "--port",
+        type=int,
+        default=0,
+        help="Local loopback port for OAuth redirect (default: 0 for an ephemeral port)",
+    )
+    iap_p.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="Print the Google sign-in URL instead of automatically launching a browser",
+    )
+    iap_p.add_argument(
+        "--timeout",
+        type=float,
+        default=180.0,
+        help="Seconds to wait for the OAuth loopback callback (default: 180)",
+    )
+    iap_p.add_argument(
+        "--write-token-file",
+        default=None,
+        help=(
+            "Optional path (e.g. ~/.scion/iap-transport-token) to also mirror the refreshed "
+            "ID token with 0600 permissions for sharing with the `scion` CLI"
+        ),
+    )
+    iap_p.add_argument(
+        "--credentials-file",
+        default=None,
+        help="Optional override path for ~/.config/oase/iap_credentials.json",
+    )
+    iap_p.add_argument("--json", action="store_true", help="Emit JSON output")
+
     rel_p = subparsers.add_parser(
         "relay", help="Manage or run the inbound OASE verbatim wakeup relay"
     )
@@ -1196,9 +1298,62 @@ def _dispatch_oase_subcommand(cmd: str, args: argparse.Namespace) -> int:
                 "default_service_account_email": (
                     platform_config.oase_default_service_account_email() or None
                 ),
+                "iap_transport": iap_transport.describe_transport_status(hub_val or ""),
                 "cost_gates": platform_config.cost_gate_status(),
             }
         print(json.dumps(res, indent=2))
+        return 0
+    if cmd == "iap-login":
+        raw_hub = (args.hub_url or "").strip()
+        if raw_hub:
+            target_hub = platform_config.validate_hub_url(raw_hub, source="--hub-url")
+        else:
+            target_hub = platform_config.oase_hub_url()
+        cid = (args.client_id or "").strip()
+        csec = (args.client_secret or "").strip()
+        if args.client_secrets_file:
+            file_cid, file_csec = iap_transport.load_desktop_client_secrets(
+                args.client_secrets_file
+            )
+            cid = cid or file_cid
+            csec = csec or file_csec
+        cid = cid or os.environ.get(iap_transport.ENV_IAP_CLIENT_ID, "").strip()
+        csec = csec or os.environ.get(iap_transport.ENV_IAP_CLIENT_SECRET, "").strip()
+        if not cid:
+            raise ValueError(
+                "Missing Desktop OAuth client ID. Pass --client-secrets-file <client_secret.json>, "
+                "--client-id <ID>, or set SCION_IAP_CLIENT_ID."
+            )
+        if not csec:
+            if sys.stdin.isatty():
+                csec = getpass.getpass("OAuth client secret: ").strip()
+            if not csec:
+                raise ValueError(
+                    "Missing Desktop OAuth client secret. Pass --client-secrets-file <client_secret.json> "
+                    "or set SCION_IAP_CLIENT_SECRET."
+                )
+        res = iap_transport.run_interactive_iap_login(
+            hub_url=target_hub,
+            client_id=cid,
+            client_secret=csec,
+            port=args.port,
+            open_browser=not args.no_browser,
+            timeout_s=args.timeout,
+            credentials_file=args.credentials_file,
+            write_token_file_path=args.write_token_file,
+            announce=lambda msg: print(msg, file=sys.stderr, flush=True),
+        )
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Signed in for IAP transport to {res['hub_url']}")
+            if res.get("email"):
+                print(f"  User:        {res['email']}")
+            print(f"  Mode/Header: {res['mode']} ({res['header']})")
+            print(f"  Client ID:   {res['client_id']}")
+            print(f"  Credentials: {res['credentials_path']} (0600)")
+            if res.get("token_file"):
+                print(f"  Token file:  {res['token_file']} (0600)")
         return 0
     if cmd == "doctor":
         rep = run_oase_doctor(live=args.live)
@@ -1214,6 +1369,11 @@ def _dispatch_oase_subcommand(cmd: str, args: argparse.Namespace) -> int:
                     print(f"         hub_url: {c['hub_url']} ({c.get('source')})")
                 if c.get("transport_mode"):
                     print(f"         transport: {c['transport_mode']}")
+                iap_info = c.get("iap_transport")
+                if isinstance(iap_info, dict) and iap_info.get("configured"):
+                    src = iap_info.get("source") or iap_info.get("mode")
+                    who = f", user={iap_info['email']}" if iap_info.get("email") else ""
+                    print(f"         iap: source={src}{who}")
                 if c.get("error"):
                     print(f"         error: {c['error']}")
             for rem in rep["remediations"]:
