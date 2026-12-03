@@ -20,19 +20,23 @@ Post-processing execution is performed asynchronously and concurrently (up to 25
 
 ## Deployment
 
-Deployed automatically via Cloud Build from the repository root. For standalone deployment:
+Deployed via the root [`../../cloudbuild.yaml`](../../cloudbuild.yaml) and [`../../scripts/ci/`](../../scripts/ci/). `deploy.sh` is a thin wrapper around [`../../deploy-all.sh`](../../deploy-all.sh) (`--steps build --build-target analysis`) that preserves the Terraform-provisioned Cloud Run Job settings and forwards flags such as `--worker-pool`, `--runner=local`, or `--image-tag`:
 
 ```bash
 ./deploy.sh
 ```
+
+See [`../../docs/ci-cd.md`](../../docs/ci-cd.md) for adapting builds to GitHub Actions, GitLab CI, or other CI/CD runners.
 
 ## Environment Variables
 
 | Variable | Description | Required | Default |
 | --- | --- | --- | --- |
 | `GCS_BUCKET` | Storage bucket name | Yes | — |
-| `PROJECT_ID` | Google Cloud project | Yes | — |
-| `REGION` | Location of Cloud Run Job | Yes | `us-central1` |
+| `GOOGLE_CLOUD_PROJECT` | Google Cloud project ID | Yes | — |
+| `GOOGLE_CLOUD_LOCATION` | Gemini model endpoint location | No | `global` |
+| `GOOGLE_GENAI_USE_ENTERPRISE` | Enables enterprise Vertex AI Gemini authentication (`1`) | Yes | `1` |
+| `PIPELINE_JOB_LOCATION` | GCP region of pipeline jobs | Yes | `us-central1` |
 | `ANALYSIS_PATH` | GCS location of analysis files | Yes | — |
-| `MODEL_TYPE` | Target model: `af2`, `boltz2`, `of3` | No | (Auto-detected) |
+| `MODEL_TYPE` | Target model: `af2`, `af3`, `boltz2`, `esmfold2`, `of3` | No | (Auto-detected) |
 | `GEMINI_MODEL` | Model tier used for expert insights | No | `gemini-4-argon` |

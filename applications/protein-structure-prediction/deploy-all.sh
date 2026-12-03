@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Copyright 2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -64,6 +64,10 @@ usage() {
     echo "  --worker-pool POOL     Cloud Build private worker pool (full resource path"
     echo "                         projects/PROJECT/locations/REGION/workerPools/POOL,"
     echo "                         or short pool ID in PROJECT_ID / REGION)."
+    echo "  --runner RUNNER        Build/deploy runner: cloudbuild (default) or local"
+    echo "                         (runs scripts/ci/*.sh directly without Cloud Build)."
+    echo "  --skip-agent           With --steps build: skip Agent Runtime deploy and registration."
+    echo "  --image-tag TAG        Container image tag to build and deploy (default: latest)."
     echo ""
     echo "Environment variables:"
     echo "  DOWNLOAD_MODE      Database download mode: reduced (default), full, or core (weights only)"
@@ -72,11 +76,16 @@ usage() {
     echo "  AF3_CAPACITY_POOL  Capacity pool for AF3 Endpoint: DWS (default), ANY_RESERVATION, NO_RESERVATION, or SPOT"
     echo "  AF3_USE_DWS        Use DWS FlexStart for AF3 Endpoint: true (default) or false"
     echo "  AF3_RESERVATION_AFFINITY_TYPE  GCE reservation affinity when AF3_USE_DWS=false (default: ANY_RESERVATION)"
-    echo "  AF2_VERSION        AlphaFold2 git commit to build (default: pinned commit)"
+    echo "  AF2_VERSION        AlphaFold2 git commit to build (default: scripts/ci/versions.sh)"
     echo "  FOLDRUN_VIEWER_URL Custom Viewer URL (defaults to Terraform output if available)"
     echo "  ENABLE_VIEWER_IAP  Enable IAP for the viewer: true (default) or false"
-    echo "  OF3_VERSION        OpenFold3 image tag[@digest] (default: 0.5-pixi pinned; requires OpenBind weights)"
-    echo "  BOLTZ_VERSION      Boltz-2 pip package version to install (default: 2.2.1)"
+    echo "  OF3_VERSION        OpenFold3 image tag[@digest] (default: scripts/ci/versions.sh; requires OpenBind weights)"
+    echo "  BUILD_RUNNER             Build runner: cloudbuild (default) or local"
+    echo "  SKIP_AGENT               Skip agent deploy/registration during build: true or false (default)"
+    echo "  IMAGE_TAG                Container image tag (default: latest)"
+    echo "  CACHE_TAG                Registry cache tag for --runner local (default: latest)"
+    echo "  PUSH                     With --runner local: push images & deploy (default: true; false = build only)"
+    echo "  REGISTRY                 With --runner local: custom container registry prefix override"
     echo "  CLOUDBUILD_WORKER_POOL   Cloud Build private worker pool (same format as --worker-pool)"
     echo "  CLOUDBUILD_REGION        Cloud Build region (default: pool region if --worker-pool is set, else REGION)"
     echo "  CLOUDBUILD_MACHINE_TYPE  Default-pool worker machine type (default: e2-highcpu-8; omitted with worker pool)"
@@ -117,6 +126,8 @@ usage() {
     echo "  $0 --steps build --build-target analysis            # Rebuild only the analysis job"
     echo "  $0 --steps build --worker-pool my-private-pool      # Build using a same-project private pool"
     echo "  $0 --steps build --worker-pool projects/POOL_PROJ/locations/us-central1/workerPools/POOL"
+    echo "  $0 --steps build --build-target viewer --skip-agent # Rebuild and deploy viewer only"
+    echo "  $0 --steps build --runner local --image-tag v1.0    # Build/deploy locally without Cloud Build"
     echo "  DOWNLOAD_MODE=full $0                               # Full deploy with all databases"
     exit 1
 }
@@ -145,8 +156,20 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         --build-target)
+            if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
+                echo "ERROR: --build-target requires a non-empty target list." >&2
+                usage
+            fi
             BUILD_TARGET="$2"
             shift 2
+            ;;
+        --build-target=*)
+            BUILD_TARGET="${1#*=}"
+            if [[ -z "$BUILD_TARGET" || "$BUILD_TARGET" == --* ]]; then
+                echo "ERROR: --build-target requires a non-empty target list." >&2
+                usage
+            fi
+            shift
             ;;
         --db)
             DB_NAME="$2"
@@ -188,6 +211,42 @@ while [[ $# -gt 0 ]]; do
             fi
             shift
             ;;
+        --runner)
+            if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
+                echo "ERROR: --runner requires 'cloudbuild' or 'local'." >&2
+                usage
+            fi
+            BUILD_RUNNER="$2"
+            shift 2
+            ;;
+        --runner=*)
+            BUILD_RUNNER="${1#*=}"
+            if [[ -z "$BUILD_RUNNER" || "$BUILD_RUNNER" == --* ]]; then
+                echo "ERROR: --runner requires 'cloudbuild' or 'local'." >&2
+                usage
+            fi
+            shift
+            ;;
+        --skip-agent)
+            SKIP_AGENT="true"
+            shift
+            ;;
+        --image-tag)
+            if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
+                echo "ERROR: --image-tag requires a non-empty tag value." >&2
+                usage
+            fi
+            IMAGE_TAG="$2"
+            shift 2
+            ;;
+        --image-tag=*)
+            IMAGE_TAG="${1#*=}"
+            if [[ -z "$IMAGE_TAG" || "$IMAGE_TAG" == --* ]]; then
+                echo "ERROR: --image-tag requires a non-empty tag value." >&2
+                usage
+            fi
+            shift
+            ;;
         --clean)
             echo "Cleaning generated build artifacts..."
             rm -rf foldrun-agent/.venv
@@ -219,8 +278,8 @@ done
 # that are not already set in the environment, so explicit env var overrides
 # and CI/CD injected values always take precedence.
 # ==============================================================================
-_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$_SCRIPT_DIR"
+_SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+CDPATH='' cd -- "$_SCRIPT_DIR"
 if [[ -f "$_SCRIPT_DIR/.env" ]]; then
     echo "Loading configuration from $_SCRIPT_DIR/.env"
     while IFS='=' read -r key val; do
@@ -249,42 +308,47 @@ if [[ "$PROJECT_ID" == "{self.config.project_id}" ]]; then
     exit 1
 fi
 
+# Load single-source-of-truth pinned defaults and portable ASCII helpers
+# shellcheck source=scripts/ci/versions.sh
+source "${_SCRIPT_DIR}/scripts/ci/versions.sh"
+# shellcheck source=scripts/ci/common.sh
+source "${_SCRIPT_DIR}/scripts/ci/common.sh"
+
 REGION=${POSITIONAL_ARGS[1]:-"us-central1"}
 ZONE=${ZONE:-"${REGION}-a"}
 ENABLE_AF3=${ENABLE_AF3:-"false"}
 AF3_ENDPOINT_LOCATION=${AF3_ENDPOINT_LOCATION:-""}
-if [[ "${AF3_ENDPOINT_LOCATION,,}" == "global" ]]; then
+if [[ "$(to_lower_ascii "$AF3_ENDPOINT_LOCATION")" == "global" ]]; then
     AF3_ENDPOINT_LOCATION=""
 fi
 AF3_CAPACITY_POOL=${AF3_CAPACITY_POOL:-""}
 AF3_RESERVATION_AFFINITY_TYPE=${AF3_RESERVATION_AFFINITY_TYPE:-"ANY_RESERVATION"}
 if [[ -n "$AF3_CAPACITY_POOL" ]]; then
-    case "${AF3_CAPACITY_POOL^^}" in
-        DWS|DWS_FLEX_START|FLEX_START)
+    case "$(to_lower_ascii "$AF3_CAPACITY_POOL")" in
+        dws|dws_flex_start|flex_start)
             AF3_USE_DWS="true"
             ;;
-        ANY_RESERVATION|RESERVATION|SHARED_RESERVATION)
+        any_reservation|reservation|shared_reservation)
             AF3_USE_DWS="false"
             AF3_RESERVATION_AFFINITY_TYPE="ANY_RESERVATION"
             ;;
-        NO_RESERVATION|ON_DEMAND|STANDARD)
+        no_reservation|on_demand|standard)
             AF3_USE_DWS="false"
             AF3_RESERVATION_AFFINITY_TYPE="NO_RESERVATION"
             ;;
-        SPECIFIC_RESERVATION)
+        specific_reservation)
             AF3_USE_DWS="false"
             AF3_RESERVATION_AFFINITY_TYPE="SPECIFIC_RESERVATION"
             ;;
-        SPOT)
+        spot)
             AF3_USE_DWS="false"
             ;;
     esac
 fi
 AF3_USE_DWS=${AF3_USE_DWS:-"true"}
 DOWNLOAD_MODE=${DOWNLOAD_MODE:-"reduced"}
-AF2_VERSION=${AF2_VERSION:-"42719e135a62438aa651d2bc1d143626083c3703"}
-OF3_VERSION=${OF3_VERSION:-"0.5-pixi@sha256:8764f7320ff12c52e9b9ec6bb0047f71df0ab197d401d04a78a51f48e9913335"}
-BOLTZ_VERSION=${BOLTZ_VERSION:-"2.2.1"}
+BUILD_RUNNER=${BUILD_RUNNER:-"cloudbuild"}
+SKIP_AGENT=${SKIP_AGENT:-"false"}
 ENABLE_VIEWER_IAP=${ENABLE_VIEWER_IAP:-"true"}
 NETWORK_NAME=${NETWORK_NAME:-""}
 SUBNET_NAME=${SUBNET_NAME:-""}
@@ -293,7 +357,84 @@ NETWORK_PROJECT_NUMBER=${NETWORK_PROJECT_NUMBER:-""}
 GEMINI_ENTERPRISE_APP_ID=${GEMINI_ENTERPRISE_APP_ID:-""}
 _re_match_ascii() { local LC_ALL=C; [[ "$1" =~ $2 ]]; }
 
+if [[ "$BUILD_TARGET" == *$'\n'* ]] || ! _re_match_ascii "$BUILD_TARGET" '^[a-z0-9]+(,[a-z0-9]+)*$'; then
+    echo "ERROR: Invalid --build-target value: '$BUILD_TARGET'" >&2
+    exit 1
+fi
+IFS=',' read -ra _bt_array <<< "$BUILD_TARGET"
+for _bt in "${_bt_array[@]}"; do
+    case "$_bt" in
+        all|viewer|analysis|af2|of3|boltz2|esmfold2|agent) ;;
+        *)
+            echo "ERROR: Unknown --build-target token: '$_bt' (expected all, viewer, analysis, af2, of3, boltz2, esmfold2, or agent)." >&2
+            exit 1
+            ;;
+    esac
+done
+
+case "$BUILD_RUNNER" in
+    cloudbuild|local) ;;
+    *)
+        echo "ERROR: Invalid --runner / BUILD_RUNNER value: '$BUILD_RUNNER' (expected 'cloudbuild' or 'local')." >&2
+        exit 1
+        ;;
+esac
+
+case "$SKIP_AGENT" in
+    true|false) ;;
+    *)
+        echo "ERROR: Invalid SKIP_AGENT value: '$SKIP_AGENT' (expected 'true' or 'false')." >&2
+        exit 1
+        ;;
+esac
+
+PUSH=${PUSH:-"true"}
+case "$PUSH" in
+    true|false) ;;
+    *)
+        echo "ERROR: Invalid PUSH value: '$PUSH' (expected 'true' or 'false')." >&2
+        exit 1
+        ;;
+esac
+
+_image_tag_re='^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$'
+if ! _re_match_ascii "$IMAGE_TAG" "$_image_tag_re"; then
+    echo "ERROR: Invalid --image-tag / IMAGE_TAG value: '$IMAGE_TAG'" >&2
+    exit 1
+fi
+if ! _re_match_ascii "$CACHE_TAG" "$_image_tag_re"; then
+    echo "ERROR: Invalid CACHE_TAG value: '$CACHE_TAG'" >&2
+    exit 1
+fi
+
 CLOUDBUILD_WORKER_POOL=${CLOUDBUILD_WORKER_POOL:-""}
+if [[ "$BUILD_RUNNER" == "local" && -n "$CLOUDBUILD_WORKER_POOL" ]]; then
+    echo "ERROR: --worker-pool / CLOUDBUILD_WORKER_POOL cannot be combined with --runner local." >&2
+    exit 1
+fi
+if [[ "$BUILD_RUNNER" == "cloudbuild" && "$PUSH" == "false" ]]; then
+    echo "ERROR: PUSH=false is only supported with --runner local (Cloud Build always pushes and deploys)." >&2
+    exit 1
+fi
+if [[ "$BUILD_RUNNER" == "cloudbuild" && -n "${REGISTRY:-}" ]]; then
+    echo "ERROR: REGISTRY override is only supported with --runner local (Cloud Build uses AR_REPO in Artifact Registry)." >&2
+    exit 1
+fi
+if [[ "$BUILD_RUNNER" == "cloudbuild" && "$CACHE_TAG" != "latest" ]]; then
+    echo "NOTE: CACHE_TAG='$CACHE_TAG' is only used with --runner local; Cloud Build warms cache from ':latest'." >&2
+fi
+if [[ "$BUILD_RUNNER" == "cloudbuild" && -z "$CLOUDBUILD_WORKER_POOL" ]]; then
+    if [[ -n "${CLOUDBUILD_DISK_SIZE:-}" ]] && \
+       ! _re_match_ascii "$CLOUDBUILD_DISK_SIZE" '^[1-9][0-9]*([Gg][Ii]?[Bb]?|[Tt][Ii]?[Bb]?)?$'; then
+        echo "ERROR: Invalid CLOUDBUILD_DISK_SIZE value: '$CLOUDBUILD_DISK_SIZE' (expected e.g. 200, 200GB, or 1TB)." >&2
+        exit 1
+    fi
+    if [[ -n "${CLOUDBUILD_MACHINE_TYPE:-}" ]] && \
+       { [[ "$CLOUDBUILD_MACHINE_TYPE" == *$'\n'* ]] || ! _re_match_ascii "$(to_lower_ascii "$CLOUDBUILD_MACHINE_TYPE")" '^[a-z][a-z0-9]*-[a-z]+-[1-9][0-9]*$|^[a-z][a-z0-9]*-(micro|small|medium)$'; }; then
+        echo "ERROR: Invalid CLOUDBUILD_MACHINE_TYPE value: '$CLOUDBUILD_MACHINE_TYPE' (expected e.g. e2-highcpu-8)." >&2
+        exit 1
+    fi
+fi
 CLOUDBUILD_REGION=${CLOUDBUILD_REGION:-""}
 _explicit_cb_region="$CLOUDBUILD_REGION"
 _region_re='^[a-z][a-z0-9-]*[a-z0-9]$'
@@ -325,7 +466,7 @@ if [[ -n "$CLOUDBUILD_WORKER_POOL" ]]; then
             exit 1
         fi
         CLOUDBUILD_REGION="${_explicit_cb_region:-$REGION}"
-        if [[ "${CLOUDBUILD_REGION,,}" == "global" ]]; then
+        if [[ "$(to_lower_ascii "$CLOUDBUILD_REGION")" == "global" ]]; then
             echo "ERROR: Cloud Build private worker pools are regional and cannot use location 'global'." >&2
             exit 1
         fi
@@ -396,7 +537,7 @@ echo "Viewer IAP:    $ENABLE_VIEWER_IAP"
 echo "IAP Domain:    $IAP_ACCESS_DOMAIN"
 echo "Download Mode: $DOWNLOAD_MODE"
 echo "Steps:         $STEPS"
-echo "Build Target:  $BUILD_TARGET"
+echo "Build Target:  $BUILD_TARGET (Runner: $BUILD_RUNNER, Tag: $IMAGE_TAG, Skip Agent: $SKIP_AGENT)"
 echo "Build Region:  $CLOUDBUILD_REGION"
 echo "Worker Pool:   ${CLOUDBUILD_WORKER_POOL:-[Default Pool]}"
 echo "Gemini Ent. App ID: ${GEMINI_ENTERPRISE_APP_ID:-[Not Set]}"
@@ -490,7 +631,7 @@ EOF
         export NETWORK_PROJECT_NUMBER=$(gcloud projects describe "$NETWORK_PROJECT_ID" --format='value(projectNumber)' 2>/dev/null || true)
     fi
 
-    if [[ "${AF3_ENDPOINT_LOCATION,,}" == "global" ]] || [[ -z "${AF3_ENDPOINT_LOCATION:-}" ]]; then
+    if [[ "$(to_lower_ascii "${AF3_ENDPOINT_LOCATION:-}")" == "global" ]] || [[ -z "${AF3_ENDPOINT_LOCATION:-}" ]]; then
         export AF3_ENDPOINT_LOCATION="$REGION"
     fi
 
@@ -625,53 +766,91 @@ fi
 if $run_build; then
     extract_terraform_outputs
 
-    echo "Step 4: Building and Deploying Applications (Cloud Build)"
-    echo "Substitutions:"
-    echo "  _REGION=${REGION}"
-    echo "  _ZONE=${ZONE}"
-    echo "  _BUCKET_NAME=${GCS_BUCKET}"
-    echo "  _FILESTORE_ID=${FILESTORE_ID}"
-    echo "  _FILESTORE_LOCATION=${FILESTORE_LOCATION}"
-    echo "  _AR_REPO=${AR_REPO}"
-    echo "  _AGENT_SA_EMAIL=${AGENT_SA_EMAIL}"
-    echo "  _PIPELINES_SA_EMAIL=${PIPELINES_SA_EMAIL}"
-    echo "  _DATABASES_BUCKET=${DATABASES_BUCKET}"
-    echo "  _DOWNLOAD_MODE=${DOWNLOAD_MODE}"
-    echo "  _MODEL_ENDPOINT_LOCATION=${MODEL_ENDPOINT_LOCATION}"
-    echo "  _AF3_ENDPOINT_LOCATION=${AF3_ENDPOINT_LOCATION}"
-    echo "  _AGENT_RUNTIME_ID=${AGENT_RUNTIME_ID}"
-    echo "  _GEMINI_ENTERPRISE_APP_ID=${GEMINI_ENTERPRISE_APP_ID}"
-    echo "Cloud Build:"
-    echo "  Region:      ${CLOUDBUILD_REGION}"
-    echo "  Worker Pool: ${CLOUDBUILD_WORKER_POOL:-[Default Pool]}"
+    if [[ "$BUILD_RUNNER" == "local" ]]; then
+        echo "Step 4: Building and Deploying Applications (Local Runner via scripts/ci/)"
+        echo "  Build Target: ${BUILD_TARGET}"
+        echo "  Image Tag:    ${IMAGE_TAG} (Cache Tag: ${CACHE_TAG})"
+        echo "  Skip Agent:   ${SKIP_AGENT}"
+        echo "  Push/Deploy:  ${PUSH:-true}"
+        (
+            export PROJECT_ID REGION ZONE AR_REPO DATABASES_BUCKET FILESTORE_ID
+            export FILESTORE_LOCATION AGENT_SA_EMAIL PIPELINES_SA_EMAIL
+            export NETWORK_ID SUBNET_ID NETWORK_PROJECT_NUMBER
+            export MODEL_ENDPOINT_LOCATION AF3_ENDPOINT_LOCATION FOLDRUN_VIEWER_URL
+            export AGENT_RUNTIME_ID GEMINI_ENTERPRISE_APP_ID
+            export BUCKET_NAME="${GCS_BUCKET}"
+            export AF3_ENDPOINT="${AF3_ENDPOINT:-auto}"
+            export AF3_MODEL_ID="${AF3_MODEL_ID:-auto}"
+            export BUILD_TARGET SKIP_AGENT IMAGE_TAG CACHE_TAG AF2_VERSION OF3_VERSION
+            export PUSH="${PUSH:-true}"
+            if [[ -n "${REGISTRY:-}" ]]; then
+                export REGISTRY
+            fi
 
-    BUILD_ARGS=(
-        --config cloudbuild.yaml
-        --project="$PROJECT_ID"
-        --region="$CLOUDBUILD_REGION"
-        --substitutions="^;^_REGION=${REGION};_ZONE=${ZONE};_BUCKET_NAME=${GCS_BUCKET};_FILESTORE_ID=${FILESTORE_ID};_FILESTORE_LOCATION=${FILESTORE_LOCATION};_AR_REPO=${AR_REPO};_AGENT_SA_EMAIL=${AGENT_SA_EMAIL};_PIPELINES_SA_EMAIL=${PIPELINES_SA_EMAIL};_DATABASES_BUCKET=${DATABASES_BUCKET};_NETWORK_ID=${NETWORK_ID};_SUBNET_ID=${SUBNET_ID:-};_NETWORK_PROJECT_NUMBER=${NETWORK_PROJECT_NUMBER};_AF2_VERSION=${AF2_VERSION};_OF3_VERSION=${OF3_VERSION};_BOLTZ_VERSION=${BOLTZ_VERSION};_BUILD_TARGET=${BUILD_TARGET};_MODEL_ENDPOINT_LOCATION=${MODEL_ENDPOINT_LOCATION};_AF3_ENDPOINT_LOCATION=${AF3_ENDPOINT_LOCATION};_FOLDRUN_VIEWER_URL=${FOLDRUN_VIEWER_URL};_AGENT_RUNTIME_ID=${AGENT_RUNTIME_ID};_GEMINI_ENTERPRISE_APP_ID=${GEMINI_ENTERPRISE_APP_ID};_AF3_ENDPOINT=${AF3_ENDPOINT:-auto};_AF3_MODEL_ID=${AF3_MODEL_ID:-auto}"
-        --service-account="projects/${PROJECT_ID}/serviceAccounts/${BUILD_SA_EMAIL}"
-    )
+            for _img_target in viewer analysis af2 of3 boltz2 esmfold2; do
+                sh "${_SCRIPT_DIR}/scripts/ci/build-image.sh" "$_img_target"
+            done
 
-    if [[ -n "$CLOUDBUILD_WORKER_POOL" ]]; then
-        if [[ -n "${CLOUDBUILD_MACHINE_TYPE:-}" || -n "${CLOUDBUILD_DISK_SIZE:-}" ]]; then
-            echo "NOTE: CLOUDBUILD_MACHINE_TYPE and CLOUDBUILD_DISK_SIZE are omitted when using a"
-            echo "      private worker pool; configure worker sizing (>=8 vCPUs, >=200 GB disk) on the pool."
-        fi
-        BUILD_ARGS+=(--worker-pool="$CLOUDBUILD_WORKER_POOL")
-    else
-        _cb_machine_type="${CLOUDBUILD_MACHINE_TYPE:-e2-highcpu-8}"
-        _cb_disk_size="${CLOUDBUILD_DISK_SIZE:-200GB}"
-        if [[ "$_cb_disk_size" =~ ^[0-9]+$ ]]; then
-            _cb_disk_size="${_cb_disk_size}GB"
-        fi
-        BUILD_ARGS+=(
-            --machine-type="$_cb_machine_type"
-            --disk-size="$_cb_disk_size"
+            if [[ "${PUSH}" == "true" ]]; then
+                sh "${_SCRIPT_DIR}/scripts/ci/deploy-cloudrun.sh" viewer
+                sh "${_SCRIPT_DIR}/scripts/ci/deploy-cloudrun.sh" analysis
+                bash "${_SCRIPT_DIR}/scripts/ci/deploy-agent.sh"
+                bash "${_SCRIPT_DIR}/scripts/ci/register-agent.sh"
+            else
+                echo "NOTE: Skipping Cloud Run, Agent Runtime, and registration steps (PUSH=false)."
+            fi
         )
-    fi
+    else
+        echo "Step 4: Building and Deploying Applications (Cloud Build)"
+        echo "Substitutions:"
+        echo "  _REGION=${REGION}"
+        echo "  _ZONE=${ZONE}"
+        echo "  _BUCKET_NAME=${GCS_BUCKET}"
+        echo "  _FILESTORE_ID=${FILESTORE_ID}"
+        echo "  _FILESTORE_LOCATION=${FILESTORE_LOCATION}"
+        echo "  _AR_REPO=${AR_REPO}"
+        echo "  _AGENT_SA_EMAIL=${AGENT_SA_EMAIL}"
+        echo "  _PIPELINES_SA_EMAIL=${PIPELINES_SA_EMAIL}"
+        echo "  _DATABASES_BUCKET=${DATABASES_BUCKET}"
+        echo "  _BUILD_TARGET=${BUILD_TARGET}"
+        echo "  _SKIP_AGENT=${SKIP_AGENT}"
+        echo "  _IMAGE_TAG=${IMAGE_TAG}"
+        echo "  _MODEL_ENDPOINT_LOCATION=${MODEL_ENDPOINT_LOCATION}"
+        echo "  _AF3_ENDPOINT_LOCATION=${AF3_ENDPOINT_LOCATION}"
+        echo "  _AGENT_RUNTIME_ID=${AGENT_RUNTIME_ID}"
+        echo "  _GEMINI_ENTERPRISE_APP_ID=${GEMINI_ENTERPRISE_APP_ID}"
+        echo "Cloud Build:"
+        echo "  Region:      ${CLOUDBUILD_REGION}"
+        echo "  Worker Pool: ${CLOUDBUILD_WORKER_POOL:-[Default Pool]}"
 
-    gcloud builds submit . "${BUILD_ARGS[@]}"
+        BUILD_ARGS=(
+            --config cloudbuild.yaml
+            --project="$PROJECT_ID"
+            --region="$CLOUDBUILD_REGION"
+            --substitutions="^;^_REGION=${REGION};_ZONE=${ZONE};_BUCKET_NAME=${GCS_BUCKET};_FILESTORE_ID=${FILESTORE_ID};_FILESTORE_LOCATION=${FILESTORE_LOCATION};_AR_REPO=${AR_REPO};_AGENT_SA_EMAIL=${AGENT_SA_EMAIL};_PIPELINES_SA_EMAIL=${PIPELINES_SA_EMAIL};_DATABASES_BUCKET=${DATABASES_BUCKET};_NETWORK_ID=${NETWORK_ID};_SUBNET_ID=${SUBNET_ID:-};_NETWORK_PROJECT_NUMBER=${NETWORK_PROJECT_NUMBER};_AF2_VERSION=${AF2_VERSION};_OF3_VERSION=${OF3_VERSION};_BUILD_TARGET=${BUILD_TARGET};_SKIP_AGENT=${SKIP_AGENT};_IMAGE_TAG=${IMAGE_TAG};_MODEL_ENDPOINT_LOCATION=${MODEL_ENDPOINT_LOCATION};_AF3_ENDPOINT_LOCATION=${AF3_ENDPOINT_LOCATION};_FOLDRUN_VIEWER_URL=${FOLDRUN_VIEWER_URL};_AGENT_RUNTIME_ID=${AGENT_RUNTIME_ID};_GEMINI_ENTERPRISE_APP_ID=${GEMINI_ENTERPRISE_APP_ID};_AF3_ENDPOINT=${AF3_ENDPOINT:-auto};_AF3_MODEL_ID=${AF3_MODEL_ID:-auto}"
+            --service-account="projects/${PROJECT_ID}/serviceAccounts/${BUILD_SA_EMAIL}"
+        )
+
+        if [[ -n "$CLOUDBUILD_WORKER_POOL" ]]; then
+            if [[ -n "${CLOUDBUILD_MACHINE_TYPE:-}" || -n "${CLOUDBUILD_DISK_SIZE:-}" ]]; then
+                echo "NOTE: CLOUDBUILD_MACHINE_TYPE and CLOUDBUILD_DISK_SIZE are omitted when using a"
+                echo "      private worker pool; configure worker sizing (>=8 vCPUs, >=200 GB disk) on the pool."
+            fi
+            BUILD_ARGS+=(--worker-pool="$CLOUDBUILD_WORKER_POOL")
+        else
+            _cb_machine_type="${CLOUDBUILD_MACHINE_TYPE:-e2-highcpu-8}"
+            _cb_disk_size="${CLOUDBUILD_DISK_SIZE:-200GB}"
+            if _re_match_ascii "$_cb_disk_size" '^[0-9]+$'; then
+                _cb_disk_size="${_cb_disk_size}GB"
+            fi
+            BUILD_ARGS+=(
+                --machine-type="$_cb_machine_type"
+                --disk-size="$_cb_disk_size"
+            )
+        fi
+
+        gcloud builds submit . "${BUILD_ARGS[@]}"
+    fi
 fi
 
 # ==============================================================================

@@ -28,15 +28,19 @@ foldrun-viewer/
 
 ## Deployment
 
+`deploy.sh` is a thin wrapper around the root [`../../deploy-all.sh`](../../deploy-all.sh) (using `--build-target viewer` with `SKIP_AGENT=true` by default). It preserves the Terraform-provisioned Cloud Run configuration (memory, IAP toggle, VPC/Shared VPC) and forwards extra flags such as `--worker-pool`, `--runner=local`, or `--image-tag`.
+
 ```bash
 cd src/foldrun-viewer
 
-# Auto-deploy (reads PROJECT_ID from gcloud config)
+# Auto-deploy viewer only (reads PROJECT_ID from gcloud config)
 ./deploy.sh
 
-# Or via top-level deploy-all.sh
-./deploy-all.sh YOUR_PROJECT_ID us-central1 --steps build --build-target viewer
+# Or via top-level deploy-all.sh (omit --skip-agent to also redeploy the agent)
+./deploy-all.sh YOUR_PROJECT_ID us-central1 --steps build --build-target viewer --skip-agent
 ```
+
+See [`../../docs/ci-cd.md`](../../docs/ci-cd.md) for adapting builds to GitHub Actions, GitLab CI, or other CI/CD runners.
 
 ## Usage
 

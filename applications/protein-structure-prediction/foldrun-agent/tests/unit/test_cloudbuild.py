@@ -12,8 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests verifying Cloud Build configs, worker pool support, and error propagation (CWE-252)."""
+"""Unit tests verifying Cloud Build configs, portable scripts/ci/, and deploy scripts."""
 
+import json
+import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -23,10 +26,23 @@ import yaml
 
 CLOUDBUILD_YAML_PATH = Path(__file__).resolve().parents[3] / "cloudbuild.yaml"
 FOLDRUN_ROOT = CLOUDBUILD_YAML_PATH.parent
+CI_SCRIPTS_DIR = FOLDRUN_ROOT / "scripts" / "ci"
+
+POSIX_CI_SCRIPTS = (
+    "versions.sh",
+    "common.sh",
+    "build-image.sh",
+    "deploy-cloudrun.sh",
+)
+BASH_CI_SCRIPTS = (
+    "deploy-agent.sh",
+    "register-agent.sh",
+)
+ALL_CI_SCRIPTS = POSIX_CI_SCRIPTS + BASH_CI_SCRIPTS
 
 
 def _first_effective_line(script: str) -> str:
-    """Return the first non-empty, non-comment line in a bash script."""
+    """Return the first non-empty, non-comment line in a shell script."""
     for line in script.splitlines():
         stripped = line.strip()
         if stripped and not stripped.startswith("#"):
@@ -34,119 +50,83 @@ def _first_effective_line(script: str) -> str:
     return ""
 
 
-def test_cloudbuild_yaml_is_valid():
-    """Verify cloudbuild.yaml parses cleanly and contains build steps."""
+def _parse_substitutions_flag(value: str) -> dict[str, str]:
+    """Parse a `gcloud builds submit --substitutions` value (supporting `^sep^`)."""
+    sep = ","
+    body = value
+    if value.startswith("^") and len(value) >= 3 and value[2] == "^":
+        sep = value[1]
+        body = value[3:]
+    result: dict[str, str] = {}
+    for pair in body.split(sep):
+        if not pair:
+            continue
+        key, _, val = pair.partition("=")
+        result[key] = val
+    return result
+
+
+# ==============================================================================
+# Cloud Build YAML & scripts/ci/ structural checks
+# ==============================================================================
+
+
+def test_cloudbuild_yaml_is_valid_and_standalone_yamls_removed():
+    """Verify root cloudbuild.yaml parses cleanly and duplicate standalone YAMLs are gone."""
     assert CLOUDBUILD_YAML_PATH.exists(), f"Missing {CLOUDBUILD_YAML_PATH}"
     config = yaml.safe_load(CLOUDBUILD_YAML_PATH.read_text(encoding="utf-8"))
     assert isinstance(config, dict)
-    assert "steps" in config
-    assert len(config["steps"]) > 0
+    assert len(config.get("steps", [])) == 10
 
-
-def test_cloudbuild_inline_bash_steps_enable_strict_error_propagation():
-    """Verify every inline bash step in cloudbuild.yaml starts with `set -euo pipefail`."""
-    config = yaml.safe_load(CLOUDBUILD_YAML_PATH.read_text(encoding="utf-8"))
-    missing_strict_mode = []
-
-    for step in config.get("steps", []):
-        step_id = step.get("id", "<unnamed>")
-        entrypoint = step.get("entrypoint", "")
-        args = step.get("args", [])
-        if (
-            entrypoint in ("bash", "/bin/bash", "sh", "/bin/sh")
-            and len(args) >= 2
-            and args[0] == "-c"
-        ):
-            script = args[1]
-            first_line = _first_effective_line(script)
-            if first_line != "set -euo pipefail":
-                missing_strict_mode.append((step_id, first_line))
-
-    assert not missing_strict_mode, (
-        "The following Cloud Build inline bash steps do not begin with "
-        f"`set -euo pipefail` (CWE-252): {missing_strict_mode}"
-    )
-
-
-def test_cloudbuild_files_do_not_use_deprecated_builder_images():
-    """Verify FoldRun cloudbuild.yaml files do not use deprecated builder images."""
-    foldrun_root = CLOUDBUILD_YAML_PATH.parent
-    cloudbuild_paths = [
-        foldrun_root / "cloudbuild.yaml",
-        foldrun_root / "src" / "foldrun-analysis-job" / "cloudbuild.yaml",
-        foldrun_root / "src" / "foldrun-viewer" / "cloudbuild.yaml",
-    ]
-    deprecated_prefixes = (
-        "gcr.io/cloud-builders/docker",
-        "gcr.io/cloud-builders/gcloud",
-        "gcr.io/google.com/cloudsdktool/cloud-sdk",
-    )
-
-    for path in cloudbuild_paths:
-        assert path.exists(), f"Missing {path}"
-        config = yaml.safe_load(path.read_text(encoding="utf-8"))
-        for step in config.get("steps", []):
-            name = step.get("name", "")
-            assert not name.startswith(deprecated_prefixes), (
-                f"{path} uses deprecated builder image '{name}'"
-            )
-            assert name not in ("docker", "docker:latest"), (
-                f"{path} should use a tagged CLI docker image (e.g. 'docker:29-cli'), got '{name}'"
-            )
-            assert "python3.12" not in name, (
-                f"{path} still references Python 3.12 builder image '{name}'"
-            )
-
-
-def test_cloudbuild_agent_steps_use_python_313_uv_image():
-    """Verify deploy-agent-runtime and register-agent use uv Python 3.13 image."""
-    config = yaml.safe_load(CLOUDBUILD_YAML_PATH.read_text(encoding="utf-8"))
-    steps_by_id = {step.get("id"): step for step in config.get("steps", [])}
-
-    for step_id in ("deploy-agent-runtime", "register-agent"):
-        assert step_id in steps_by_id, f"Missing expected Cloud Build step '{step_id}'"
-        assert steps_by_id[step_id]["name"] == "ghcr.io/astral-sh/uv:python3.13-bookworm-slim"
-
-
-def test_cloudbuild_omits_private_pool_incompatible_options():
-    """Verify root and standalone Cloud Build configs allow private worker pools unchanged.
-
-    Cloud Build v1 rejects machineType and diskSizeGb on private worker pools, so those
-    options are supplied via gcloud CLI flags in deploy-all.sh / deploy.sh for default
-    pools rather than hardcoded in YAML.
-    """
-    disallowed_keys = ("machineType", "diskSizeGb", "pool", "workerPool")
-    for rel in (
-        "cloudbuild.yaml",
+    for removed in (
         "src/foldrun-viewer/cloudbuild.yaml",
         "src/foldrun-analysis-job/cloudbuild.yaml",
     ):
-        cfg = yaml.safe_load((FOLDRUN_ROOT / rel).read_text(encoding="utf-8"))
-        opts = cfg.get("options", {})
-        assert opts.get("logging") == "CLOUD_LOGGING_ONLY", f"{rel} missing CLOUD_LOGGING_ONLY"
-        for key in disallowed_keys:
-            assert key not in opts, (
-                f"{rel} sets options.{key}; omit it from YAML so private worker pool builds succeed"
-            )
-
-    for rel in ("src/foldrun-viewer/cloudbuild.yaml", "src/foldrun-analysis-job/cloudbuild.yaml"):
-        sub_cfg = yaml.safe_load((FOLDRUN_ROOT / rel).read_text(encoding="utf-8"))
-        step = sub_cfg["steps"][0]
-        assert "DOCKER_BUILDKIT=1" in (step.get("env") or [])
-        script = step["args"][1]
-        assert _first_effective_line(script) == "set -euo pipefail"
-        assert "docker pull" in script
-        assert "BUILDKIT_INLINE_CACHE=1" in script
-        assert "--cache-from" in script
+        assert not (FOLDRUN_ROOT / removed).exists(), f"Duplicate {removed} should stay removed"
 
 
-def test_cloudbuild_all_docker_steps_enable_buildkit_and_inline_cache():
-    """Verify every Docker build-push step in root cloudbuild.yaml uses BuildKit + registry cache."""
+def test_cloudbuild_steps_delegate_to_ci_scripts_without_inline_bash():
+    """Verify every step in cloudbuild.yaml invokes an existing scripts/ci/*.sh file."""
     config = yaml.safe_load(CLOUDBUILD_YAML_PATH.read_text(encoding="utf-8"))
-    docker_steps = [
-        step for step in config.get("steps", []) if (step.get("id") or "").startswith("build-push-")
-    ]
-    expected_ids = {
+    for step in config["steps"]:
+        step_id = step.get("id", "<unnamed>")
+        entrypoint = step.get("entrypoint", "")
+        args = step.get("args", [])
+        assert entrypoint in ("sh", "bash"), f"{step_id} unexpected entrypoint '{entrypoint}'"
+        assert args and args[0] != "-c", (
+            f"{step_id} should invoke scripts/ci/*.sh directly instead of inline '-c' bash"
+        )
+        script_path = FOLDRUN_ROOT / args[0]
+        assert args[0].startswith("scripts/ci/"), f"{step_id} script outside scripts/ci/: {args[0]}"
+        assert script_path.is_file(), f"{step_id} references missing script {script_path}"
+
+
+def test_cloudbuild_substitutions_strict_parity_and_no_boltz_version():
+    """Verify every declared substitution is referenced in steps and _BOLTZ_VERSION is gone."""
+    config = yaml.safe_load(CLOUDBUILD_YAML_PATH.read_text(encoding="utf-8"))
+    declared = set((config.get("substitutions") or {}).keys())
+    assert "_BOLTZ_VERSION" not in declared
+
+    referenced: set[str] = set()
+    for step in config["steps"]:
+        for entry in step.get("env") or []:
+            referenced.update(re.findall(r"\$\{(_[A-Z0-9_]+)\}", entry))
+
+    assert declared == referenced, (
+        f"Substitution mismatch: unused={sorted(declared - referenced)}, "
+        f"undeclared={sorted(referenced - declared)}"
+    )
+
+    deploy_analysis = next(s for s in config["steps"] if s["id"] == "deploy-analysis")
+    assert "MODEL_ENDPOINT_LOCATION=${_MODEL_ENDPOINT_LOCATION}" in deploy_analysis["env"]
+
+
+def test_cloudbuild_preserves_parallel_dag():
+    """Verify parallel image build DAG and downstream deploy/register dependencies."""
+    config = yaml.safe_load(CLOUDBUILD_YAML_PATH.read_text(encoding="utf-8"))
+    steps_by_id = {step["id"]: step for step in config["steps"]}
+
+    build_ids = {
         "build-push-viewer",
         "build-push-analysis",
         "build-push-af2-components",
@@ -154,25 +134,135 @@ def test_cloudbuild_all_docker_steps_enable_buildkit_and_inline_cache():
         "build-push-boltz2-components",
         "build-push-esmfold2-components",
     }
-    assert {step["id"] for step in docker_steps} == expected_ids
+    for bid in build_ids:
+        assert steps_by_id[bid]["waitFor"] == ["-"], f"{bid} should run in parallel"
 
-    for step in docker_steps:
-        step_id = step["id"]
-        env_list = step.get("env") or []
-        script = step["args"][1]
-        assert "DOCKER_BUILDKIT=1" in env_list, f"{step_id} missing DOCKER_BUILDKIT=1"
-        assert "docker pull " in script and "|| true" in script, (
-            f"{step_id} missing cache warm pull"
+    assert steps_by_id["deploy-viewer"]["waitFor"] == ["build-push-viewer"]
+    assert steps_by_id["deploy-analysis"]["waitFor"] == ["build-push-analysis"]
+    assert set(steps_by_id["deploy-agent-runtime"]["waitFor"]) == {
+        "build-push-af2-components",
+        "build-push-of3-components",
+        "build-push-boltz2-components",
+        "build-push-esmfold2-components",
+    }
+    assert steps_by_id["register-agent"]["waitFor"] == ["deploy-agent-runtime"]
+
+
+def test_cloudbuild_does_not_use_deprecated_builder_images():
+    """Verify cloudbuild.yaml uses tagged modern builder images."""
+    config = yaml.safe_load(CLOUDBUILD_YAML_PATH.read_text(encoding="utf-8"))
+    deprecated_prefixes = (
+        "gcr.io/cloud-builders/docker",
+        "gcr.io/cloud-builders/gcloud",
+        "gcr.io/google.com/cloudsdktool/cloud-sdk",
+    )
+
+    for step in config["steps"]:
+        name = step.get("name", "")
+        assert not name.startswith(deprecated_prefixes), f"Deprecated builder image '{name}'"
+        assert name not in ("docker", "docker:latest"), (
+            f"Expected tagged CLI docker image (e.g. 'docker:29-cli'), got '{name}'"
         )
-        assert "BUILDKIT_INLINE_CACHE=1" in script, f"{step_id} missing BUILDKIT_INLINE_CACHE=1"
-        assert "--cache-from " in script, f"{step_id} missing --cache-from"
+        assert "python3.12" not in name, f"References Python 3.12 builder image '{name}'"
+
+
+def test_cloudbuild_agent_steps_use_python_313_uv_image():
+    """Verify deploy-agent-runtime and register-agent use uv Python 3.13 image."""
+    config = yaml.safe_load(CLOUDBUILD_YAML_PATH.read_text(encoding="utf-8"))
+    steps_by_id = {step["id"]: step for step in config["steps"]}
+
+    for step_id in ("deploy-agent-runtime", "register-agent"):
+        assert steps_by_id[step_id]["name"] == "ghcr.io/astral-sh/uv:python3.13-bookworm-slim"
+
+
+def test_cloudbuild_omits_private_pool_incompatible_options():
+    """Verify cloudbuild.yaml sets CLOUD_LOGGING_ONLY and omits worker-pool-disallowed options."""
+    cfg = yaml.safe_load(CLOUDBUILD_YAML_PATH.read_text(encoding="utf-8"))
+    opts = cfg.get("options", {})
+    assert opts.get("logging") == "CLOUD_LOGGING_ONLY"
+    for key in ("machineType", "diskSizeGb", "pool", "workerPool"):
+        assert key not in opts, (
+            f"cloudbuild.yaml sets options.{key}; omit it so private worker pool builds succeed"
+        )
+
+
+def test_ci_scripts_headers_strict_mode_permissions_and_portability():
+    """Verify scripts/ci/*.sh have Apache 2.0 headers, +x mode, strict mode, and pass sh/bash -n."""
+    for name in ALL_CI_SCRIPTS:
+        path = CI_SCRIPTS_DIR / name
+        assert path.is_file(), f"Missing {path}"
+        assert os.access(path, os.X_OK), f"{name} should be executable (+x)"
+        text = path.read_text(encoding="utf-8")
+        assert "Copyright 2026 Google LLC" in text, f"{name} missing copyright header"
+        assert "Apache License, Version 2.0" in text, f"{name} missing Apache 2.0 header"
+        assert ",,}" not in text and "^^}" not in text, (
+            f"{name} uses Bash 4+ case-modification expansion"
+        )
+
+    assert (
+        _first_effective_line((CI_SCRIPTS_DIR / "build-image.sh").read_text("utf-8")) == "set -eu"
+    )
+    assert (
+        _first_effective_line((CI_SCRIPTS_DIR / "deploy-cloudrun.sh").read_text("utf-8"))
+        == "set -eu"
+    )
+    for name in BASH_CI_SCRIPTS:
+        first = _first_effective_line((CI_SCRIPTS_DIR / name).read_text("utf-8"))
+        assert first == "set -euo pipefail", f"{name} missing `set -euo pipefail` (CWE-252)"
+
+    for name in POSIX_CI_SCRIPTS:
+        path = CI_SCRIPTS_DIR / name
+        sh_res = subprocess.run(
+            ["sh", "-n", str(path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert sh_res.returncode == 0, f"{path}: {sh_res.stderr}"
+
+    bash_paths = [
+        *(CI_SCRIPTS_DIR / n for n in BASH_CI_SCRIPTS),
+        FOLDRUN_ROOT / "deploy-all.sh",
+        FOLDRUN_ROOT / "src/foldrun-viewer/deploy.sh",
+        FOLDRUN_ROOT / "src/foldrun-analysis-job/deploy.sh",
+    ]
+    for path in bash_paths:
+        bash_res = subprocess.run(
+            ["bash", "-n", str(path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bash_res.returncode == 0, f"{path}: {bash_res.stderr}"
+
+
+def test_versions_sh_matches_dockerfile_arg_defaults():
+    """Verify scripts/ci/versions.sh stays synchronized with Dockerfile ARG defaults."""
+    res = subprocess.run(
+        [
+            "sh",
+            "-c",
+            f'. "{CI_SCRIPTS_DIR}/versions.sh" && '
+            'printf "%s\\n%s\\n%s\\n" "$AF2_VERSION" "$OF3_VERSION" "$AGENTS_CLI_VERSION"',
+        ],
+        env={"PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    af2_ver, of3_ver, cli_ver = res.stdout.splitlines()
+    assert cli_ver
+
+    af2_df = (FOLDRUN_ROOT / "src/alphafold-components/Dockerfile").read_text("utf-8")
+    of3_df = (FOLDRUN_ROOT / "src/openfold3-components/Dockerfile").read_text("utf-8")
+    assert f'ARG AF2_VERSION="{af2_ver}"' in af2_df
+    assert f'ARG OF3_VERSION="{of3_ver}"' in of3_df
 
 
 def test_cloud_run_dockerfiles_use_copy_chown_without_recursive_chown():
     """Verify Cloud Run Dockerfiles avoid post-COPY `chown -R` layer duplication of /app/.venv."""
-    foldrun_root = CLOUDBUILD_YAML_PATH.parent
     for rel in ("src/foldrun-viewer/Dockerfile", "src/foldrun-analysis-job/Dockerfile"):
-        raw = (foldrun_root / rel).read_text(encoding="utf-8")
+        raw = (FOLDRUN_ROOT / rel).read_text(encoding="utf-8")
         effective = "\n".join(
             line for line in raw.splitlines() if not line.lstrip().startswith("#")
         )
@@ -182,14 +272,39 @@ def test_cloud_run_dockerfiles_use_copy_chown_without_recursive_chown():
         assert "chown -R" not in effective, f"{rel} should not duplicate layers via chown -R"
 
 
-def _setup_mock_bin(
-    tmp_path: Path, default_project: str = "test-project"
-) -> tuple[Path, Path, Path]:
-    """Create a mock gcloud binary that records `builds submit` and `run` arguments."""
+def test_deploy_scripts_are_executable_and_bash32_safe():
+    """Verify deploy-all.sh and standalone wrappers are executable and avoid Bash 4+ syntax."""
+    deploy_all = FOLDRUN_ROOT / "deploy-all.sh"
+    assert os.access(deploy_all, os.X_OK), "deploy-all.sh should be executable (+x)"
+    deploy_all_text = deploy_all.read_text(encoding="utf-8")
+    assert deploy_all_text.startswith("#!/usr/bin/env bash\n")
+    assert ",,}" not in deploy_all_text and "^^}" not in deploy_all_text, (
+        "deploy-all.sh uses Bash 4+ case-modification expansion"
+    )
+
+    for rel in ("src/foldrun-viewer/deploy.sh", "src/foldrun-analysis-job/deploy.sh"):
+        path = FOLDRUN_ROOT / rel
+        assert os.access(path, os.X_OK), f"{rel} should be executable (+x)"
+        text = path.read_text(encoding="utf-8")
+        assert ",,}" not in text and "^^}" not in text, (
+            f"{rel} uses Bash 4+ case-modification expansion"
+        )
+        assert "deploy-all.sh" in text, f"{rel} should delegate to deploy-all.sh"
+
+
+# ==============================================================================
+# Mock binary helpers
+# ==============================================================================
+
+
+def _setup_mock_bin(tmp_path: Path, default_project: str = "test-project") -> dict[str, Path]:
+    """Create mock gcloud, docker, and uvx binaries recording JSON argv lines."""
     bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    args_log = tmp_path / "gcloud_builds_submit_args.log"
-    run_log = tmp_path / "gcloud_run_args.log"
+    bin_dir.mkdir(exist_ok=True)
+    submit_log = tmp_path / "gcloud_builds_submit.log"
+    run_log = tmp_path / "gcloud_run.jsonl"
+    docker_log = tmp_path / "docker.jsonl"
+    uvx_log = tmp_path / "uvx.jsonl"
 
     mock_gcloud = bin_dir / "gcloud"
     mock_gcloud.write_text(
@@ -202,25 +317,21 @@ def _setup_mock_bin(
         '  echo "dev@example.com"\n'
         "  exit 0\n"
         "fi\n"
-        'if [[ "$1" == "auth" && "$2" == "list" ]]; then\n'
-        '  echo "dev@example.com"\n'
-        "  exit 0\n"
-        "fi\n"
         'if [[ "$1" == "auth" && "$2" == "print-access-token" ]]; then\n'
         "  exit 0\n"
         "fi\n"
         'if [[ "$1" == "run" && "$2" == "services" && "$3" == "describe" ]]; then\n'
-        f'  printf "%s\\n" "$*" >> "{run_log}"\n'
+        f'  python3 -c \'import json,sys; open(sys.argv[1],"a").write(json.dumps(sys.argv[2:])+"\\n")\' "{run_log}" "$@"\n'
         '  echo "https://foldrun-viewer.example.com"\n'
         "  exit 0\n"
         "fi\n"
         'if [[ "$1" == "run" ]]; then\n'
-        f'  printf "%s\\n" "$*" >> "{run_log}"\n'
+        f'  python3 -c \'import json,sys; open(sys.argv[1],"a").write(json.dumps(sys.argv[2:])+"\\n")\' "{run_log}" "$@"\n'
         "  exit 0\n"
         "fi\n"
         'if [[ "$1" == "builds" && "$2" == "submit" ]]; then\n'
         "  shift 2\n"
-        f'  printf "%s\\n" "$@" > "{args_log}"\n'
+        f'  printf "%s\\n" "$@" > "{submit_log}"\n'
         "  exit 0\n"
         "fi\n"
         'echo "Unexpected gcloud invocation: $*" >&2\n'
@@ -228,7 +339,59 @@ def _setup_mock_bin(
         encoding="utf-8",
     )
     mock_gcloud.chmod(0o755)
-    return bin_dir, args_log, run_log
+
+    mock_docker = bin_dir / "docker"
+    mock_docker.write_text(
+        "#!/usr/bin/env bash\n"
+        'python3 -c \'import json,os,sys; open(sys.argv[1],"a").write('
+        'json.dumps({"argv":sys.argv[2:],"buildkit":os.environ.get("DOCKER_BUILDKIT")})+"\\n")\' '
+        f'"{docker_log}" "$@"\n'
+        'if [[ "$1" == "pull" && "${MOCK_PULL_FAIL:-false}" == "true" ]]; then\n'
+        "  exit 1\n"
+        "fi\n",
+        encoding="utf-8",
+    )
+    mock_docker.chmod(0o755)
+
+    mock_uvx = bin_dir / "uvx"
+    mock_uvx.write_text(
+        "#!/usr/bin/env bash\n"
+        'python3 -c \'import json,os,sys; open(sys.argv[1],"a").write('
+        'json.dumps({"argv":sys.argv[2:],"cwd":os.getcwd(),"gcp_proj":os.environ.get("GOOGLE_CLOUD_PROJECT")})+"\\n")\' '
+        f'"{uvx_log}" "$@"\n',
+        encoding="utf-8",
+    )
+    mock_uvx.chmod(0o755)
+
+    return {
+        "bin_dir": bin_dir,
+        "submit_log": submit_log,
+        "run_log": run_log,
+        "docker_log": docker_log,
+        "uvx_log": uvx_log,
+    }
+
+
+def _read_jsonl(path: Path) -> list:
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text("utf-8").splitlines() if line]
+
+
+def _copy_isolated_app(root: Path, dotenv_content: str | None = None) -> Path:
+    """Copy deploy-all.sh, scripts/ci/, standalone wrappers, and empty foldrun-agent/ into root."""
+    app_dir = root / "app"
+    app_dir.mkdir(parents=True)
+    shutil.copy2(FOLDRUN_ROOT / "deploy-all.sh", app_dir / "deploy-all.sh")
+    shutil.copytree(CI_SCRIPTS_DIR, app_dir / "scripts" / "ci")
+    (app_dir / "foldrun-agent").mkdir()
+    for rel in ("src/foldrun-viewer/deploy.sh", "src/foldrun-analysis-job/deploy.sh"):
+        dst = app_dir / rel
+        dst.parent.mkdir(parents=True)
+        shutil.copy2(FOLDRUN_ROOT / rel, dst)
+    if dotenv_content is not None:
+        (app_dir / ".env").write_text(dotenv_content, encoding="utf-8")
+    return app_dir
 
 
 def _run_deploy_all(
@@ -237,18 +400,13 @@ def _run_deploy_all(
     extra_env: dict[str, str] | None = None,
     dotenv_content: str | None = None,
     default_project: str = "test-project",
-) -> tuple[subprocess.CompletedProcess[str], list[str]]:
-    """Run an isolated copy of deploy-all.sh against a mock gcloud CLI."""
-    bin_dir, args_log, _ = _setup_mock_bin(tmp_path, default_project=default_project)
-    app_dir = tmp_path / "app"
-    app_dir.mkdir()
-    script_copy = app_dir / "deploy-all.sh"
-    shutil.copy2(FOLDRUN_ROOT / "deploy-all.sh", script_copy)
-    if dotenv_content is not None:
-        (app_dir / ".env").write_text(dotenv_content, encoding="utf-8")
+) -> tuple[subprocess.CompletedProcess[str], list[str], dict[str, Path]]:
+    """Run an isolated copy of deploy-all.sh against mock gcloud/docker/uvx."""
+    mocks = _setup_mock_bin(tmp_path, default_project=default_project)
+    app_dir = _copy_isolated_app(tmp_path, dotenv_content=dotenv_content)
 
     env = {
-        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "PATH": f"{mocks['bin_dir']}:/usr/bin:/bin",
         "HOME": str(tmp_path),
         "FOLDRUN_VIEWER_URL": "https://foldrun-viewer.example.com",
         "AGENT_RUNTIME_ID": "projects/123/locations/us-central1/reasoningEngines/456",
@@ -257,15 +415,16 @@ def _run_deploy_all(
         env.update(extra_env)
 
     result = subprocess.run(
-        ["bash", str(script_copy), *cli_args],
+        ["bash", str(app_dir / "deploy-all.sh"), *cli_args],
         cwd=app_dir,
         env=env,
         capture_output=True,
         text=True,
         check=False,
     )
-    recorded = args_log.read_text(encoding="utf-8").splitlines() if args_log.exists() else []
-    return result, recorded
+    submit_log = mocks["submit_log"]
+    recorded = submit_log.read_text("utf-8").splitlines() if submit_log.exists() else []
+    return result, recorded, mocks
 
 
 def _flag_value(args: list[str], flag: str) -> str | None:
@@ -279,10 +438,397 @@ def _flag_value(args: list[str], flag: str) -> str | None:
     return None
 
 
-def test_deploy_all_default_pool_passes_region_machine_type_and_disk_size(tmp_path: Path):
-    """Default pool build passes explicit `=`-form project/region, E2_HIGHCPU_8, and 200GB disk."""
-    result, args = _run_deploy_all(
-        tmp_path, ["test-project", "us-central1", "--steps", "build", "--build-target", "agent"]
+# ==============================================================================
+# Direct scripts/ci/*.sh unit tests
+# ==============================================================================
+
+
+@pytest.mark.parametrize(
+    ("target", "image_name", "dockerfile", "context", "expected_arg_prefix"),
+    [
+        ("viewer", "foldrun-viewer", "src/foldrun-viewer/Dockerfile", ".", None),
+        ("analysis", "foldrun-analysis-job", "src/foldrun-analysis-job/Dockerfile", ".", None),
+        (
+            "af2",
+            "alphafold-components",
+            "src/alphafold-components/Dockerfile",
+            "src/alphafold-components",
+            "AF2_VERSION=",
+        ),
+        (
+            "of3",
+            "openfold3-components",
+            "src/openfold3-components/Dockerfile",
+            "src/openfold3-components",
+            "OF3_VERSION=",
+        ),
+        (
+            "boltz2",
+            "boltz2-components",
+            "src/boltz2-components/Dockerfile",
+            "src/boltz2-components",
+            None,
+        ),
+        (
+            "esmfold2",
+            "esmfold2-components",
+            "src/esmfold2-components/Dockerfile",
+            "src/esmfold2-components",
+            None,
+        ),
+    ],
+)
+def test_build_image_script_all_targets(
+    tmp_path: Path,
+    target: str,
+    image_name: str,
+    dockerfile: str,
+    context: str,
+    expected_arg_prefix: str | None,
+):
+    """Verify build-image.sh builds and pushes each target with BuildKit inline cache."""
+    assert (FOLDRUN_ROOT / dockerfile).is_file()
+    assert (FOLDRUN_ROOT / context).is_dir()
+
+    mocks = _setup_mock_bin(tmp_path)
+    res = subprocess.run(
+        ["sh", str(CI_SCRIPTS_DIR / "build-image.sh"), target],
+        cwd=tmp_path,  # Verify script resolves FOLDRUN_ROOT regardless of caller cwd
+        env={
+            "PATH": f"{mocks['bin_dir']}:/usr/bin:/bin",
+            "PROJECT_ID": "test-project",
+            "REGION": "us-central1",
+            "AR_REPO": "foldrun-repo",
+            "BUILD_TARGET": target,
+            "MOCK_PULL_FAIL": "true",  # Cache miss must not abort the build
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+
+    calls = _read_jsonl(mocks["docker_log"])
+    assert [c["argv"][0] for c in calls] == ["pull", "build", "push"]
+    expected_ref = f"us-central1-docker.pkg.dev/test-project/foldrun-repo/{image_name}:latest"
+    assert calls[0]["argv"] == ["pull", expected_ref]
+    assert calls[1]["buildkit"] == "1"
+    build_argv = calls[1]["argv"]
+    assert "BUILDKIT_INLINE_CACHE=1" in build_argv
+    assert "--cache-from" in build_argv and expected_ref in build_argv
+    assert "-f" in build_argv and build_argv[build_argv.index("-f") + 1] == dockerfile
+    assert build_argv[-1] == context
+    assert not any(tok.startswith("BOLTZ_VERSION=") for tok in build_argv)
+    if expected_arg_prefix:
+        assert any(tok.startswith(expected_arg_prefix) for tok in build_argv)
+    else:
+        assert not any(tok.startswith(("AF2_VERSION=", "OF3_VERSION=")) for tok in build_argv)
+    assert calls[2]["argv"] == ["push", expected_ref]
+
+
+def test_build_image_script_skip_no_push_custom_registry_and_errors(tmp_path: Path):
+    """Verify target skipping, PUSH=false, custom REGISTRY/IMAGE_TAG/CACHE_TAG, and errors."""
+    mocks = _setup_mock_bin(tmp_path)
+    base_env = {"PATH": f"{mocks['bin_dir']}:/usr/bin:/bin"}
+
+    # Unselected target skips cleanly without requiring PROJECT_ID/REGION
+    skip_res = subprocess.run(
+        ["sh", str(CI_SCRIPTS_DIR / "build-image.sh"), "of3"],
+        env={**base_env, "BUILD_TARGET": "viewer"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert skip_res.returncode == 0
+    assert _read_jsonl(mocks["docker_log"]) == []
+
+    # Custom REGISTRY + IMAGE_TAG + CACHE_TAG + PUSH=false
+    custom_res = subprocess.run(
+        ["sh", str(CI_SCRIPTS_DIR / "build-image.sh"), "viewer"],
+        env={
+            **base_env,
+            "REGISTRY": "ghcr.io/my-org/foldrun/",
+            "IMAGE_TAG": "abc1234",
+            "CACHE_TAG": "main",
+            "PUSH": "false",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert custom_res.returncode == 0, custom_res.stderr
+    calls = _read_jsonl(mocks["docker_log"])
+    assert [c["argv"][0] for c in calls] == ["pull", "build"]
+    assert calls[0]["argv"] == ["pull", "ghcr.io/my-org/foldrun/foldrun-viewer:main"]
+    assert "ghcr.io/my-org/foldrun/foldrun-viewer:abc1234" in calls[1]["argv"]
+
+    # Unknown target fails even when BUILD_TARGET would skip it
+    bad_target = subprocess.run(
+        ["sh", str(CI_SCRIPTS_DIR / "build-image.sh"), "unknown"],
+        env={**base_env, "BUILD_TARGET": "viewer"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_target.returncode != 0
+
+    # Invalid PUSH value fails
+    bad_push = subprocess.run(
+        ["sh", str(CI_SCRIPTS_DIR / "build-image.sh"), "viewer"],
+        env={**base_env, "REGISTRY": "ghcr.io/my-org", "PUSH": "maybe"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_push.returncode != 0
+
+
+def test_deploy_cloudrun_script_viewer_and_analysis(tmp_path: Path):
+    """Verify deploy-cloudrun.sh updates viewer and analysis with Terraform-aligned env vars."""
+    mocks = _setup_mock_bin(tmp_path)
+    env = {
+        "PATH": f"{mocks['bin_dir']}:/usr/bin:/bin",
+        "PROJECT_ID": "test-project",
+        "REGION": "europe-west4",
+        "AR_REPO": "custom-repo",
+        "BUCKET_NAME": "test-project-foldrun-data",
+        "MODEL_ENDPOINT_LOCATION": "us-central1",
+        "IMAGE_TAG": "v2.0",
+    }
+
+    res_v = subprocess.run(
+        ["sh", str(CI_SCRIPTS_DIR / "deploy-cloudrun.sh"), "viewer"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_v.returncode == 0, res_v.stderr
+
+    res_a = subprocess.run(
+        ["sh", str(CI_SCRIPTS_DIR / "deploy-cloudrun.sh"), "analysis"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_a.returncode == 0, res_a.stderr
+
+    calls = _read_jsonl(mocks["run_log"])
+    assert len(calls) == 2
+    assert calls[0][:3] == ["run", "deploy", "foldrun-viewer"]
+    assert "--quiet" in calls[0]
+    assert "--project=test-project" in calls[0]
+    assert "--region=europe-west4" in calls[0]
+    assert (
+        "--image=europe-west4-docker.pkg.dev/test-project/custom-repo/foldrun-viewer:v2.0"
+        in calls[0]
+    )
+    assert (
+        "--set-env-vars=PROJECT_ID=test-project,BUCKET_NAME=test-project-foldrun-data,"
+        "REGION=europe-west4" in calls[0]
+    )
+
+    assert calls[1][:4] == ["run", "jobs", "update", "foldrun-analysis-job"]
+    assert "--quiet" in calls[1]
+    assert "--project=test-project" in calls[1]
+    assert "--region=europe-west4" in calls[1]
+    assert (
+        "--image=europe-west4-docker.pkg.dev/test-project/custom-repo/foldrun-analysis-job:v2.0"
+        in calls[1]
+    )
+    assert (
+        "--set-env-vars=GCS_BUCKET=test-project-foldrun-data,GOOGLE_CLOUD_PROJECT=test-project,"
+        "GOOGLE_CLOUD_LOCATION=us-central1,GOOGLE_GENAI_USE_ENTERPRISE=1,"
+        "PIPELINE_JOB_LOCATION=europe-west4" in calls[1]
+    )
+
+
+def test_deploy_and_register_agent_scripts(tmp_path: Path):
+    """Verify deploy-agent.sh and register-agent.sh honor SKIP_AGENT, JSON escaping, and pins."""
+    mocks = _setup_mock_bin(tmp_path)
+    app_dir = _copy_isolated_app(tmp_path)
+    base_env = {
+        "PATH": f"{mocks['bin_dir']}:/usr/bin:/bin",
+        "PROJECT_ID": "test-project",
+        "REGION": "us-central1",
+        "BUCKET_NAME": "test-project-foldrun-data",
+        "DATABASES_BUCKET": "test-project-foldrun-gdbs",
+        "FILESTORE_ID": "foldrun-nfs",
+        "AGENT_SA_EMAIL": "foldrun-agent-sa@test-project.iam.gserviceaccount.com",
+        "PIPELINES_SA_EMAIL": "pipelines-sa@test-project.iam.gserviceaccount.com",
+        "AGENT_RUNTIME_ID": 'projects/123/locations/us-central1/reasoningEngines/456"quoted',
+        "AF3_ENDPOINT_LOCATION": "GLOBAL",
+        "IMAGE_TAG": "sha-999",
+        "GEMINI_ENTERPRISE_APP_ID": "app-123",
+    }
+
+    # SKIP_AGENT=true skips both scripts
+    for script in ("deploy-agent.sh", "register-agent.sh"):
+        res = subprocess.run(
+            ["bash", str(app_dir / "scripts/ci" / script)],
+            env={**base_env, "SKIP_AGENT": "true"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+    assert _read_jsonl(mocks["uvx_log"]) == []
+
+    # Active run writes valid JSON and propagates IMAGE_TAG + AGENTS_CLI_VERSION
+    res_dep = subprocess.run(
+        ["bash", str(app_dir / "scripts/ci/deploy-agent.sh")],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_dep.returncode == 0, res_dep.stderr
+    meta = json.loads((app_dir / "foldrun-agent/deployment_metadata.json").read_text("utf-8"))
+    assert meta == {
+        "remote_agent_runtime_id": base_env["AGENT_RUNTIME_ID"],
+        "deployment_target": "agent_runtime",
+    }
+
+    res_reg = subprocess.run(
+        ["bash", str(app_dir / "scripts/ci/register-agent.sh")],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_reg.returncode == 0, res_reg.stderr
+
+    uvx_calls = _read_jsonl(mocks["uvx_log"])
+    assert len(uvx_calls) == 2
+    assert uvx_calls[0]["argv"][0].startswith("google-agents-cli@")
+    assert uvx_calls[0]["argv"][1] == "deploy"
+    env_flag = _flag_value(uvx_calls[0]["argv"], "--update-env-vars")
+    assert env_flag is not None
+    assert "alphafold-components:sha-999" in env_flag
+    assert "openfold3-components:sha-999" in env_flag
+    assert "boltz2-components:sha-999" in env_flag
+    assert "esmfold2-components:sha-999" in env_flag
+    assert "AF3_ENDPOINT_LOCATION=us-central1" in env_flag
+
+    assert uvx_calls[1]["argv"][1:3] == ["publish", "gemini-enterprise"]
+    assert uvx_calls[1]["gcp_proj"] == "test-project"
+    assert "--gemini-enterprise-app-id=app-123" in uvx_calls[1]["argv"]
+
+
+@pytest.mark.parametrize(
+    ("build_target", "image_tag", "expected_keys", "omitted_keys"),
+    [
+        (
+            "of3",
+            "v9.9.9",
+            {"OPENFOLD3_COMPONENTS_IMAGE"},
+            {
+                "ALPHAFOLD_COMPONENTS_IMAGE",
+                "BOLTZ2_COMPONENTS_IMAGE",
+                "ESMFOLD2_COMPONENTS_IMAGE",
+            },
+        ),
+        (
+            "af2,boltz2",
+            "sha-abc",
+            {"ALPHAFOLD_COMPONENTS_IMAGE", "BOLTZ2_COMPONENTS_IMAGE"},
+            {"OPENFOLD3_COMPONENTS_IMAGE", "ESMFOLD2_COMPONENTS_IMAGE"},
+        ),
+        (
+            "viewer",
+            "sha-abc",
+            set(),
+            {
+                "ALPHAFOLD_COMPONENTS_IMAGE",
+                "OPENFOLD3_COMPONENTS_IMAGE",
+                "BOLTZ2_COMPONENTS_IMAGE",
+                "ESMFOLD2_COMPONENTS_IMAGE",
+            },
+        ),
+        (
+            "agent",
+            "v1.2.3",
+            set(),
+            {
+                "ALPHAFOLD_COMPONENTS_IMAGE",
+                "OPENFOLD3_COMPONENTS_IMAGE",
+                "BOLTZ2_COMPONENTS_IMAGE",
+                "ESMFOLD2_COMPONENTS_IMAGE",
+            },
+        ),
+        (
+            "of3",
+            "latest",
+            {
+                "ALPHAFOLD_COMPONENTS_IMAGE",
+                "OPENFOLD3_COMPONENTS_IMAGE",
+                "BOLTZ2_COMPONENTS_IMAGE",
+                "ESMFOLD2_COMPONENTS_IMAGE",
+            },
+            set(),
+        ),
+    ],
+)
+def test_deploy_agent_partial_build_target_preserves_unbuilt_custom_tags(
+    tmp_path: Path,
+    build_target: str,
+    image_tag: str,
+    expected_keys: set[str],
+    omitted_keys: set[str],
+):
+    """Non-latest IMAGE_TAG updates only component images selected in BUILD_TARGET."""
+    mocks = _setup_mock_bin(tmp_path)
+    app_dir = _copy_isolated_app(tmp_path)
+    res = subprocess.run(
+        ["bash", str(app_dir / "scripts/ci/deploy-agent.sh")],
+        env={
+            "PATH": f"{mocks['bin_dir']}:/usr/bin:/bin",
+            "PROJECT_ID": "test-project",
+            "REGION": "us-central1",
+            "BUCKET_NAME": "test-project-foldrun-data",
+            "DATABASES_BUCKET": "test-project-foldrun-gdbs",
+            "FILESTORE_ID": "foldrun-nfs",
+            "AGENT_SA_EMAIL": "foldrun-agent-sa@test-project.iam.gserviceaccount.com",
+            "PIPELINES_SA_EMAIL": "pipelines-sa@test-project.iam.gserviceaccount.com",
+            "BUILD_TARGET": build_target,
+            "IMAGE_TAG": image_tag,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    uvx_calls = _read_jsonl(mocks["uvx_log"])
+    assert len(uvx_calls) == 1
+    env_flag = _flag_value(uvx_calls[0]["argv"], "--update-env-vars")
+    assert env_flag is not None
+    env_map = dict(pair.split("=", 1) for pair in env_flag.split(","))
+    for key in expected_keys:
+        assert key in env_map and env_map[key].endswith(f":{image_tag}")
+    for key in omitted_keys:
+        assert key not in env_map, f"{key} should be omitted for partial target '{build_target}'"
+
+
+# ==============================================================================
+# deploy-all.sh (Cloud Build + local runner) & standalone wrapper tests
+# ==============================================================================
+
+
+def test_deploy_all_default_pool_and_substitution_parity(tmp_path: Path):
+    """Default pool build passes `=`-form project/region, sizing, and exact YAML substitutions."""
+    result, args, _ = _run_deploy_all(
+        tmp_path,
+        [
+            "test-project",
+            "us-central1",
+            "--steps",
+            "build",
+            "--build-target",
+            "agent",
+            "--image-tag=v1.2.3",
+            "--skip-agent",
+        ],
     )
     assert result.returncode == 0, result.stderr
     assert "--project=test-project" in args
@@ -291,29 +837,43 @@ def test_deploy_all_default_pool_passes_region_machine_type_and_disk_size(tmp_pa
     assert _flag_value(args, "--disk-size") == "200GB"
     assert _flag_value(args, "--worker-pool") is None
 
+    subs_raw = _flag_value(args, "--substitutions")
+    assert subs_raw is not None
+    subs = _parse_substitutions_flag(subs_raw)
+    cfg = yaml.safe_load(CLOUDBUILD_YAML_PATH.read_text(encoding="utf-8"))
+    assert set(subs.keys()) == set(cfg["substitutions"].keys())
+    assert subs["_IMAGE_TAG"] == "v1.2.3"
+    assert subs["_SKIP_AGENT"] == "true"
+    assert "_BOLTZ_VERSION" not in subs
+
 
 def test_deploy_all_default_pool_honors_env_overrides(tmp_path: Path):
     """Default pool build honors CLOUDBUILD_MACHINE_TYPE, DISK_SIZE (bare int), and REGION."""
-    result, args = _run_deploy_all(
+    result, args, _ = _run_deploy_all(
         tmp_path,
-        ["test-project", "us-central1", "--steps", "build"],
+        ["test-project", "us-central1", "--steps", "build", "--build-target=viewer,of3"],
         extra_env={
             "CLOUDBUILD_MACHINE_TYPE": "e2-highcpu-32",
             "CLOUDBUILD_DISK_SIZE": "300",
             "CLOUDBUILD_REGION": "global",
+            "CACHE_TAG": "main",
         },
     )
     assert result.returncode == 0, result.stderr
+    assert "NOTE: CACHE_TAG='main' is only used with --runner local" in result.stderr
     assert _flag_value(args, "--region") == "global"
     assert _flag_value(args, "--machine-type") == "e2-highcpu-32"
     assert _flag_value(args, "--disk-size") == "300GB"
     assert _flag_value(args, "--worker-pool") is None
+    subs_raw = _flag_value(args, "--substitutions")
+    assert subs_raw is not None
+    assert _parse_substitutions_flag(subs_raw)["_BUILD_TARGET"] == "viewer,of3"
 
 
 def test_deploy_all_worker_pool_flag_derives_region_and_omits_sizing(tmp_path: Path):
     """Cross-project/cross-region --worker-pool derives --region and omits machine/disk flags."""
     pool = "projects/shared-pool-proj/locations/europe-west4/workerPools/prod-pool"
-    result, args = _run_deploy_all(
+    result, args, _ = _run_deploy_all(
         tmp_path,
         ["test-project", "us-central1", "--steps", "build", "--worker-pool", pool],
     )
@@ -327,7 +887,7 @@ def test_deploy_all_worker_pool_flag_derives_region_and_omits_sizing(tmp_path: P
 def test_deploy_all_worker_pool_env_omits_sizing_and_prints_note(tmp_path: Path):
     """CLOUDBUILD_WORKER_POOL env suppresses explicit machine/disk overrides with a NOTE."""
     pool = "projects/test-project/locations/us-east1/workerPools/my-pool"
-    result, args = _run_deploy_all(
+    result, args, _ = _run_deploy_all(
         tmp_path,
         ["test-project", "us-east1", "--steps", "build"],
         extra_env={
@@ -346,7 +906,7 @@ def test_deploy_all_worker_pool_env_omits_sizing_and_prints_note(tmp_path: Path)
 
 def test_deploy_all_worker_pool_short_id_expands_with_region(tmp_path: Path):
     """Short pool ID expands to full projects/{project}/locations/{region}/workerPools/{id}."""
-    result, args = _run_deploy_all(
+    result, args, _ = _run_deploy_all(
         tmp_path,
         ["test-project", "us-west1", "--steps", "build", "--worker-pool", "my-private-pool"],
     )
@@ -363,7 +923,7 @@ def test_deploy_all_worker_pool_equals_syntax(tmp_path: Path):
     pool = "projects/shared-pool-proj/locations/europe-west4/workerPools/prod-pool"
     full_dir = tmp_path / "full"
     full_dir.mkdir()
-    result, args = _run_deploy_all(
+    result, args, _ = _run_deploy_all(
         full_dir,
         ["test-project", "us-central1", "--steps", "build", f"--worker-pool={pool}"],
     )
@@ -375,7 +935,7 @@ def test_deploy_all_worker_pool_equals_syntax(tmp_path: Path):
 
     short_dir = tmp_path / "short"
     short_dir.mkdir()
-    res_short, short_args = _run_deploy_all(
+    res_short, short_args, _ = _run_deploy_all(
         short_dir,
         ["test-project", "us-central1", "--steps", "build", "--worker-pool=my-pool"],
         extra_env={"CLOUDBUILD_REGION": "europe-west1"},
@@ -393,7 +953,7 @@ def test_deploy_all_worker_pool_equals_syntax(tmp_path: Path):
 def test_deploy_all_worker_pool_flag_precedence_over_env_and_dotenv(tmp_path: Path):
     """CLI --worker-pool takes precedence over CLOUDBUILD_WORKER_POOL env and .env."""
     cli_pool = "projects/cli-proj/locations/us-central1/workerPools/cli-pool"
-    result, args = _run_deploy_all(
+    result, args, _ = _run_deploy_all(
         tmp_path,
         ["test-project", "us-central1", "--steps", "build", "--worker-pool", cli_pool],
         extra_env={"CLOUDBUILD_WORKER_POOL": "env-pool"},
@@ -401,6 +961,63 @@ def test_deploy_all_worker_pool_flag_precedence_over_env_and_dotenv(tmp_path: Pa
     )
     assert result.returncode == 0, result.stderr
     assert _flag_value(args, "--worker-pool") == cli_pool
+
+
+def test_deploy_all_local_runner_executes_ci_scripts(tmp_path: Path):
+    """`--runner local` runs scripts/ci/*.sh directly without calling gcloud builds submit."""
+    run_dir = tmp_path / "push"
+    run_dir.mkdir()
+    res, submit_args, mocks = _run_deploy_all(
+        run_dir,
+        [
+            "test-project",
+            "us-central1",
+            "--steps",
+            "build",
+            "--runner",
+            "local",
+            "--build-target",
+            "viewer",
+            "--image-tag",
+            "local-1",
+            "--skip-agent",
+        ],
+    )
+    assert res.returncode == 0, res.stderr
+    assert submit_args == []
+    docker_calls = _read_jsonl(mocks["docker_log"])
+    assert [c["argv"][0] for c in docker_calls] == ["pull", "build", "push"]
+    assert (
+        "us-central1-docker.pkg.dev/test-project/foldrun-repo/foldrun-viewer:local-1"
+        in (docker_calls[2]["argv"])
+    )
+    run_calls = _read_jsonl(mocks["run_log"])
+    assert len(run_calls) == 1 and run_calls[0][:3] == ["run", "deploy", "foldrun-viewer"]
+    assert _read_jsonl(mocks["uvx_log"]) == []
+
+    # PUSH=false skips docker push and all deploy/register steps
+    dry_dir = tmp_path / "nopush"
+    dry_dir.mkdir()
+    res_dry, dry_submit, dry_mocks = _run_deploy_all(
+        dry_dir,
+        [
+            "test-project",
+            "us-central1",
+            "--steps",
+            "build",
+            "--runner=local",
+            "--build-target",
+            "viewer",
+        ],
+        extra_env={"PUSH": "false", "CACHE_TAG": "main"},
+    )
+    assert res_dry.returncode == 0, res_dry.stderr
+    assert dry_submit == []
+    dry_docker = _read_jsonl(dry_mocks["docker_log"])
+    assert [c["argv"][0] for c in dry_docker] == ["pull", "build"]
+    assert dry_docker[0]["argv"][1].endswith("/foldrun-viewer:main")
+    assert _read_jsonl(dry_mocks["run_log"]) == []
+    assert _read_jsonl(dry_mocks["uvx_log"]) == []
 
 
 @pytest.mark.parametrize(
@@ -413,10 +1030,7 @@ def test_deploy_all_worker_pool_flag_precedence_over_env_and_dotenv(tmp_path: Pa
         (["test-project", "us-central1", "--steps", "build", "--workerpool=my-pool"], None),
         (["test-project", "us-central1", "--steps", "build", "-w", "my-pool"], None),
         (["test-project", "us-central1", "--steps=build"], None),
-        (
-            ["test-project", "us-central1", "--worker-pool", "--steps", "build"],
-            None,
-        ),
+        (["test-project", "us-central1", "--worker-pool", "--steps", "build"], None),
         (
             ["test-project", "us-central1", "--steps", "build", "--worker-pool", "projects/bad"],
             None,
@@ -454,10 +1068,7 @@ def test_deploy_all_worker_pool_flag_precedence_over_env_and_dotenv(tmp_path: Pa
             ],
             None,
         ),
-        (
-            ["test-project", "us-central1", "--steps", "build", "--worker-pool", "Bad_Pool"],
-            None,
-        ),
+        (["test-project", "us-central1", "--steps", "build", "--worker-pool", "Bad_Pool"], None),
         (
             ["test-project", "us-central1", "--steps", "build", "--worker-pool", "pööl"],
             {"LC_ALL": "en_US.utf8"},
@@ -500,14 +1111,8 @@ def test_deploy_all_worker_pool_flag_precedence_over_env_and_dotenv(tmp_path: Pa
             ["test-project", "us-central1", "--steps", "build", "--worker-pool", "pool-a"],
             {"CLOUDBUILD_REGION": "bad/reg"},
         ),
-        (
-            ["test-project", "us-central1", "--steps", "build"],
-            {"CLOUDBUILD_REGION": "--no-source"},
-        ),
-        (
-            ["test-project", "us-central1", "--steps", "build"],
-            {"CLOUDBUILD_REGION": "GLOBAL"},
-        ),
+        (["test-project", "us-central1", "--steps", "build"], {"CLOUDBUILD_REGION": "--no-source"}),
+        (["test-project", "us-central1", "--steps", "build"], {"CLOUDBUILD_REGION": "GLOBAL"}),
         (
             [
                 "test-project",
@@ -519,15 +1124,84 @@ def test_deploy_all_worker_pool_flag_precedence_over_env_and_dotenv(tmp_path: Pa
             ],
             {"CLOUDBUILD_REGION": "us-central1"},
         ),
+        (["test-project", "us-central1", "--steps", "build", "--runner=invalid"], None),
+        (["test-project", "us-central1", "--steps", "build", "--runner"], None),
+        (
+            [
+                "test-project",
+                "us-central1",
+                "--steps",
+                "build",
+                "--runner=local",
+                "--worker-pool=my-pool",
+            ],
+            None,
+        ),
+        (["test-project", "us-central1", "--steps", "build", "--image-tag="], None),
+        (["test-project", "us-central1", "--steps", "build", "--image-tag=bad;tag"], None),
+        (["test-project", "us-central1", "--steps", "build"], {"CACHE_TAG": "bad;tag"}),
+        (["test-project", "us-central1", "--steps", "build"], {"CLOUDBUILD_DISK_SIZE": "0"}),
+        (["test-project", "us-central1", "--steps", "build"], {"CLOUDBUILD_DISK_SIZE": "abc"}),
+        (["test-project", "us-central1", "--steps", "build"], {"CLOUDBUILD_DISK_SIZE": "200MB"}),
+        (["test-project", "us-central1", "--steps", "build"], {"CLOUDBUILD_MACHINE_TYPE": "bad"}),
+        (
+            ["test-project", "us-central1", "--steps", "build"],
+            {"CLOUDBUILD_MACHINE_TYPE": "--flag"},
+        ),
+        (
+            ["test-project", "us-central1", "--steps", "build"],
+            {"CLOUDBUILD_MACHINE_TYPE": "e2-highcpu-0"},
+        ),
+        (
+            ["test-project", "us-central1", "--steps", "build"],
+            {"CLOUDBUILD_MACHINE_TYPE": "e2-highcpu-8\n"},
+        ),
+        (["test-project", "us-central1", "--steps", "build", "--build-target"], None),
+        (["test-project", "us-central1", "--steps", "build", "--build-target", ""], None),
+        (["test-project", "us-central1", "--steps", "build", "--build-target="], None),
+        (["test-project", "us-central1", "--steps", "build", "--build-target", "viewr"], None),
+        (
+            ["test-project", "us-central1", "--steps", "build", "--build-target", "viewer, of3"],
+            None,
+        ),
+        (["test-project", "us-central1", "--steps", "build", "--build-target", ",viewer"], None),
+        (["test-project", "us-central1", "--steps", "build", "--build-target", "viewer,"], None),
+        (
+            ["test-project", "us-central1", "--steps", "build", "--build-target", "viewer,,of3"],
+            None,
+        ),
+        (
+            [
+                "test-project",
+                "us-central1",
+                "--steps",
+                "build",
+                "--build-target",
+                "viewer\n;_SKIP_AGENT=true",
+            ],
+            None,
+        ),
+        (
+            ["test-project", "us-central1", "--steps", "build", "--build-target", "viewer\n"],
+            None,
+        ),
+        (["test-project", "us-central1", "--steps", "build"], {"SKIP_AGENT": "yes"}),
+        (["test-project", "us-central1", "--steps", "build"], {"PUSH": "maybe"}),
+        (["test-project", "us-central1", "--steps", "build"], {"PUSH": "false"}),
+        (
+            ["test-project", "us-central1", "--steps", "build"],
+            {"REGISTRY": "ghcr.io/example/foldrun"},
+        ),
     ],
 )
-def test_deploy_all_worker_pool_validation_fails_fast(
+def test_deploy_all_validation_fails_fast(
     tmp_path: Path, cli_args: list[str], extra_env: dict[str, str] | None
 ):
-    """Invalid worker pool strings, global location, or region mismatch fail before submit."""
-    result, args = _run_deploy_all(tmp_path, cli_args, extra_env=extra_env)
+    """Invalid flags, worker pools, regions, runners, or tags fail before invoking builds."""
+    result, args, mocks = _run_deploy_all(tmp_path, cli_args, extra_env=extra_env)
     assert result.returncode != 0
     assert args == [], f"gcloud builds submit should not have run, got {args}"
+    assert _read_jsonl(mocks["docker_log"]) == []
 
 
 @pytest.mark.parametrize(
@@ -543,167 +1217,204 @@ def test_deploy_all_worker_pool_validation_fails_fast(
 )
 def test_deploy_all_empty_project_id_fails_fast(tmp_path: Path, cli_args: list[str]):
     """Unset PROJECT_ID fails unconditionally on both default and private worker pool runs."""
-    result, args = _run_deploy_all(tmp_path, cli_args, default_project="")
+    result, args, _ = _run_deploy_all(tmp_path, cli_args, default_project="")
     assert result.returncode != 0
     assert "PROJECT_ID not set" in result.stderr
     assert args == []
 
 
-def test_standalone_deploy_scripts_avoid_bash4_case_modification():
-    """Standalone viewer and analysis deploy.sh avoid Bash 4+ `${var,,}` for macOS Bash 3.2."""
-    for rel in ("src/foldrun-viewer/deploy.sh", "src/foldrun-analysis-job/deploy.sh"):
-        text = (FOLDRUN_ROOT / rel).read_text(encoding="utf-8")
-        assert ",,}" not in text, f"{rel} uses Bash 4+ lowercase parameter expansion"
-        assert "^^}" not in text, f"{rel} uses Bash 4+ uppercase parameter expansion"
-
-
 @pytest.mark.parametrize(
-    "rel_script",
+    ("rel_script", "expected_target", "expected_skip_agent", "legacy_env", "sub_check"),
     [
-        "src/foldrun-viewer/deploy.sh",
-        "src/foldrun-analysis-job/deploy.sh",
+        (
+            "src/foldrun-viewer/deploy.sh",
+            "viewer",
+            "true",
+            {"BUCKET_NAME": "custom-data-bucket"},
+            ("_BUCKET_NAME", "custom-data-bucket"),
+        ),
+        (
+            "src/foldrun-analysis-job/deploy.sh",
+            "analysis",
+            "false",
+            {"ARTIFACT_REGISTRY_REPO": "custom-ar-repo"},
+            ("_AR_REPO", "custom-ar-repo"),
+        ),
     ],
 )
-def test_standalone_deploy_scripts_default_and_private_pool(tmp_path: Path, rel_script: str):
-    """Standalone viewer and analysis deploy.sh support default and private worker pools."""
-    # Default pool run
-    default_dir = tmp_path / "default"
-    default_dir.mkdir()
-    bin_dir, args_log, run_log = _setup_mock_bin(default_dir)
-    app_dir = default_dir / "app"
-    script_copy = app_dir / rel_script
-    script_copy.parent.mkdir(parents=True)
-    shutil.copy2(FOLDRUN_ROOT / rel_script, script_copy)
+def test_standalone_deploy_wrappers_delegate_to_deploy_all(
+    tmp_path: Path,
+    rel_script: str,
+    expected_target: str,
+    expected_skip_agent: str,
+    legacy_env: dict[str, str],
+    sub_check: tuple[str, str],
+):
+    """Standalone viewer and analysis deploy.sh wrappers delegate cleanly to deploy-all.sh."""
+    pool = "projects/pool-proj/locations/europe-west4/workerPools/shared-pool"
 
+    # Forwarded private pool + legacy env var mapping
+    run_dir = tmp_path / "ok"
+    run_dir.mkdir()
+    mocks = _setup_mock_bin(run_dir)
+    app_dir = _copy_isolated_app(run_dir)
+    script_copy = app_dir / rel_script
+
+    res = subprocess.run(
+        ["bash", str(script_copy), f"--worker-pool={pool}", "--image-tag=v3"],
+        cwd=script_copy.parent,
+        env={
+            "PATH": f"{mocks['bin_dir']}:/usr/bin:/bin",
+            "HOME": str(run_dir),
+            "PROJECT_ID": "test-project",
+            "REGION": "us-central1",
+            "FOLDRUN_VIEWER_URL": "https://foldrun-viewer.example.com",
+            "AGENT_RUNTIME_ID": "projects/123/locations/us-central1/reasoningEngines/456",
+            **legacy_env,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    args = mocks["submit_log"].read_text("utf-8").splitlines()
+    assert "--project=test-project" in args
+    assert "--region=europe-west4" in args
+    assert f"--worker-pool={pool}" in args
+    assert (
+        _flag_value(args, "--service-account")
+        == "projects/test-project/serviceAccounts/foldrun-build-sa@test-project.iam.gserviceaccount.com"
+    )
+    assert _flag_value(args, "--machine-type") is None
+    assert _flag_value(args, "--disk-size") is None
+
+    subs_raw = _flag_value(args, "--substitutions")
+    assert subs_raw is not None
+    subs = _parse_substitutions_flag(subs_raw)
+    assert subs["_BUILD_TARGET"] == expected_target
+    assert subs["_SKIP_AGENT"] == expected_skip_agent
+    assert subs["_IMAGE_TAG"] == "v3"
+    assert subs[sub_check[0]] == sub_check[1]
+
+    # Custom BUILD_SA_EMAIL override flows through to --service-account
+    sa_dir = tmp_path / "custom_sa"
+    sa_dir.mkdir()
+    sa_mocks = _setup_mock_bin(sa_dir)
+    sa_app = _copy_isolated_app(sa_dir)
+    custom_sa = "custom-builder@test-project.iam.gserviceaccount.com"
+    res_sa = subprocess.run(
+        ["bash", str(sa_app / rel_script)],
+        cwd=(sa_app / rel_script).parent,
+        env={
+            "PATH": f"{sa_mocks['bin_dir']}:/usr/bin:/bin",
+            "HOME": str(sa_dir),
+            "PROJECT_ID": "test-project",
+            "REGION": "us-central1",
+            "BUILD_SA_EMAIL": custom_sa,
+            "FOLDRUN_VIEWER_URL": "https://foldrun-viewer.example.com",
+            "AGENT_RUNTIME_ID": "projects/123/locations/us-central1/reasoningEngines/456",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_sa.returncode == 0, res_sa.stderr
+    sa_args = sa_mocks["submit_log"].read_text("utf-8").splitlines()
+    assert (
+        _flag_value(sa_args, "--service-account")
+        == f"projects/test-project/serviceAccounts/{custom_sa}"
+    )
+
+    # Empty PROJECT_ID fails fast
+    bad_dir = tmp_path / "empty_proj"
+    bad_dir.mkdir()
+    bad_mocks = _setup_mock_bin(bad_dir, default_project="")
+    bad_app = _copy_isolated_app(bad_dir)
+    res_bad = subprocess.run(
+        ["bash", str(bad_app / rel_script)],
+        cwd=(bad_app / rel_script).parent,
+        env={
+            "PATH": f"{bad_mocks['bin_dir']}:/usr/bin:/bin",
+            "HOME": str(bad_dir),
+            "PROJECT_ID": "",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_bad.returncode != 0
+    assert not bad_mocks["submit_log"].exists()
+
+
+def test_scripts_resolve_script_dir_with_exported_cdpath(tmp_path: Path):
+    """Relative invocation succeeds even when CDPATH includes the application root."""
+    mocks = _setup_mock_bin(tmp_path)
+    app_dir = _copy_isolated_app(tmp_path)
     base_env = {
-        "PATH": f"{bin_dir}:/usr/bin:/bin",
-        "HOME": str(default_dir),
+        "PATH": f"{mocks['bin_dir']}:/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "CDPATH": str(app_dir),
         "PROJECT_ID": "test-project",
         "REGION": "us-central1",
+        "BUILD_TARGET": "analysis",
     }
-    res_default = subprocess.run(
-        ["bash", str(script_copy)],
-        cwd=script_copy.parent,
+    for rel in ("scripts/ci/deploy-agent.sh", "scripts/ci/register-agent.sh"):
+        res = subprocess.run(
+            ["bash", rel],
+            cwd=app_dir,
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, f"{rel} failed with CDPATH set: {res.stderr}"
+
+    res_wrap = subprocess.run(
+        ["bash", "src/foldrun-viewer/deploy.sh"],
+        cwd=app_dir,
+        env={
+            **base_env,
+            "FOLDRUN_VIEWER_URL": "https://foldrun-viewer.example.com",
+            "AGENT_RUNTIME_ID": "projects/123/locations/us-central1/reasoningEngines/456",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_wrap.returncode == 0, res_wrap.stderr
+
+
+@pytest.mark.parametrize("bad_skip_agent", ["1", "yes", "True"])
+def test_agent_selected_rejects_invalid_skip_agent(tmp_path: Path, bad_skip_agent: str):
+    """Direct scripts/ci/ invocations fail fast on invalid SKIP_AGENT in both sh and bash."""
+    mocks = _setup_mock_bin(tmp_path)
+    app_dir = _copy_isolated_app(tmp_path)
+    base_env = {
+        "PATH": f"{mocks['bin_dir']}:/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "SKIP_AGENT": bad_skip_agent,
+        "BUILD_TARGET": "all",
+    }
+    for rel in ("scripts/ci/deploy-agent.sh", "scripts/ci/register-agent.sh"):
+        res = subprocess.run(
+            ["bash", rel],
+            cwd=app_dir,
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 1, f"{rel} accepted SKIP_AGENT={bad_skip_agent!r}"
+        assert "Invalid SKIP_AGENT" in res.stderr
+
+    sh_res = subprocess.run(
+        ["sh", "-ec", ". ./scripts/ci/common.sh; if ! agent_selected all; then exit 0; fi"],
+        cwd=app_dir,
         env=base_env,
         capture_output=True,
         text=True,
         check=False,
     )
-    assert res_default.returncode == 0, res_default.stderr
-    default_args = args_log.read_text(encoding="utf-8").splitlines()
-    assert "--project=test-project" in default_args
-    assert "--region=us-central1" in default_args
-    assert _flag_value(default_args, "--machine-type") == "e2-highcpu-8"
-    assert _flag_value(default_args, "--worker-pool") is None
-
-    run_calls = run_log.read_text(encoding="utf-8").splitlines()
-    assert run_calls, "Expected at least one `gcloud run` command"
-    for call in run_calls:
-        assert "--project=test-project" in call or "--project test-project" in call, (
-            f"{rel_script} invoked `gcloud {call}` without explicit project flag"
-        )
-
-    # Private worker pool (cross-region) run
-    pool_dir = tmp_path / "pool"
-    pool_dir.mkdir()
-    pool_bin, pool_log, _ = _setup_mock_bin(pool_dir)
-    pool_script = pool_dir / "app" / rel_script
-    pool_script.parent.mkdir(parents=True)
-    shutil.copy2(FOLDRUN_ROOT / rel_script, pool_script)
-
-    pool = "projects/pool-proj/locations/europe-west4/workerPools/shared-pool"
-    res_pool = subprocess.run(
-        ["bash", str(pool_script)],
-        cwd=pool_script.parent,
-        env={
-            "PATH": f"{pool_bin}:/usr/bin:/bin",
-            "HOME": str(pool_dir),
-            "PROJECT_ID": "test-project",
-            "REGION": "us-central1",
-            "CLOUDBUILD_WORKER_POOL": pool,
-            "CLOUDBUILD_MACHINE_TYPE": "e2-highcpu-32",
-        },
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert res_pool.returncode == 0, res_pool.stderr
-    pool_args = pool_log.read_text(encoding="utf-8").splitlines()
-    assert "--project=test-project" in pool_args
-    assert "--region=europe-west4" in pool_args
-    assert _flag_value(pool_args, "--worker-pool") == pool
-    assert _flag_value(pool_args, "--machine-type") is None
-    assert "NOTE: CLOUDBUILD_MACHINE_TYPE is omitted" in res_pool.stdout
-
-    # Short pool ID run
-    short_dir = tmp_path / "short"
-    short_dir.mkdir()
-    short_bin, short_log, _ = _setup_mock_bin(short_dir)
-    short_script = short_dir / "app" / rel_script
-    short_script.parent.mkdir(parents=True)
-    shutil.copy2(FOLDRUN_ROOT / rel_script, short_script)
-
-    res_short = subprocess.run(
-        ["bash", str(short_script)],
-        cwd=short_script.parent,
-        env={
-            "PATH": f"{short_bin}:/usr/bin:/bin",
-            "HOME": str(short_dir),
-            "PROJECT_ID": "test-project",
-            "REGION": "us-east4",
-            "CLOUDBUILD_WORKER_POOL": "local-pool",
-        },
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert res_short.returncode == 0, res_short.stderr
-    short_args = short_log.read_text(encoding="utf-8").splitlines()
-    assert "--region=us-east4" in short_args
-    assert (
-        _flag_value(short_args, "--worker-pool")
-        == "projects/test-project/locations/us-east4/workerPools/local-pool"
-    )
-    assert _flag_value(short_args, "--machine-type") is None
-
-    # Region mismatch, invalid region, non-ASCII pool ID, and empty PROJECT_ID fail fast
-    for case_name, extra_env, default_proj in [
-        (
-            "mismatch",
-            {"CLOUDBUILD_WORKER_POOL": pool, "CLOUDBUILD_REGION": "us-central1"},
-            "test-project",
-        ),
-        (
-            "global_upper",
-            {"CLOUDBUILD_WORKER_POOL": "local-pool", "CLOUDBUILD_REGION": "GLOBAL"},
-            "test-project",
-        ),
-        ("bad_region", {"CLOUDBUILD_REGION": "bad/reg"}, "test-project"),
-        ("non_ascii", {"CLOUDBUILD_WORKER_POOL": "pööl", "LC_ALL": "en_US.utf8"}, "test-project"),
-        ("empty_project_default", {"PROJECT_ID": ""}, ""),
-        ("empty_project_full_pool", {"PROJECT_ID": "", "CLOUDBUILD_WORKER_POOL": pool}, ""),
-    ]:
-        bad_dir = tmp_path / f"bad_{case_name}"
-        bad_dir.mkdir()
-        bad_bin, bad_log, _ = _setup_mock_bin(bad_dir, default_project=default_proj)
-        bad_script = bad_dir / "app" / rel_script
-        bad_script.parent.mkdir(parents=True)
-        shutil.copy2(FOLDRUN_ROOT / rel_script, bad_script)
-
-        case_env = {
-            "PATH": f"{bad_bin}:/usr/bin:/bin",
-            "HOME": str(bad_dir),
-            "PROJECT_ID": "test-project",
-            "REGION": "us-central1",
-        }
-        case_env.update(extra_env)
-        res_bad = subprocess.run(
-            ["bash", str(bad_script)],
-            cwd=bad_script.parent,
-            env=case_env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert res_bad.returncode != 0, f"{rel_script} unexpectedly succeeded for {case_name}"
-        assert not bad_log.exists(), f"{rel_script} called builds submit for {case_name}"
+    assert sh_res.returncode == 1, f"sh accepted SKIP_AGENT={bad_skip_agent!r}"
+    assert "Invalid SKIP_AGENT" in sh_res.stderr
+    assert _read_jsonl(mocks["uvx_log"]) == []

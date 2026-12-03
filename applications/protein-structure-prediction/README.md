@@ -234,14 +234,18 @@ DOWNLOAD_MODE=full ./deploy-all.sh YOUR_PROJECT_ID  # Full BFD database (~272GB)
 # Short pool ID (expanded to projects/YOUR_PROJECT_ID/locations/<region>/workerPools/YOUR_POOL_ID)
 ./deploy-all.sh YOUR_PROJECT_ID us-central1 --steps build --worker-pool YOUR_POOL_ID
 
-# Or via environment variable (also supported by src/foldrun-viewer/deploy.sh and src/foldrun-analysis-job/deploy.sh)
+# Or via environment variable (also supported by src/foldrun-viewer/deploy.sh and src/foldrun-analysis-job/deploy.sh wrappers)
 CLOUDBUILD_WORKER_POOL=projects/POOL_PROJECT_ID/locations/us-central1/workerPools/YOUR_POOL_ID \
   ./deploy-all.sh YOUR_PROJECT_ID us-central1 --steps build
+
+# Or build & deploy directly without Cloud Build (e.g. local Docker, GitHub Actions, GitLab CI)
+./deploy-all.sh YOUR_PROJECT_ID us-central1 --steps build --runner=local
 ```
 - **IAM:** Grant `roles/cloudbuild.workerPoolUser` on the worker pool's hosting project to the identity submitting the build (`roles/cloudbuild.builds.editor` does not include `cloudbuild.workerpools.use`).
 - **Worker sizing:** Cloud Build rejects build-level `--machine-type` and `--disk-size` options on private pools, so `CLOUDBUILD_MACHINE_TYPE` (default `e2-highcpu-8`) and `CLOUDBUILD_DISK_SIZE` (default `200GB`) are automatically omitted when a worker pool is set. Configure your private pool with at least **8 vCPUs** and **200 GB disk** when building all component containers.
 - **Network egress:** Building containers and deploying the agent requires outbound reachability (via public egress, Cloud NAT, or private mirrors/Artifact Registry remote repositories) to upstream container registries and package indexes.
 - **Region override:** By default, Cloud Build runs in the worker pool's region (when `--worker-pool` is set) or the deployment `REGION` (default pool). Override with `CLOUDBUILD_REGION` (e.g., `CLOUDBUILD_REGION=global` for the default pool only).
+- **Other CI/CD platforms:** All build and deploy logic lives in reusable scripts under `scripts/ci/`. See [docs/ci-cd.md](docs/ci-cd.md) for the environment-variable contract, `--image-tag` / `--skip-agent` options, and reference GitHub Actions / GitLab CI patterns.
 
 **Targeted rebuilds** — rebuild only what changed (much faster than full build):
 ```bash
@@ -270,7 +274,7 @@ Available `--build-target` values:
 | `agent` | Agent Runtime only (no container rebuilds) |
 | `analysis` | foldrun-analysis-job Cloud Run Job only |
 
-The agent is automatically redeployed whenever any non-analysis target is included.
+The agent is automatically redeployed whenever any non-analysis target is included (pass `--skip-agent` to suppress agent deployment, e.g., `--build-target viewer --skip-agent`).
 
 **Pinned model versions** — override without editing any files:
 ```bash
@@ -279,12 +283,9 @@ OF3_VERSION=0.5-pixi ./deploy-all.sh YOUR_PROJECT_ID --steps build --build-targe
 
 # Pin AlphaFold2 to a specific git commit
 AF2_VERSION=abc123def ./deploy-all.sh YOUR_PROJECT_ID --steps build --build-target af2
-
-# Upgrade Boltz-2
-BOLTZ_VERSION=2.3.0 ./deploy-all.sh YOUR_PROJECT_ID --steps build --build-target boltz2
 ```
 
-Default versions are defined in `deploy-all.sh` and match the tested, pinned values in each container's `Dockerfile`.
+Default versions are centralized in `scripts/ci/versions.sh` and match the tested, pinned `ARG` values in each container's `Dockerfile` (Boltz-2 packages are pinned with hashes in `src/boltz2-components/requirements.lock`).
 
 ### Step 3: Verify
 
