@@ -30,6 +30,13 @@
 #   _BUILD_TARGET=agent          # redeploy agent only, no container rebuilds
 #   _BUILD_TARGET=of3,viewer     # rebuild OF3 + viewer + redeploy agent
 #   _BUILD_TARGET=analysis       # rebuild only the foldrun-analysis-job Cloud Run Job
+#
+# Worker sizing: machineType and diskSizeGb are intentionally omitted from options
+# below so this config works unchanged on both default and private worker pools.
+#   Default pool (passed automatically by deploy-all.sh):
+#     --region=<REGION> --machine-type=e2-highcpu-8 --disk-size=200GB
+#   Private worker pool (configure >=8 vCPUs and >=200 GB disk on the pool):
+#     --region=<POOL_REGION> --worker-pool=projects/<PROJECT>/locations/<POOL_REGION>/workerPools/<POOL>
 
 steps:
   # ============================================================================
@@ -434,6 +441,7 @@ substitutions:
 timeout: 3600s
 options:
   logging: CLOUD_LOGGING_ONLY
-  machineType: 'E2_HIGHCPU_8'
-  diskSizeGb: 200
+  # machineType and diskSizeGb are passed via gcloud flags by deploy-all.sh on
+  # default pools and omitted here because Cloud Build rejects them on private
+  # worker pools (configure >=8 vCPUs and >=200 GB disk on the pool itself).
 

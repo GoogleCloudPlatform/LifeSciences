@@ -61,6 +61,9 @@ usage() {
     echo "  --network NETWORK      Existing VPC network name (Shared VPC / custom VPC)."
     echo "  --subnet SUBNET        Existing subnetwork name (Shared VPC / custom VPC)."
     echo "  --network-project-id P Host project ID for Shared VPC (defaults to PROJECT_ID)."
+    echo "  --worker-pool POOL     Cloud Build private worker pool (full resource path"
+    echo "                         projects/PROJECT/locations/REGION/workerPools/POOL,"
+    echo "                         or short pool ID in PROJECT_ID / REGION)."
     echo ""
     echo "Environment variables:"
     echo "  DOWNLOAD_MODE      Database download mode: reduced (default), full, or core (weights only)"
@@ -74,7 +77,10 @@ usage() {
     echo "  ENABLE_VIEWER_IAP  Enable IAP for the viewer: true (default) or false"
     echo "  OF3_VERSION        OpenFold3 image tag[@digest] (default: 0.5-pixi pinned; requires OpenBind weights)"
     echo "  BOLTZ_VERSION      Boltz-2 pip package version to install (default: 2.2.1)"
-    echo "  CLOUDBUILD_MACHINE_TYPE  Cloud Build worker machine type (default: e2-highcpu-8; e.g. e2-highcpu-32)"
+    echo "  CLOUDBUILD_WORKER_POOL   Cloud Build private worker pool (same format as --worker-pool)"
+    echo "  CLOUDBUILD_REGION        Cloud Build region (default: pool region if --worker-pool is set, else REGION)"
+    echo "  CLOUDBUILD_MACHINE_TYPE  Default-pool worker machine type (default: e2-highcpu-8; omitted with worker pool)"
+    echo "  CLOUDBUILD_DISK_SIZE     Default-pool worker disk size (default: 200GB; omitted with worker pool)"
     echo "  GEMINI_ENTERPRISE_APP_ID  Gemini Enterprise App ID (optional)"
     echo ""
     echo "  The following override the auto-detected naming conventions for"
@@ -109,6 +115,8 @@ usage() {
     echo "  $0 --steps build --build-target agent               # Redeploy agent only (fast)"
     echo "  $0 --steps build --build-target of3,viewer          # Rebuild OF3 + viewer + agent"
     echo "  $0 --steps build --build-target analysis            # Rebuild only the analysis job"
+    echo "  $0 --steps build --worker-pool my-private-pool      # Build using a same-project private pool"
+    echo "  $0 --steps build --worker-pool projects/POOL_PROJ/locations/us-central1/workerPools/POOL"
     echo "  DOWNLOAD_MODE=full $0                               # Full deploy with all databases"
     exit 1
 }
@@ -164,6 +172,22 @@ while [[ $# -gt 0 ]]; do
             NETWORK_PROJECT_ID="$2"
             shift 2
             ;;
+        --worker-pool)
+            if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
+                echo "ERROR: --worker-pool requires a worker pool name or resource path." >&2
+                usage
+            fi
+            CLOUDBUILD_WORKER_POOL="$2"
+            shift 2
+            ;;
+        --worker-pool=*)
+            CLOUDBUILD_WORKER_POOL="${1#*=}"
+            if [[ -z "$CLOUDBUILD_WORKER_POOL" || "$CLOUDBUILD_WORKER_POOL" == --* ]]; then
+                echo "ERROR: --worker-pool requires a worker pool name or resource path." >&2
+                usage
+            fi
+            shift
+            ;;
         --clean)
             echo "Cleaning generated build artifacts..."
             rm -rf foldrun-agent/.venv
@@ -176,6 +200,10 @@ while [[ $# -gt 0 ]]; do
             exit 0
             ;;
         --help|-h)
+            usage
+            ;;
+        -*)
+            echo "ERROR: Unknown option: $1" >&2
             usage
             ;;
         *)
@@ -209,6 +237,11 @@ fi
 # Configuration
 # ==============================================================================
 PROJECT_ID=${POSITIONAL_ARGS[0]:-$(gcloud config get-value project)}
+
+if [[ -z "$PROJECT_ID" ]]; then
+    echo "ERROR: PROJECT_ID not set. Pass PROJECT_ID or run: gcloud config set project <PROJECT_ID>" >&2
+    exit 1
+fi
 
 if [[ "$PROJECT_ID" == "{self.config.project_id}" ]]; then
     echo "ERROR: You passed the literal string '{self.config.project_id}' as the project ID."
@@ -258,6 +291,57 @@ SUBNET_NAME=${SUBNET_NAME:-""}
 NETWORK_PROJECT_ID=${NETWORK_PROJECT_ID:-""}
 NETWORK_PROJECT_NUMBER=${NETWORK_PROJECT_NUMBER:-""}
 GEMINI_ENTERPRISE_APP_ID=${GEMINI_ENTERPRISE_APP_ID:-""}
+_re_match_ascii() { local LC_ALL=C; [[ "$1" =~ $2 ]]; }
+
+CLOUDBUILD_WORKER_POOL=${CLOUDBUILD_WORKER_POOL:-""}
+CLOUDBUILD_REGION=${CLOUDBUILD_REGION:-""}
+_explicit_cb_region="$CLOUDBUILD_REGION"
+_region_re='^[a-z][a-z0-9-]*[a-z0-9]$'
+
+if [[ -n "$CLOUDBUILD_WORKER_POOL" ]]; then
+    _pool_id_re='^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
+    _pool_path_re='^projects/([a-zA-Z0-9][a-zA-Z0-9._:-]*)/locations/([a-z][a-z0-9-]*[a-z0-9])/workerPools/([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)$'
+    if [[ "$CLOUDBUILD_WORKER_POOL" == */* ]]; then
+        if _re_match_ascii "$CLOUDBUILD_WORKER_POOL" "$_pool_path_re"; then
+            _pool_region="${BASH_REMATCH[2]}"
+        else
+            echo "ERROR: Invalid --worker-pool / CLOUDBUILD_WORKER_POOL value: '$CLOUDBUILD_WORKER_POOL'" >&2
+            echo "Expected 'projects/{project}/locations/{region}/workerPools/{workerPool}' or a short pool ID." >&2
+            exit 1
+        fi
+        if [[ "$_pool_region" == "global" ]]; then
+            echo "ERROR: Cloud Build private worker pools are regional and cannot use location 'global'." >&2
+            exit 1
+        fi
+        if [[ -n "$_explicit_cb_region" && "$_explicit_cb_region" != "$_pool_region" ]]; then
+            echo "ERROR: CLOUDBUILD_REGION ('$_explicit_cb_region') does not match worker pool region ('$_pool_region')." >&2
+            exit 1
+        fi
+        CLOUDBUILD_REGION="$_pool_region"
+    else
+        if ! _re_match_ascii "$CLOUDBUILD_WORKER_POOL" "$_pool_id_re"; then
+            echo "ERROR: Invalid worker pool ID: '$CLOUDBUILD_WORKER_POOL'" >&2
+            echo "Pool IDs must be 1-63 lowercase ASCII alphanumeric characters or hyphens (starting and ending alphanumeric)." >&2
+            exit 1
+        fi
+        CLOUDBUILD_REGION="${_explicit_cb_region:-$REGION}"
+        if [[ "${CLOUDBUILD_REGION,,}" == "global" ]]; then
+            echo "ERROR: Cloud Build private worker pools are regional and cannot use location 'global'." >&2
+            exit 1
+        fi
+        if ! _re_match_ascii "$CLOUDBUILD_REGION" "$_region_re"; then
+            echo "ERROR: Invalid Cloud Build region: '$CLOUDBUILD_REGION'" >&2
+            exit 1
+        fi
+        CLOUDBUILD_WORKER_POOL="projects/${PROJECT_ID}/locations/${CLOUDBUILD_REGION}/workerPools/${CLOUDBUILD_WORKER_POOL}"
+    fi
+else
+    CLOUDBUILD_REGION="${_explicit_cb_region:-$REGION}"
+    if ! _re_match_ascii "$CLOUDBUILD_REGION" "$_region_re"; then
+        echo "ERROR: Invalid Cloud Build region: '$CLOUDBUILD_REGION'" >&2
+        exit 1
+    fi
+fi
 ACTIVE_ACCOUNT=$(gcloud config get-value account 2>/dev/null || echo "")
 DETECTED_DOMAIN=$(echo "$ACTIVE_ACCOUNT" | awk -F '@' '{print $2}')
 IAP_ACCESS_DOMAIN=${IAP_ACCESS_DOMAIN:-$DETECTED_DOMAIN}
@@ -313,6 +397,8 @@ echo "IAP Domain:    $IAP_ACCESS_DOMAIN"
 echo "Download Mode: $DOWNLOAD_MODE"
 echo "Steps:         $STEPS"
 echo "Build Target:  $BUILD_TARGET"
+echo "Build Region:  $CLOUDBUILD_REGION"
+echo "Worker Pool:   ${CLOUDBUILD_WORKER_POOL:-[Default Pool]}"
 echo "Gemini Ent. App ID: ${GEMINI_ENTERPRISE_APP_ID:-[Not Set]}"
 echo ""
 
@@ -555,14 +641,37 @@ if $run_build; then
     echo "  _AF3_ENDPOINT_LOCATION=${AF3_ENDPOINT_LOCATION}"
     echo "  _AGENT_RUNTIME_ID=${AGENT_RUNTIME_ID}"
     echo "  _GEMINI_ENTERPRISE_APP_ID=${GEMINI_ENTERPRISE_APP_ID}"
+    echo "Cloud Build:"
+    echo "  Region:      ${CLOUDBUILD_REGION}"
+    echo "  Worker Pool: ${CLOUDBUILD_WORKER_POOL:-[Default Pool]}"
 
-    CLOUDBUILD_MACHINE_TYPE=${CLOUDBUILD_MACHINE_TYPE:-e2-highcpu-8}
-    gcloud builds submit . \
-        --config cloudbuild.yaml \
-        --project "$PROJECT_ID" \
-        --substitutions="^;^_REGION=${REGION};_ZONE=${ZONE};_BUCKET_NAME=${GCS_BUCKET};_FILESTORE_ID=${FILESTORE_ID};_FILESTORE_LOCATION=${FILESTORE_LOCATION};_AR_REPO=${AR_REPO};_AGENT_SA_EMAIL=${AGENT_SA_EMAIL};_PIPELINES_SA_EMAIL=${PIPELINES_SA_EMAIL};_DATABASES_BUCKET=${DATABASES_BUCKET};_NETWORK_ID=${NETWORK_ID};_SUBNET_ID=${SUBNET_ID:-};_NETWORK_PROJECT_NUMBER=${NETWORK_PROJECT_NUMBER};_AF2_VERSION=${AF2_VERSION};_OF3_VERSION=${OF3_VERSION};_BOLTZ_VERSION=${BOLTZ_VERSION};_BUILD_TARGET=${BUILD_TARGET};_MODEL_ENDPOINT_LOCATION=${MODEL_ENDPOINT_LOCATION};_AF3_ENDPOINT_LOCATION=${AF3_ENDPOINT_LOCATION};_FOLDRUN_VIEWER_URL=${FOLDRUN_VIEWER_URL};_AGENT_RUNTIME_ID=${AGENT_RUNTIME_ID};_GEMINI_ENTERPRISE_APP_ID=${GEMINI_ENTERPRISE_APP_ID};_AF3_ENDPOINT=${AF3_ENDPOINT:-auto};_AF3_MODEL_ID=${AF3_MODEL_ID:-auto}" \
-        --machine-type="${CLOUDBUILD_MACHINE_TYPE}" \
+    BUILD_ARGS=(
+        --config cloudbuild.yaml
+        --project="$PROJECT_ID"
+        --region="$CLOUDBUILD_REGION"
+        --substitutions="^;^_REGION=${REGION};_ZONE=${ZONE};_BUCKET_NAME=${GCS_BUCKET};_FILESTORE_ID=${FILESTORE_ID};_FILESTORE_LOCATION=${FILESTORE_LOCATION};_AR_REPO=${AR_REPO};_AGENT_SA_EMAIL=${AGENT_SA_EMAIL};_PIPELINES_SA_EMAIL=${PIPELINES_SA_EMAIL};_DATABASES_BUCKET=${DATABASES_BUCKET};_NETWORK_ID=${NETWORK_ID};_SUBNET_ID=${SUBNET_ID:-};_NETWORK_PROJECT_NUMBER=${NETWORK_PROJECT_NUMBER};_AF2_VERSION=${AF2_VERSION};_OF3_VERSION=${OF3_VERSION};_BOLTZ_VERSION=${BOLTZ_VERSION};_BUILD_TARGET=${BUILD_TARGET};_MODEL_ENDPOINT_LOCATION=${MODEL_ENDPOINT_LOCATION};_AF3_ENDPOINT_LOCATION=${AF3_ENDPOINT_LOCATION};_FOLDRUN_VIEWER_URL=${FOLDRUN_VIEWER_URL};_AGENT_RUNTIME_ID=${AGENT_RUNTIME_ID};_GEMINI_ENTERPRISE_APP_ID=${GEMINI_ENTERPRISE_APP_ID};_AF3_ENDPOINT=${AF3_ENDPOINT:-auto};_AF3_MODEL_ID=${AF3_MODEL_ID:-auto}"
         --service-account="projects/${PROJECT_ID}/serviceAccounts/${BUILD_SA_EMAIL}"
+    )
+
+    if [[ -n "$CLOUDBUILD_WORKER_POOL" ]]; then
+        if [[ -n "${CLOUDBUILD_MACHINE_TYPE:-}" || -n "${CLOUDBUILD_DISK_SIZE:-}" ]]; then
+            echo "NOTE: CLOUDBUILD_MACHINE_TYPE and CLOUDBUILD_DISK_SIZE are omitted when using a"
+            echo "      private worker pool; configure worker sizing (>=8 vCPUs, >=200 GB disk) on the pool."
+        fi
+        BUILD_ARGS+=(--worker-pool="$CLOUDBUILD_WORKER_POOL")
+    else
+        _cb_machine_type="${CLOUDBUILD_MACHINE_TYPE:-e2-highcpu-8}"
+        _cb_disk_size="${CLOUDBUILD_DISK_SIZE:-200GB}"
+        if [[ "$_cb_disk_size" =~ ^[0-9]+$ ]]; then
+            _cb_disk_size="${_cb_disk_size}GB"
+        fi
+        BUILD_ARGS+=(
+            --machine-type="$_cb_machine_type"
+            --disk-size="$_cb_disk_size"
+        )
+    fi
+
+    gcloud builds submit . "${BUILD_ARGS[@]}"
 fi
 
 # ==============================================================================

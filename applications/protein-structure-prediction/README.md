@@ -225,6 +225,24 @@ DOWNLOAD_MODE=full ./deploy-all.sh YOUR_PROJECT_ID  # Full BFD database (~272GB)
 ./deploy-all.sh YOUR_PROJECT_ID --gemini-enterprise-app-id YOUR_GEMINI_ENTERPRISE_APP_ID
 ```
 
+**Cloud Build Private Worker Pool (optional)** — run builds in an existing same-project or cross-project regional private worker pool without editing `cloudbuild.yaml`:
+```bash
+# Cross-project or explicit regional resource path (--region is derived from the pool's location)
+./deploy-all.sh YOUR_PROJECT_ID us-central1 --steps build \
+  --worker-pool projects/POOL_PROJECT_ID/locations/us-central1/workerPools/YOUR_POOL_ID
+
+# Short pool ID (expanded to projects/YOUR_PROJECT_ID/locations/<region>/workerPools/YOUR_POOL_ID)
+./deploy-all.sh YOUR_PROJECT_ID us-central1 --steps build --worker-pool YOUR_POOL_ID
+
+# Or via environment variable (also supported by src/foldrun-viewer/deploy.sh and src/foldrun-analysis-job/deploy.sh)
+CLOUDBUILD_WORKER_POOL=projects/POOL_PROJECT_ID/locations/us-central1/workerPools/YOUR_POOL_ID \
+  ./deploy-all.sh YOUR_PROJECT_ID us-central1 --steps build
+```
+- **IAM:** Grant `roles/cloudbuild.workerPoolUser` on the worker pool's hosting project to the identity submitting the build (`roles/cloudbuild.builds.editor` does not include `cloudbuild.workerpools.use`).
+- **Worker sizing:** Cloud Build rejects build-level `--machine-type` and `--disk-size` options on private pools, so `CLOUDBUILD_MACHINE_TYPE` (default `e2-highcpu-8`) and `CLOUDBUILD_DISK_SIZE` (default `200GB`) are automatically omitted when a worker pool is set. Configure your private pool with at least **8 vCPUs** and **200 GB disk** when building all component containers.
+- **Network egress:** Building containers and deploying the agent requires outbound reachability (via public egress, Cloud NAT, or private mirrors/Artifact Registry remote repositories) to upstream container registries and package indexes.
+- **Region override:** By default, Cloud Build runs in the worker pool's region (when `--worker-pool` is set) or the deployment `REGION` (default pool). Override with `CLOUDBUILD_REGION` (e.g., `CLOUDBUILD_REGION=global` for the default pool only).
+
 **Targeted rebuilds** — rebuild only what changed (much faster than full build):
 ```bash
 # Rebuild just the OF3 container + redeploy agent (~10 min vs ~25 min full build)

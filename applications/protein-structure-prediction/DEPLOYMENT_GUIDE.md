@@ -168,6 +168,25 @@ DOWNLOAD_MODE=core ./deploy-all.sh YOUR_PROJECT_ID          # Core weights/CCD o
 DOWNLOAD_MODE=full ./deploy-all.sh YOUR_PROJECT_ID          # Full BFD (~272GB extra)
 ```
 
+### Private Worker Pools (Cloud Build)
+
+If your organization requires builds to run in an existing Cloud Build private worker pool (same project or cross-project), pass `--worker-pool` or set `CLOUDBUILD_WORKER_POOL`:
+
+```bash
+# Full resource path (supports cross-project and cross-region pools)
+./deploy-all.sh YOUR_PROJECT_ID us-central1 --steps build \
+  --worker-pool projects/POOL_PROJECT_ID/locations/POOL_REGION/workerPools/YOUR_POOL_ID
+
+# Short pool ID (same project and deployment region, or CLOUDBUILD_REGION)
+./deploy-all.sh YOUR_PROJECT_ID us-central1 --steps build --worker-pool YOUR_POOL_ID
+```
+
+- **Automatic region matching:** When a full pool resource path is provided, `deploy-all.sh` automatically passes `--region=POOL_REGION` to `gcloud builds submit` (failing fast if `CLOUDBUILD_REGION` is set to a different region or `global`). On the default pool, `--region` defaults to the deployment `REGION` (override with `CLOUDBUILD_REGION`).
+- **Worker sizing:** All `cloudbuild.yaml` files omit `options.machineType` and `options.diskSizeGb` so builds run on private pools without editing YAML. On the default pool, `deploy-all.sh` passes `--machine-type=e2-highcpu-8` (`CLOUDBUILD_MACHINE_TYPE`) and `--disk-size=200GB` (`CLOUDBUILD_DISK_SIZE`). When invoking `gcloud builds submit --config cloudbuild.yaml` directly on the default pool, include those flags manually. For private pools, configure at least **8 vCPUs** and **200 GB disk** on the pool's `workerConfig`.
+- **Caller IAM:** The user or automation identity submitting the build needs `roles/cloudbuild.workerPoolUser` (`cloudbuild.workerpools.use`) on the worker pool's hosting project. `roles/cloudbuild.builds.editor` does not include this permission.
+- **Standalone scripts:** `src/foldrun-viewer/deploy.sh` and `src/foldrun-analysis-job/deploy.sh` also honor `CLOUDBUILD_WORKER_POOL`, `CLOUDBUILD_REGION`, `CLOUDBUILD_MACHINE_TYPE`, and `BUILD_SA_EMAIL`.
+- **Network egress & source staging:** Private pool workers must be able to reach container registries and Python package indexes (via public egress, Cloud NAT, or private mirrors). If your organization enforces `constraints/gcp.resourceLocations`, note that `gcloud builds submit` still uses `gs://<project>_cloudbuild/source` (US multi-region) by default unless `--default-buckets-behavior=regional-user-owned-bucket` or `--gcs-source-staging-dir` is supplied.
+
 ### Cross-Project Database Sharing
 
 To restore databases from an existing deployment project:
@@ -460,6 +479,8 @@ This triggers the `register-agent` step in the Cloud Build pipeline, which runs 
 | GPU quota exceeded / no capacity | Insufficient GPU quota or regional availability | Check quota page; enable DWS FLEX_START scheduling (default) to queue for capacity |
 | `service account does not exist` | SA created asynchronously after API enablement | Wait 60 seconds and retry — Terraform includes a sleep for this |
 | Cloud Build timeout | OF3 components image is large (~15 min first build) | Re-run `./deploy-all.sh --steps build`; subsequent builds use Docker layer caching |
+| Cloud Build private pool `PERMISSION_DENIED` (`cloudbuild.workerpools.use`) | Submitting user/SA lacks WorkerPool User role on the pool project (`roles/cloudbuild.builds.editor` omits it) | Grant `roles/cloudbuild.workerPoolUser` on the worker pool's hosting project to the caller running `deploy-all.sh` |
+| Cloud Build private pool `no space left on device` | Pool `workerConfig.diskSizeGb` is too small for parallel container builds (build-level `--disk-size` cannot override private pools) | Increase the private pool's disk size to at least `200` GB (or rebuild components individually with `--build-target`) |
 | Terraform backend error | State bucket mismatch | Script runs `terraform init -reconfigure` automatically |
 | Predictions fail after deploy | Databases still downloading | Check `gcloud batch jobs list`; wait for downloads to complete |
 | OF3 error: `deprecated pre-OpenBind checkpoint` or missing `of3-ob-2025-06-30-174k.pt` | Upgrading from OF3 0.4 (`of3-p2-155k.pt`) to 0.5+ OpenBind | Download OpenBind v0 weights: `./deploy-all.sh YOUR_PROJECT_ID --steps data --db of3_params --force` and unset any custom `OF3_PARAMS_PATH` |
