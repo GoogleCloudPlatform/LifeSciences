@@ -30,6 +30,7 @@ Ownership rules:
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import io
 import json
@@ -38,6 +39,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -312,16 +314,26 @@ def _normalize_skill_frontmatter(dst: Path) -> None:
         sk.write_text("---\n" + new_fm + raw[end:], encoding="utf-8")
 
 
-def _place(src: Path, dst: Path, mode: str) -> None:
-    if dst.is_symlink() or dst.exists():
-        _remove(dst)
-    if mode == "symlink":
-        os.symlink(src, dst)
-    elif src.is_dir():
+_WINERROR_PRIVILEGE_NOT_HELD = 1314
+
+
+def _is_windows() -> bool:
+    return sys.platform == "win32" or os.name == "nt"
+
+
+def _is_symlink_unavailable(exc: OSError) -> bool:
+    """Return True when symlink creation is blocked by OS privilege or filesystem support."""
+    if getattr(exc, "winerror", None) == _WINERROR_PRIVILEGE_NOT_HELD:
+        return True
+    return exc.errno in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP)
+
+
+def _copy_entry(src: Path, dst: Path, *, copy_links: bool = False) -> None:
+    if src.is_dir():
         shutil.copytree(
             src,
             dst,
-            symlinks=(mode == "copy_links"),
+            symlinks=copy_links,
             ignore=shutil.ignore_patterns(
                 "__pycache__", "*.pyc", ".pytest_cache", "*.egg-info"
             ),
@@ -331,6 +343,23 @@ def _place(src: Path, dst: Path, mode: str) -> None:
     else:
         shutil.copy2(src, dst)
         _make_writable(dst)
+
+
+def _place(src: Path, dst: Path, mode: str) -> None:
+    if dst.is_symlink() or dst.exists():
+        _remove(dst)
+    if mode == "symlink":
+        try:
+            os.symlink(src, dst)
+            return
+        except OSError as exc:
+            if not _is_symlink_unavailable(exc):
+                raise
+            # Windows without Developer Mode / Administrator privileges (WinError 1314)
+            # or filesystems without symlink support: fall back to a writable copy.
+            _copy_entry(src, dst, copy_links=False)
+            return
+    _copy_entry(src, dst, copy_links=(mode == "copy_links"))
 
 
 _TREE_IGNORE_DIRS = {"__pycache__", ".pytest_cache"}
@@ -525,6 +554,7 @@ def _sync_mcp(surface: str, repo_root: Path, result: TargetResult) -> None:
         elif surface == "antigravity":
             ag_home = antigravity_home()
             cfg_path = ag_home / "mcp_config.json"
+            py_cmd = sys.executable if _is_windows() else "python3"
             if os.environ.get("OASE_ANTIGRAVITY_COPY", "").strip() == "1":
                 dst_bin = ag_home / "bin" / "scion_mcp_server"
                 dst_bin.parent.mkdir(parents=True, exist_ok=True)
@@ -532,10 +562,10 @@ def _sync_mcp(surface: str, repo_root: Path, result: TargetResult) -> None:
                 os.chmod(dst_bin, 0o700)
                 _stage_scicore_pkg(repo_root, dst_bin.parent)
                 _stage_tools_pkg(repo_root, dst_bin.parent)
-                _upsert_mcp_servers_map(cfg_path, "python3", [str(dst_bin)])
+                _upsert_mcp_servers_map(cfg_path, py_cmd, [str(dst_bin)])
                 result.mcp_server = str(dst_bin)
             else:
-                _upsert_mcp_servers_map(cfg_path, "python3", [str(src_script)])
+                _upsert_mcp_servers_map(cfg_path, py_cmd, [str(src_script)])
                 result.mcp_server = str(src_script)
             result.mcp_config = str(cfg_path)
         elif surface == "workbench" and result.skills_dir:
@@ -726,22 +756,53 @@ def build_skill_zip(skill_id: str, src_dir: Path) -> tuple[bytes, str, str]:
     return zip_bytes, hashlib.sha256(zip_bytes).hexdigest(), description
 
 
+def _host_search_path() -> str:
+    """Return host PATH with `~/.local/bin` prepended using `os.pathsep`."""
+    raw_path = os.environ.get("PATH")
+    default_path = os.pathsep.join(("/usr/bin", "/bin"))
+    local_bin = str(Path.home() / ".local" / "bin")
+    parts = [
+        p
+        for p in (raw_path if raw_path is not None else default_path).split(os.pathsep)
+        if p
+    ]
+    if local_bin not in parts:
+        parts.insert(0, local_bin)
+    return os.pathsep.join(parts)
+
+
+def _gcloud_bin() -> str:
+    """Resolve the gcloud executable (handles `gcloud.cmd` on Windows)."""
+    explicit = os.environ.get("GCLOUD_BIN", "").strip()
+    search_path = _host_search_path()
+    if explicit:
+        return shutil.which(explicit, path=search_path) or explicit
+    return shutil.which("gcloud", path=search_path) or "gcloud"
+
+
 def _get_adc_bearer_token() -> str:
     explicit = os.environ.get("OASE_AGENT_REGISTRY_TOKEN", "").strip()
     if explicit:
         return explicit
+    gcloud_override = os.environ.get("GCLOUD_BIN", "").strip()
     try:
         proc = subprocess.run(
-            ["gcloud", "auth", "application-default", "print-access-token"],
+            [_gcloud_bin(), "auth", "application-default", "print-access-token"],
             capture_output=True,
             text=True,
             timeout=120,
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
+        remediation = (
+            f"Remediation: check `GCLOUD_BIN` ({gcloud_override!r}) points to a valid "
+            "`gcloud` executable (e.g. `gcloud.cmd` on Windows) or unset it."
+            if gcloud_override
+            else "Remediation: run `gcloud auth application-default login`."
+        )
         raise RuntimeError(
             f"AGENT_REGISTRY_AUTH_FAILED: could not invoke gcloud for ADC token: {exc}. "
-            "Remediation: run `gcloud auth application-default login`."
+            f"{remediation}"
         ) from exc
     tok = proc.stdout.strip()
     if proc.returncode != 0 or not tok:

@@ -117,11 +117,24 @@ def _ensure_host_env(*, require_hub_url: bool = True) -> dict[str, str]:
                 pass
 
     local_bin = os.path.join(home, ".local", "bin")
-    path_parts = env.get("PATH", "/usr/bin:/bin").split(":")
+    default_path = os.pathsep.join(("/usr/bin", "/bin"))
+    raw_path = env.get("PATH", default_path)
+    path_parts = [p for p in raw_path.split(os.pathsep) if p]
     if local_bin not in path_parts:
         path_parts.insert(0, local_bin)
-    env["PATH"] = ":".join(path_parts)
+    env["PATH"] = os.pathsep.join(path_parts)
     return env
+
+
+def _gcloud_bin(env: dict[str, str] | None = None) -> str:
+    """Resolve the gcloud executable (handles `gcloud.cmd` on Windows)."""
+    explicit = (env or {}).get("GCLOUD_BIN", "").strip() or os.environ.get(
+        "GCLOUD_BIN", ""
+    ).strip()
+    search_path = (env or {}).get("PATH") or os.environ.get("PATH")
+    if explicit:
+        return shutil.which(explicit, path=search_path) or explicit
+    return shutil.which("gcloud", path=search_path) or "gcloud"
 
 
 def _hub_transport():
@@ -255,15 +268,30 @@ def _ensure_hub_token_locked(hub_url: str | None = None) -> str:
                 file=sys.stderr,
             )
 
+    gcloud_override = (env.get("GCLOUD_BIN") or "").strip() or os.environ.get(
+        "GCLOUD_BIN", ""
+    ).strip()
     try:
-        adc_proc = subprocess.run(
-            ["gcloud", "auth", "application-default", "print-access-token"],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=AUTH_TOKEN_S,
-            check=False,
-        )
+        try:
+            adc_proc = subprocess.run(
+                [_gcloud_bin(env), "auth", "application-default", "print-access-token"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=AUTH_TOKEN_S,
+                check=False,
+            )
+        except OSError as exc:
+            remediation = (
+                f"Remediation: check `GCLOUD_BIN` ({gcloud_override!r}) points to a valid "
+                "`gcloud` executable (e.g. `gcloud.cmd` on Windows) or unset it."
+                if gcloud_override
+                else "Remediation: install Google Cloud SDK and run "
+                "`gcloud auth application-default login`, or set `SCION_BEARER_TOKEN`."
+            )
+            raise RuntimeError(
+                f"Could not invoke gcloud: {exc}. {remediation}"
+            ) from exc
         if adc_proc.returncode != 0 or not adc_proc.stdout.strip():
             raise RuntimeError(
                 f"Failed to obtain GCP ADC token (exit {adc_proc.returncode}): "

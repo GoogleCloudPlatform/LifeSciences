@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import io
 import json
@@ -66,6 +67,7 @@ _ENV_KEYS_TO_CLEAR = (
     "OASE_RELAY_POLL_SECONDS",
     "GH_TOKEN",
     "GITHUB_TOKEN",
+    "GCLOUD_BIN",
     "CI",
 )
 
@@ -78,6 +80,7 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path / "fake_home"
     home.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
     monkeypatch.setattr(si, "WORKBENCH_DEFAULT_DIRS", ())
     monkeypatch.setattr(si, "WORKBENCH_GCS_ARTIFACTS_DIR", tmp_path / "_no_gcs_art")
@@ -452,7 +455,7 @@ class TestOaseDoctor:
     def test_doctor_missing_config_no_auth_and_live_skipped(
         self, isolated_env: Path, monkeypatch: pytest.MonkeyPatch
     ):
-        monkeypatch.setattr(oase_cli.shutil, "which", lambda _cmd: None)
+        monkeypatch.setattr(oase_cli.shutil, "which", lambda _cmd, **_kw: None)
         monkeypatch.setattr(scion_mcp_server, "_has_scion_cli", lambda _h: False)
 
         rep = oase_cli.run_oase_doctor(live=True)
@@ -463,6 +466,110 @@ class TestOaseDoctor:
             "live_hub_connectivity",
         }
         assert len(rep["remediations"]) >= 2
+
+    def test_doctor_gcloud_bin_override_validation(
+        self, isolated_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        orig_which = oase_cli.shutil.which
+        monkeypatch.setenv("SCION_HUB_URL", "https://hub.example.org")
+        monkeypatch.setattr(scion_mcp_server, "_has_scion_cli", lambda _h: False)
+
+        # 1. Nonexistent GCLOUD_BIN fails closed even when bare `gcloud` is on PATH.
+        seen_doctor_paths: list[str | None] = []
+
+        def _which_only_bare_gcloud(cmd: str, path: str | None = None) -> str | None:
+            seen_doctor_paths.append(path)
+            return "/usr/bin/gcloud" if cmd == "gcloud" else None
+
+        monkeypatch.setattr(oase_cli.shutil, "which", _which_only_bare_gcloud)
+        monkeypatch.setenv("GCLOUD_BIN", str(tmp_path / "does-not-exist-gcloud"))
+        rep_bad = oase_cli.run_oase_doctor(live=False)
+        by_name_bad = {c["check"]: c for c in rep_bad["checks"]}
+        assert by_name_bad["hub_transport_and_auth_prereqs"]["gcloud_present"] is False
+        assert by_name_bad["hub_transport_and_auth_prereqs"]["ok"] is False
+        assert "hub_transport_and_auth_prereqs" in rep_bad["failed_checks"]
+        assert any("GCLOUD_BIN" in r for r in rep_bad["remediations"])
+        assert str(isolated_env / ".local" / "bin") in (seen_doctor_paths[-1] or "")
+
+        # 2. Invalid GCLOUD_BIN still fails closed even when SCION_BEARER_TOKEN
+        #    and cached ~/.scion/credentials.json exist.
+        monkeypatch.setenv("SCION_BEARER_TOKEN", "test-tok")
+        cred_file = isolated_env / ".scion" / "credentials.json"
+        cred_file.parent.mkdir(parents=True, exist_ok=True)
+        cred_file.write_text('{"hubs": {}}\n', encoding="utf-8")
+        rep_bypass = oase_cli.run_oase_doctor(live=False)
+        by_name_bypass = {c["check"]: c for c in rep_bypass["checks"]}
+        assert (
+            by_name_bypass["hub_transport_and_auth_prereqs"]["gcloud_present"] is False
+        )
+        assert by_name_bypass["hub_transport_and_auth_prereqs"]["ok"] is False
+        assert rep_bypass["healthy"] is False
+        assert any("GCLOUD_BIN" in r for r in rep_bypass["remediations"])
+        monkeypatch.delenv("SCION_BEARER_TOKEN")
+        cred_file.unlink()
+
+        # 3. Bare filename matching an executable in CWD (not on PATH) fails closed.
+        cwd_exec = tmp_path / "cwd-gcloud"
+        cwd_exec.write_text("#!/bin/sh\necho tok\n", encoding="utf-8")
+        os.chmod(cwd_exec, 0o755)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(oase_cli.shutil, "which", lambda _cmd, **_kw: None)
+        monkeypatch.setenv("GCLOUD_BIN", "cwd-gcloud")
+        rep_cwd = oase_cli.run_oase_doctor(live=False)
+        by_name_cwd = {c["check"]: c for c in rep_cwd["checks"]}
+        assert by_name_cwd["hub_transport_and_auth_prereqs"]["gcloud_present"] is False
+        assert by_name_cwd["hub_transport_and_auth_prereqs"]["ok"] is False
+
+        # 4. Valid executable GCLOUD_BIN passes even when bare `gcloud` is absent
+        #    from PATH (uses .cmd on Windows so shutil.which resolves it natively).
+        is_win_host = sys.platform == "win32" or os.name == "nt"
+        fake_gcloud = tmp_path / ("fake-gcloud.cmd" if is_win_host else "fake-gcloud")
+        fake_gcloud.write_text(
+            "@echo off\r\necho tok\r\n" if is_win_host else "#!/bin/sh\necho tok\n",
+            encoding="utf-8",
+            newline="",
+        )
+        os.chmod(fake_gcloud, 0o755)
+        monkeypatch.setattr(
+            oase_cli.shutil,
+            "which",
+            lambda cmd, **kw: None if cmd == "gcloud" else orig_which(cmd, **kw),
+        )
+        monkeypatch.setenv("GCLOUD_BIN", str(fake_gcloud))
+        rep_good = oase_cli.run_oase_doctor(live=False)
+        by_name_good = {c["check"]: c for c in rep_good["checks"]}
+        assert by_name_good["hub_transport_and_auth_prereqs"]["gcloud_present"] is True
+        assert by_name_good["hub_transport_and_auth_prereqs"]["ok"] is True
+        assert rep_good["healthy"] is True
+
+        # 5. Simulated Windows: doctor relies on shutil.which (ignores os.access
+        #    on non-runnable files like .txt or extensionless POSIX scripts).
+        monkeypatch.setattr(sys, "platform", "win32")
+        plain_txt = tmp_path / "not-runnable.txt"
+        plain_txt.write_text("hello\n", encoding="utf-8")
+        # Set 0o755 so os.access(..., os.X_OK) is True even on Linux CI, proving
+        # doctor relies on shutil.which rather than raw os.access.
+        os.chmod(plain_txt, 0o755)
+        monkeypatch.setattr(
+            oase_cli.shutil,
+            "which",
+            lambda cmd, **_kw: (
+                r"C:\CloudSDK\bin\gcloud.cmd"
+                if cmd == r"C:\CloudSDK\bin\gcloud"
+                else None
+            ),
+        )
+        monkeypatch.setenv("GCLOUD_BIN", str(plain_txt))
+        rep_win_txt = oase_cli.run_oase_doctor(live=False)
+        by_win_txt = {c["check"]: c for c in rep_win_txt["checks"]}
+        assert by_win_txt["hub_transport_and_auth_prereqs"]["gcloud_present"] is False
+        assert by_win_txt["hub_transport_and_auth_prereqs"]["ok"] is False
+
+        monkeypatch.setenv("GCLOUD_BIN", r"C:\CloudSDK\bin\gcloud")
+        rep_win_ok = oase_cli.run_oase_doctor(live=False)
+        by_win_ok = {c["check"]: c for c in rep_win_ok["checks"]}
+        assert by_win_ok["hub_transport_and_auth_prereqs"]["gcloud_present"] is True
+        assert by_win_ok["hub_transport_and_auth_prereqs"]["ok"] is True
 
     def test_doctor_malformed_toml_and_live_probe_error(
         self, isolated_env: Path, monkeypatch: pytest.MonkeyPatch
@@ -851,7 +958,7 @@ class TestOaseCliDispatchAndMain:
 
         monkeypatch.delenv("SCION_BEARER_TOKEN")
         monkeypatch.setenv("SCION_HUB_URL", "http://hub.example.org")
-        monkeypatch.setattr(oase_cli.shutil, "which", lambda _cmd: None)
+        monkeypatch.setattr(oase_cli.shutil, "which", lambda _cmd, **_kw: None)
         assert oase_cli.main(["doctor"]) == 2
         unhealthy_txt = capsys.readouterr().out
         assert "ACTION_REQUIRED" in unhealthy_txt
@@ -1435,6 +1542,63 @@ class TestSurfaceInstallTargetsAndFiles:
         assert digest["alias.txt"] == b"symlink:real.txt"
         assert si._tree_digest(sym_dir / "real.txt") == {"": b"hi"}
 
+    def test_place_falls_back_to_copy_on_winerror_1314_and_propagates_other_oserrors(
+        self, fake_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        def _make_winerror_1314() -> OSError:
+            err = PermissionError(
+                errno.EACCES, "A required privilege is not held by the client"
+            )
+            err.winerror = 1314  # type: ignore[attr-defined]
+            return err
+
+        def _fail_winerror_1314(*_a: Any, **_kw: Any) -> None:
+            raise _make_winerror_1314()
+
+        monkeypatch.setattr(os, "symlink", _fail_winerror_1314)
+
+        # Directory placement falls back cleanly to copy (and skips __pycache__)
+        src_skill = fake_repo / "skills" / "scion"
+        dst_skill = tmp_path / "fallback_scion"
+        si._place(src_skill, dst_skill, "symlink")
+        assert not dst_skill.is_symlink()
+        assert (dst_skill / "SKILL.md").is_file()
+        assert not (dst_skill / "__pycache__").exists()
+
+        # Single-file placement falls back cleanly to copy
+        src_rule = fake_repo / "rules" / "oase-surface-governance.md"
+        dst_rule = tmp_path / "oase-surface-governance.md"
+        si._place(src_rule, dst_rule, "symlink")
+        assert not dst_rule.is_symlink()
+        assert dst_rule.read_text(encoding="utf-8") == src_rule.read_text(
+            encoding="utf-8"
+        )
+
+        # EPERM / ENOTSUP also fall back to copy
+        def _fail_enotsup(*_a: Any, **_kw: Any) -> None:
+            raise OSError(errno.ENOTSUP, "Operation not supported")
+
+        monkeypatch.setattr(os, "symlink", _fail_enotsup)
+        dst_rule2 = tmp_path / "oase-surface-governance-2.md"
+        si._place(src_rule, dst_rule2, "symlink")
+        assert not dst_rule2.is_symlink()
+        assert dst_rule2.is_file()
+
+        # Non-privilege OSErrors (e.g. EROFS, plain EACCES) still propagate
+        def _fail_erofs(*_a: Any, **_kw: Any) -> None:
+            raise OSError(errno.EROFS, "Read-only file system")
+
+        monkeypatch.setattr(os, "symlink", _fail_erofs)
+        with pytest.raises(OSError, match="Read-only file system"):
+            si._place(src_rule, tmp_path / "ro_rule.md", "symlink")
+
+        def _fail_eacces(*_a: Any, **_kw: Any) -> None:
+            raise PermissionError(errno.EACCES, "Permission denied")
+
+        monkeypatch.setattr(os, "symlink", _fail_eacces)
+        with pytest.raises(PermissionError, match="Permission denied"):
+            si._place(src_rule, tmp_path / "denied_rule.md", "symlink")
+
     def test_stage_packages_mcp_configs_policy_parity_and_sync_mcp(
         self,
         isolated_env: Path,
@@ -1759,14 +1923,49 @@ class TestSurfaceInstallAgentRegistryAndDiagnostics:
         assert si._get_adc_bearer_token() == "test-tok"
         monkeypatch.delenv("OASE_AGENT_REGISTRY_TOKEN")
 
-        monkeypatch.setattr(
-            subprocess,
-            "run",
-            lambda *_a, **_kw: subprocess.CompletedProcess(
-                [], 0, stdout="adc-tok\n", stderr=""
-            ),
-        )
+        captured_gcloud_cmds: list[list[str]] = []
+
+        def _fake_gcloud_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess:
+            captured_gcloud_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="adc-tok\n", stderr="")
+
+        seen_si_paths: list[str | None] = []
+
+        def _fake_which_si(name: str, path: str | None = None) -> str | None:
+            seen_si_paths.append(path)
+            if name == "gcloud":
+                return r"C:\CloudSDK\bin\gcloud.cmd"
+            if name in (r"D:\Override\gcloud", "gcloud-alias"):
+                return r"D:\Override\gcloud.cmd"
+            return None
+
+        monkeypatch.setattr(si.shutil, "which", _fake_which_si)
+        monkeypatch.setattr(subprocess, "run", _fake_gcloud_run)
         assert si._get_adc_bearer_token() == "adc-tok"
+        assert captured_gcloud_cmds[-1][0] == r"C:\CloudSDK\bin\gcloud.cmd"
+        assert str(isolated_env / ".local" / "bin") in (seen_si_paths[-1] or "")
+
+        # Extensionless path and alias GCLOUD_BIN resolve via shutil.which
+        monkeypatch.setenv("GCLOUD_BIN", r"D:\Override\gcloud")
+        assert si._get_adc_bearer_token() == "adc-tok"
+        assert captured_gcloud_cmds[-1][0] == r"D:\Override\gcloud.cmd"
+
+        monkeypatch.setenv("GCLOUD_BIN", "gcloud-alias")
+        assert si._get_adc_bearer_token() == "adc-tok"
+        assert captured_gcloud_cmds[-1][0] == r"D:\Override\gcloud.cmd"
+
+        # Missing GCLOUD_BIN override stays fail-closed (does not fall back to bare gcloud)
+        monkeypatch.setenv("GCLOUD_BIN", r"D:\Missing\gcloud")
+        assert si._get_adc_bearer_token() == "adc-tok"
+        assert captured_gcloud_cmds[-1][0] == r"D:\Missing\gcloud"
+
+        def _no_gcloud(*_a: Any, **_kw: Any) -> Any:
+            raise FileNotFoundError("gcloud missing")
+
+        monkeypatch.setattr(subprocess, "run", _no_gcloud)
+        with pytest.raises(RuntimeError, match="GCLOUD_BIN"):
+            si._get_adc_bearer_token()
+        monkeypatch.delenv("GCLOUD_BIN")
 
         monkeypatch.setattr(
             subprocess,
@@ -1777,9 +1976,6 @@ class TestSurfaceInstallAgentRegistryAndDiagnostics:
         )
         with pytest.raises(RuntimeError, match="AGENT_REGISTRY_AUTH_FAILED"):
             si._get_adc_bearer_token()
-
-        def _no_gcloud(*_a: Any, **_kw: Any) -> Any:
-            raise FileNotFoundError("gcloud missing")
 
         monkeypatch.setattr(subprocess, "run", _no_gcloud)
         with pytest.raises(RuntimeError, match="AGENT_REGISTRY_AUTH_FAILED"):
@@ -2492,6 +2688,115 @@ class TestInstallOaseSurfacesPluginAndMain:
             fake_repo, local_bin=blocker / "bin"
         )
         assert len(errs_mkdir) == 1
+
+    def test_windows_unprivileged_install_cmd_wrappers_and_antigravity_sync(
+        self,
+        isolated_env: Path,
+        fake_repo: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ):
+        def _raise_winerror_1314(*_a: Any, **_kw: Any) -> None:
+            err = PermissionError(
+                errno.EACCES, "A required privilege is not held by the client"
+            )
+            err.winerror = 1314  # type: ignore[attr-defined]
+            raise err
+
+        # 1. Windows wrapper formatting escapes % and rejects unsafe chars
+        shim = install_oase._windows_cmd_wrapper(
+            r"C:\Program Files\Python315\python.exe",
+            Path(r"C:\Users\a%b\oase_cli.py"),
+        )
+        assert shim == (
+            '@echo off\r\n"C:\\Program Files\\Python315\\python.exe" '
+            '"C:\\Users\\a%%b\\oase_cli.py" %*\r\n'
+        )
+        with pytest.raises(ValueError, match="unsupported character"):
+            install_oase._windows_cmd_wrapper('bad"py', Path("script.py"))
+        with pytest.raises(ValueError, match="unsupported character"):
+            install_oase._windows_cmd_wrapper("python.exe", Path("bad\nscript.py"))
+
+        # 2. POSIX fallback to #!/bin/sh wrapper when os.symlink raises WinError 1314 / EPERM
+        monkeypatch.setattr(si, "_is_windows", lambda: False)
+        monkeypatch.setattr(os, "symlink", _raise_winerror_1314)
+        posix_bin = tmp_path / "posix_fallback_bin"
+        posix_written, posix_errs = install_oase.install_local_bin_links(
+            fake_repo, local_bin=posix_bin
+        )
+        assert posix_errs == []
+        ob_posix = Path(posix_written["oase-bridge"])
+        assert not ob_posix.is_symlink()
+        assert ob_posix.read_text(encoding="utf-8").startswith("#!/bin/sh\nexec ")
+
+        # 3. Simulated Windows without Developer Mode / Admin rights
+        monkeypatch.setattr(si, "_is_windows", lambda: True)
+        monkeypatch.setattr(os, "symlink", _raise_winerror_1314)
+
+        win_bin = tmp_path / "win_local_bin"
+        win_written, win_errs = install_oase.install_local_bin_links(
+            fake_repo, local_bin=win_bin
+        )
+        assert win_errs == []
+        ob_cmd = Path(win_written["oase-bridge"])
+        mcp_cmd = Path(win_written["scion-mcp-server"])
+        assert ob_cmd.name == "oase-bridge.cmd"
+        assert mcp_cmd.name == "scion-mcp-server.cmd"
+        assert not ob_cmd.is_symlink()
+        assert not mcp_cmd.is_symlink()
+        raw_ob = ob_cmd.read_bytes()
+        assert raw_ob.startswith(b"@echo off\r\n")
+        assert b"\r\r\n" not in raw_ob
+        assert str((fake_repo / "tools" / "oase_cli.py").resolve()).encode() in raw_ob
+        assert raw_ob.endswith(b" %*\r\n")
+
+        # Idempotent re-run on Windows
+        win_written2, win_errs2 = install_oase.install_local_bin_links(
+            fake_repo, local_bin=win_bin
+        )
+        assert win_errs2 == []
+        assert win_written2 == win_written
+
+        # 4. Antigravity sync + full run_oase_install succeed without WinError 1314
+        ag_home = isolated_env / ".gemini" / "antigravity"
+        ag_home.mkdir(parents=True)
+        monkeypatch.setattr(install_oase, "REPO_ROOT", fake_repo)
+        monkeypatch.setattr(scion_mcp_server, "run_self_test", lambda: 0)
+        monkeypatch.setattr(
+            install_oase, "_auto_detect_hub_url_from_scion_cli", lambda: None
+        )
+
+        rc1 = install_oase.run_oase_install(
+            surfaces=["antigravity"],
+            hub_url="https://hub.example.org",
+            gcp_project="demo-proj",
+            install_relay=False,
+            as_json=True,
+        )
+        assert rc1 == 0
+        out1 = json.loads(capsys.readouterr().out)
+        assert out1["status"] == "OK"
+        assert out1["errors"] == []
+        assert out1["bin_links"]["oase-bridge"].endswith("oase-bridge.cmd")
+        assert out1["bin_links"]["scion-mcp-server"].endswith("scion-mcp-server.cmd")
+        assert not (ag_home / "skills" / "scion").is_symlink()
+        assert (ag_home / "skills" / "scion" / "SKILL.md").is_file()
+        assert not (ag_home / "rules" / install_oase.OASE_RULE_FILENAME).is_symlink()
+        assert (ag_home / "rules" / install_oase.OASE_RULE_FILENAME).is_file()
+        mcp_cfg = json.loads((ag_home / "mcp_config.json").read_text(encoding="utf-8"))
+        assert mcp_cfg["mcpServers"]["scion"]["command"] == sys.executable
+
+        # Second run upgrades manifest-owned copies cleanly without UNMANAGED_NAME_CONFLICT
+        rc2 = install_oase.run_oase_install(
+            surfaces=["antigravity"],
+            install_relay=False,
+            as_json=True,
+        )
+        assert rc2 == 0
+        out2 = json.loads(capsys.readouterr().out)
+        assert out2["status"] == "OK"
+        assert out2["errors"] == []
 
     def test_sync_additive_entry_and_sync_oase_surface_across_surfaces(
         self,

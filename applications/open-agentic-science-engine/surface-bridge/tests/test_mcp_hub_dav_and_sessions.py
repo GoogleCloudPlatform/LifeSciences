@@ -53,6 +53,7 @@ _ENV_VARS_TO_CLEAR = (
     "SCION_PREFER_CLI",
     "SCION_FORCE_HUB_REST",
     "SCION_BIN",
+    "GCLOUD_BIN",
     "SCION_CWD",
     "SCION_CREDENTIALS_PATH",
     "SCION_SESSION_ID",
@@ -93,6 +94,7 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     dav_staged = tmp_path / "dav_staged"
 
     monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(fake_home / ".config"))
     monkeypatch.setenv("SCION_SESSION_STATE_DIR", str(state_dir))
     monkeypatch.setenv("OASE_DAV_CACHE_DIR", str(dav_cache))
@@ -204,6 +206,101 @@ class TestHubAuthAndDirectTransport:
         local_scion.chmod(0o755)
         assert hub_dav._scion_bin(str(tmp_path / "home")) == str(local_scion)
         assert hub_dav._has_scion_cli() is True
+
+    def test_ensure_host_env_windows_pathsep_and_gcloud_bin_resolution(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        win_sdk_bin = (
+            r"C:\Users\scientist\AppData\Local\Google\Cloud SDK\google-cloud-sdk\bin"
+        )
+        win_tools = r"D:\Tools"
+        monkeypatch.setattr(hub_dav.os, "pathsep", ";")
+        monkeypatch.setenv("PATH", f"{win_sdk_bin};{win_tools}")
+
+        env = hub_dav._ensure_host_env(require_hub_url=True)
+        parts = env["PATH"].split(";")
+        local_bin = os.path.join(str(tmp_path / "home"), ".local", "bin")
+        assert parts == [local_bin, win_sdk_bin, win_tools]
+
+        # Re-running when local_bin is already on PATH does not duplicate it.
+        monkeypatch.setenv("PATH", env["PATH"])
+        env2 = hub_dav._ensure_host_env(require_hub_url=True)
+        assert env2["PATH"].split(";") == [local_bin, win_sdk_bin, win_tools]
+
+        # _gcloud_bin resolves gcloud.cmd via shutil.which using env["PATH"]
+        seen_which: list[tuple[str, str | None]] = []
+
+        def fake_which(cmd: str, path: str | None = None) -> str | None:
+            seen_which.append((cmd, path))
+            if cmd == "gcloud":
+                return rf"{win_sdk_bin}\gcloud.cmd"
+            return None
+
+        monkeypatch.setattr(hub_dav.shutil, "which", fake_which)
+        resolved = hub_dav._gcloud_bin(env)
+        assert resolved == rf"{win_sdk_bin}\gcloud.cmd"
+        assert seen_which[-1] == ("gcloud", env["PATH"])
+
+        # Explicit GCLOUD_BIN is resolved via shutil.which(explicit, path=...) so
+        # extensionless Windows paths / aliases pick up .cmd, and missing overrides
+        # stay fail-closed (never falling back to bare "gcloud").
+        def fake_which_override(cmd: str, path: str | None = None) -> str | None:
+            seen_which.append((cmd, path))
+            if cmd in (r"D:\custom\gcloud", "gcloud-custom"):
+                return r"D:\custom\gcloud.cmd"
+            if cmd == "gcloud":
+                return rf"{win_sdk_bin}\gcloud.cmd"
+            return None
+
+        monkeypatch.setattr(hub_dav.shutil, "which", fake_which_override)
+        monkeypatch.setenv("GCLOUD_BIN", r"D:\custom\gcloud")
+        assert hub_dav._gcloud_bin(env) == r"D:\custom\gcloud.cmd"
+        assert seen_which[-1] == (r"D:\custom\gcloud", env["PATH"])
+
+        monkeypatch.setenv("GCLOUD_BIN", "gcloud-custom")
+        assert hub_dav._gcloud_bin(env) == r"D:\custom\gcloud.cmd"
+
+        monkeypatch.setenv("GCLOUD_BIN", r"D:\missing\gcloud")
+        assert hub_dav._gcloud_bin(env) == r"D:\missing\gcloud"
+        monkeypatch.delenv("GCLOUD_BIN")
+
+        # Fallback to bare "gcloud" when not found on PATH
+        monkeypatch.setattr(hub_dav.shutil, "which", lambda *_a, **_kw: None)
+        assert hub_dav._gcloud_bin(env) == "gcloud"
+
+        # ADC login subprocess receives the shutil.which-resolved gcloud path
+        monkeypatch.delenv("SCION_BEARER_TOKEN", raising=False)
+        monkeypatch.setenv("SCION_USE_ADC_BEARER", "1")
+        monkeypatch.setattr(hub_dav.shutil, "which", fake_which)
+        captured_argv: list[list[str]] = []
+
+        def fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            captured_argv.append(list(argv))
+            return subprocess.CompletedProcess(
+                args=argv, returncode=0, stdout="win-adc-tok\n", stderr=""
+            )
+
+        monkeypatch.setattr(hub_dav.subprocess, "run", fake_run)
+        assert hub_dav._ensure_hub_token() == "win-adc-tok"
+        assert captured_argv == [
+            [
+                rf"{win_sdk_bin}\gcloud.cmd",
+                "auth",
+                "application-default",
+                "print-access-token",
+            ]
+        ]
+
+        # Runtime OSError with explicit GCLOUD_BIN emits actionable GCLOUD_BIN remediation
+        monkeypatch.setenv("GCLOUD_BIN", r"D:\missing\gcloud.cmd")
+
+        def fake_missing(*_a: Any, **_kw: Any) -> Any:
+            raise FileNotFoundError("No such file")
+
+        monkeypatch.setattr(hub_dav.subprocess, "run", fake_missing)
+        with pytest.raises(RuntimeError, match="GCLOUD_BIN"):
+            hub_dav._ensure_hub_token()
+        monkeypatch.delenv("GCLOUD_BIN")
 
     def test_is_transient_status_and_direct_https_errors(
         self, monkeypatch: pytest.MonkeyPatch

@@ -75,6 +75,7 @@ from tools.mcp_server.hub_dav import (  # noqa: E402, F401
     _fetch_collaboration_bundle_optional,
     _fetch_dav_body,
     _fetch_dav_body_meta,
+    _gcloud_bin,
     _has_scion_cli,
     _hub_rest_create_agent,
     _hub_rest_status_payload,

@@ -345,8 +345,16 @@ def run_oase_doctor(*, live: bool = False) -> dict[str, Any]:
     has_bearer = bool(os.environ.get("SCION_BEARER_TOKEN", "").strip())
     cred_file = Path(scion_mcp_server._credentials_path(str(home)))
     has_cached_creds = cred_file.is_file()
-    has_gcloud = shutil.which("gcloud") is not None
-    auth_ready = bool(has_bearer or has_cached_creds or has_gcloud)
+    host_path = scion_mcp_server._ensure_host_env(require_hub_url=False).get("PATH")
+    explicit_gcloud = os.environ.get("GCLOUD_BIN", "").strip()
+    if explicit_gcloud:
+        has_gcloud = shutil.which(explicit_gcloud, path=host_path) is not None
+    else:
+        has_gcloud = shutil.which("gcloud", path=host_path) is not None
+    gcloud_override_invalid = bool(explicit_gcloud and not has_gcloud)
+    auth_ready = bool(
+        (has_bearer or has_cached_creds or has_gcloud) and not gcloud_override_invalid
+    )
     checks.append(
         {
             "check": "hub_transport_and_auth_prereqs",
@@ -362,7 +370,13 @@ def run_oase_doctor(*, live: bool = False) -> dict[str, Any]:
             ),
         }
     )
-    if not auth_ready:
+    if gcloud_override_invalid:
+        remediations.append(
+            f"`GCLOUD_BIN` is set to {explicit_gcloud!r}, which was not found or is not "
+            "executable. Point `GCLOUD_BIN` to a valid `gcloud` executable (e.g. `gcloud.cmd` "
+            "on Windows) or unset it."
+        )
+    elif not auth_ready:
         remediations.append(
             "Authenticate to Google Cloud (`gcloud auth application-default login`) "
             "or set `SCION_BEARER_TOKEN` in container/Workbench environments."

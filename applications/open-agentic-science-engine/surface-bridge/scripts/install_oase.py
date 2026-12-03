@@ -240,10 +240,28 @@ def sync_oase_surface(surface: str, repo_root: Path) -> si.TargetResult:
     return res
 
 
+def _windows_cmd_wrapper(python_exe: str, script_path: Path) -> str:
+    """Build a Windows `.cmd` shim invoking `python_exe` on `script_path`."""
+    py_s = str(python_exe)
+    sc_s = str(script_path)
+    for label, value in (("python executable", py_s), ("script path", sc_s)):
+        if any(ch in value for ch in ('"', "\r", "\n")):
+            raise ValueError(f"unsupported character in {label}: {value!r}")
+    py_escaped = py_s.replace("%", "%%")
+    sc_escaped = sc_s.replace("%", "%%")
+    return f'@echo off\r\n"{py_escaped}" "{sc_escaped}" %*\r\n'
+
+
 def install_local_bin_links(
     repo_root: Path, *, local_bin: Path | None = None
 ) -> tuple[dict[str, str], list[str]]:
-    """Install `~/.local/bin/{oase-bridge,scion-mcp-server}` symlinks."""
+    """Install `~/.local/bin/{oase-bridge,scion-mcp-server}` entrypoints.
+
+    On POSIX systems, creates symlinks when the source script is executable (falling
+    back to a `#!/bin/sh` wrapper if symlinks are unsupported or non-executable).
+    On Windows, writes `.cmd` shims (`oase-bridge.cmd`, `scion-mcp-server.cmd`) so
+    entrypoints are runnable in CMD/PowerShell without Developer Mode or Administrator rights.
+    """
     bin_dir = (
         Path(local_bin) if local_bin is not None else (Path.home() / ".local" / "bin")
     )
@@ -255,30 +273,44 @@ def install_local_bin_links(
     except OSError as exc:
         return written, [f"local_bin {bin_dir}: {exc}"]
 
+    is_win = si._is_windows()
     for name, rel in (
         ("oase-bridge", Path("tools") / "oase_cli.py"),
         ("scion-mcp-server", Path("tools") / "scion_mcp_server.py"),
     ):
         src = (repo_root / rel).resolve()
-        dst = bin_dir / name
+        dst = bin_dir / (f"{name}.cmd" if is_win else name)
         try:
             if not src.is_file():
                 raise FileNotFoundError(f"missing source entrypoint: {src}")
             if dst.is_symlink() or dst.exists():
                 dst.unlink()
-            if os.access(src, os.X_OK):
-                os.symlink(src, dst)
-            else:
-                wrapper = (
-                    f"#!/bin/sh\nexec {shlex.quote(sys.executable)} "
-                    f'{shlex.quote(str(src))} "$@"\n'
-                )
+            if is_win:
+                wrapper = _windows_cmd_wrapper(sys.executable, src)
                 fd = os.open(str(dst), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700)
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
                     fh.write(wrapper)
+            else:
+                linked = False
+                if os.access(src, os.X_OK):
+                    try:
+                        os.symlink(src, dst)
+                        linked = True
+                    except OSError as exc:
+                        if not si._is_symlink_unavailable(exc):
+                            raise
+                if not linked:
+                    wrapper = (
+                        f"#!/bin/sh\nexec {shlex.quote(sys.executable)} "
+                        f'{shlex.quote(str(src))} "$@"\n'
+                    )
+                    fd = os.open(str(dst), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700)
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(wrapper)
             written[name] = str(dst)
-        except OSError as exc:
-            errors.append(f"{name} symlink {dst}: {exc}")
+        except (OSError, ValueError) as exc:
+            kind = "wrapper" if is_win else "symlink"
+            errors.append(f"{name} {kind} {dst}: {exc}")
 
     return written, errors
 
