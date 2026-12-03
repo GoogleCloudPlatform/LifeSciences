@@ -324,8 +324,63 @@ resource "google_storage_bucket" "foldrun_bucket" {
   force_destroy               = true
   uniform_bucket_level_access = true
   depends_on                  = [google_project_service.apis]
+
+  dynamic "lifecycle_rule" {
+    for_each = var.gcs_lock_retention_days > 0 ? [1] : []
+    content {
+      action {
+        type = "Delete"
+      }
+      condition {
+        age            = var.gcs_lock_retention_days
+        matches_prefix = ["af3_predictions/.locks/", "af3_predictions/.iam_probe"]
+      }
+    }
+  }
+
+  dynamic "lifecycle_rule" {
+    for_each = var.gcs_nearline_age_days > 0 ? [1] : []
+    content {
+      action {
+        type          = "SetStorageClass"
+        storage_class = "NEARLINE"
+      }
+      condition {
+        age                   = var.gcs_nearline_age_days
+        matches_prefix        = ["pipeline_runs/", "af3_predictions/"]
+        matches_storage_class = ["STANDARD"]
+      }
+    }
+  }
+
+  dynamic "lifecycle_rule" {
+    for_each = var.gcs_coldline_age_days > 0 ? [1] : []
+    content {
+      action {
+        type          = "SetStorageClass"
+        storage_class = "COLDLINE"
+      }
+      condition {
+        age                   = var.gcs_coldline_age_days
+        matches_prefix        = ["pipeline_runs/", "af3_predictions/"]
+        matches_storage_class = ["STANDARD", "NEARLINE"]
+      }
+    }
+  }
+
+  lifecycle {
+    precondition {
+      condition = (
+        var.gcs_nearline_age_days == 0
+        || var.gcs_coldline_age_days == 0
+        || var.gcs_coldline_age_days > var.gcs_nearline_age_days
+      )
+      error_message = "gcs_coldline_age_days must be greater than gcs_nearline_age_days when both are enabled."
+    }
+  }
 }
 
+# Retained in STANDARD without deletion rules as an immutable Filestore restore backup.
 resource "google_storage_bucket" "databases_bucket" {
   name                        = "${var.project_id}-foldrun-gdbs"
   project                     = var.project_id
@@ -343,12 +398,36 @@ resource "google_storage_bucket" "databases_bucket" {
 # Artifact Registry
 # ==============================================================================
 resource "google_artifact_registry_repository" "foldrun_repo" {
-  location      = var.region
-  project       = var.project_id
-  repository_id = var.artifact_repo_name
-  description   = "Protein Structure Prediction component images"
-  format        = "DOCKER"
-  depends_on    = [google_project_service.apis]
+  location               = var.region
+  project                = var.project_id
+  repository_id          = var.artifact_repo_name
+  description            = "Protein Structure Prediction component images"
+  format                 = "DOCKER"
+  cleanup_policy_dry_run = (var.ar_keep_image_versions > 0 || var.ar_delete_untagged_age_days > 0) ? var.ar_cleanup_policy_dry_run : false
+  depends_on             = [google_project_service.apis]
+
+  dynamic "cleanup_policies" {
+    for_each = var.ar_keep_image_versions > 0 ? [1] : []
+    content {
+      id     = "keep-recent-versions"
+      action = "KEEP"
+      most_recent_versions {
+        keep_count = var.ar_keep_image_versions
+      }
+    }
+  }
+
+  dynamic "cleanup_policies" {
+    for_each = var.ar_delete_untagged_age_days > 0 ? [1] : []
+    content {
+      id     = "delete-old-untagged"
+      action = "DELETE"
+      condition {
+        tag_state  = "UNTAGGED"
+        older_than = "${var.ar_delete_untagged_age_days * 86400}s"
+      }
+    }
+  }
 }
 
 # Grant Agent Platform custom code SA read access to Artifact Registry (needed to pull pipeline images).

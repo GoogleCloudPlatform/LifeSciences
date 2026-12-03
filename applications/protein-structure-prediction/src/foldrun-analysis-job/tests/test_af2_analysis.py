@@ -212,3 +212,107 @@ class TestAF2Analysis:
                 "gs://valid-bucket/pipeline_runs/../exploit.pkl",
                 expected_bucket="valid-bucket",
             )
+
+    def test_resolve_ranking_confidence_prefers_raw_prediction_over_zero_placeholder(
+        self,
+    ):
+        """Authoritative ranking_confidence in raw_prediction.pkl overrides 0.0 placeholder."""
+        import numpy as np
+
+        assert (
+            af2_analyzer._resolve_ranking_confidence(
+                {"ranking_confidence": np.float64(90.83)}, 0.0, 88.5
+            )
+            == 90.83
+        )
+        # 0-D ndarray scalar
+        assert (
+            af2_analyzer._resolve_ranking_confidence(
+                {"ranking_confidence": np.array(0.84)}, 0.0, 85.0
+            )
+            == 0.84
+        )
+        # Missing in pickle: use positive configured value if present
+        assert af2_analyzer._resolve_ranking_confidence({}, 0.91, 85.0) == 0.91
+        # Missing in pickle + placeholder 0.0: compute multimer 0.8*ipTM + 0.2*pTM
+        multimer_conf = af2_analyzer._resolve_ranking_confidence(
+            {"iptm": np.float32(0.8), "ptm": np.float32(0.9)}, 0.0, 85.0
+        )
+        assert multimer_conf is not None
+        assert abs(multimer_conf - 0.82) < 1e-6
+        # Missing in pickle + monomer fallback to mean pLDDT
+        assert af2_analyzer._resolve_ranking_confidence({}, 0.0, 88.5) == 88.5
+        # Non-finite or boolean values ignored cleanly
+        assert (
+            af2_analyzer._resolve_ranking_confidence(
+                {"ranking_confidence": float("nan")}, True, 77.2
+            )
+            == 77.2
+        )
+
+    def test_run_task_writes_pickle_ranking_confidence_when_task_config_has_zero(
+        self, tmp_path
+    ):
+        """AF2 run_task must persist real pickle ranking_confidence even if task_config had 0.0."""
+        import json
+        import pickle
+        from unittest.mock import patch
+
+        import numpy as np
+
+        pkl_path = tmp_path / "raw_prediction.pkl"
+        with open(pkl_path, "wb") as f:
+            pickle.dump(
+                {
+                    "plddt": np.array([92.0, 94.0, 90.0], dtype=np.float32),
+                    "ranking_confidence": np.float64(92.0),
+                },
+                f,
+            )
+
+        uploaded: dict[str, dict] = {}
+
+        def _fake_download(_uri: str, local_path: str) -> None:
+            import shutil
+
+            shutil.copy(pkl_path, local_path)
+
+        def _fake_upload(local_path: str, gcs_uri: str, **_kwargs) -> None:
+            if gcs_uri.endswith(".json"):
+                uploaded[gcs_uri] = json.loads(
+                    open(local_path, encoding="utf-8").read()
+                )
+
+        task_config = {
+            "job_id": "af2-viewer-test",
+            "predictions": [
+                {
+                    "index": 0,
+                    "uri": "gs://test-bucket/pipeline_runs/r1/predict_1/raw_prediction.pkl",
+                    "model_name": "model_1",
+                    "ranking_confidence": 0.0,
+                    "output_uri": "gs://test-bucket/pipeline_runs/r1/analysis/prediction_0_analysis.json",
+                }
+            ],
+        }
+
+        with (
+            patch.object(af2_analyzer, "download_from_gcs", side_effect=_fake_download),
+            patch.object(af2_analyzer, "upload_to_gcs", side_effect=_fake_upload),
+            patch.object(af2_analyzer, "plot_plddt_distribution"),
+            patch.object(af2_analyzer, "wait_for_sibling_tasks", return_value=True),
+            patch.object(af2_analyzer, "consolidate_results"),
+        ):
+            af2_analyzer.run_task(
+                task_index=0,
+                task_count=1,
+                task_config=task_config,
+                bucket_name="test-bucket",
+                analysis_path="gs://test-bucket/pipeline_runs/r1/analysis/",
+            )
+
+        out = uploaded[
+            "gs://test-bucket/pipeline_runs/r1/analysis/prediction_0_analysis.json"
+        ]
+        assert out["ranking_confidence"] == 92.0
+        assert out["plddt_mean"] == 92.0

@@ -482,7 +482,7 @@ class BaseStructureAnalyzer(ABC):
         if prefix.startswith("/"):
             prefix = prefix[1:]
 
-        storage_client = shared_utils.storage.Client()
+        storage_client = shared_utils.get_storage_client()
         bucket = storage_client.bucket(bucket_name)
 
         blobs = bucket.list_blobs(prefix=prefix)
@@ -493,13 +493,9 @@ class BaseStructureAnalyzer(ABC):
         ]
         logger.info(f"Found {len(completed_files)} analysis files to consolidate")
 
-        all_analyses: list[dict[str, Any]] = []
-        for file_path in completed_files:
-            try:
-                analysis = shared_utils.download_json_from_gcs(file_path)
-                all_analyses.append(analysis)
-            except Exception as exc:
-                logger.error(f"Failed to read {file_path}: {exc}")
+        all_analyses = shared_utils.download_json_files_parallel(
+            completed_files, loader=shared_utils.download_json_from_gcs
+        )
 
         if not all_analyses:
             logger.error("No analyses found to consolidate")

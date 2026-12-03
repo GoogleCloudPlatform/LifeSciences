@@ -42,7 +42,7 @@ variable "vpc_name" {
 }
 
 variable "subnet_cidr" {
-  description = "CIDR block for the subnet"
+  description = "CIDR block for the subnet. Defaults to 10.0.0.0/24 for backwards compatibility on existing deployments; consider 10.0.0.0/22 for fresh high-concurrency installations (25 parallel analysis tasks plus viewer instances and Batch/Vertex VMs)."
   type        = string
   default     = "10.0.0.0/24"
 }
@@ -276,5 +276,87 @@ variable "af3_undeploy_after_setup" {
   description = "If true, immediately undeploys active GPU replicas after registering the AF3 model and endpoint so idle cost is $0.00/hr until the first prediction job runs"
   type        = bool
   default     = false
+}
+
+# ==============================================================================
+# Cloud Run VPC Egress, GCS Lifecycle, and Artifact Registry Retention
+# ==============================================================================
+variable "cloud_run_vpc_egress" {
+  description = "Direct VPC egress policy for Cloud Run services and jobs (foldrun-viewer and foldrun-analysis-job). Defaults to ALL_TRAFFIC to preserve VPC-SC / Private Google Access routing; set to PRIVATE_RANGES_ONLY on standard networks to send Google API traffic directly without Cloud NAT charges."
+  type        = string
+  default     = "ALL_TRAFFIC"
+  nullable    = false
+
+  validation {
+    condition     = contains(["ALL_TRAFFIC", "PRIVATE_RANGES_ONLY"], var.cloud_run_vpc_egress)
+    error_message = "cloud_run_vpc_egress must be one of ALL_TRAFFIC or PRIVATE_RANGES_ONLY."
+  }
+}
+
+variable "gcs_lock_retention_days" {
+  description = "Age in days after which transient AlphaFold 3 lock/probe objects under af3_predictions/.locks/ and af3_predictions/.iam_probe are automatically deleted. Set to 0 to disable deletion."
+  type        = number
+  default     = 7
+  nullable    = false
+
+  validation {
+    condition     = var.gcs_lock_retention_days >= 0 && floor(var.gcs_lock_retention_days) == var.gcs_lock_retention_days
+    error_message = "gcs_lock_retention_days must be a non-negative integer."
+  }
+}
+
+variable "gcs_nearline_age_days" {
+  description = "Age in days before objects under pipeline_runs/ and af3_predictions/ transition from STANDARD to NEARLINE storage. Set to 0 to disable NEARLINE transition."
+  type        = number
+  default     = 30
+  nullable    = false
+
+  validation {
+    condition     = var.gcs_nearline_age_days >= 0 && floor(var.gcs_nearline_age_days) == var.gcs_nearline_age_days
+    error_message = "gcs_nearline_age_days must be a non-negative integer."
+  }
+}
+
+variable "gcs_coldline_age_days" {
+  description = "Age in days before objects under pipeline_runs/ and af3_predictions/ transition from STANDARD/NEARLINE to COLDLINE storage. Must exceed gcs_nearline_age_days when both are > 0. Set to 0 to disable COLDLINE transition."
+  type        = number
+  default     = 90
+  nullable    = false
+
+  validation {
+    condition     = var.gcs_coldline_age_days >= 0 && floor(var.gcs_coldline_age_days) == var.gcs_coldline_age_days
+    error_message = "gcs_coldline_age_days must be a non-negative integer."
+  }
+}
+
+variable "ar_keep_image_versions" {
+  description = "Minimum number of newest Artifact Registry image versions retained per package by cleanup policies (protects rollback history). Set to 0 to omit the KEEP policy."
+  type        = number
+  default     = 3
+  nullable    = false
+
+  validation {
+    condition     = var.ar_keep_image_versions >= 0 && floor(var.ar_keep_image_versions) == var.ar_keep_image_versions
+    error_message = "ar_keep_image_versions must be a non-negative integer."
+  }
+}
+
+variable "ar_delete_untagged_age_days" {
+  description = "Age in days after which untagged (superseded) Artifact Registry container image digests are deleted automatically (tagged images such as :latest are never deleted). Set to 0 to disable untagged digest pruning."
+  type        = number
+  default     = 14
+  nullable    = false
+
+  validation {
+    condition     = var.ar_delete_untagged_age_days >= 0 && floor(var.ar_delete_untagged_age_days) == var.ar_delete_untagged_age_days
+    error_message = "ar_delete_untagged_age_days must be a non-negative integer."
+  }
+}
+
+variable "ar_cleanup_policy_dry_run" {
+  description = "When true, Artifact Registry cleanup policies log candidate deletions without actually removing images."
+  type        = bool
+  default     = false
+  nullable    = false
 }
 

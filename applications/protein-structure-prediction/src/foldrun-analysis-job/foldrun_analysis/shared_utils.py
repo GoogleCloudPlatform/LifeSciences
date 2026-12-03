@@ -14,13 +14,16 @@
 
 """Shared GCS, mathematical, and assessment utilities for FoldRun prediction analysis."""
 
+import concurrent.futures
 import json
 import logging
 import math
 import os
 import tempfile
+import threading
 import time
-from collections.abc import Callable
+import types
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import numpy as np
@@ -55,6 +58,9 @@ from foldrun_common import (
 )
 from foldrun_common import (
     decompress_zst_bytes as _common_decompress_zst_bytes,
+)
+from foldrun_common import (
+    ensure_storage_http_ready as _ensure_storage_http_ready,
 )
 from foldrun_common import (
     sanitize_json_floats as _common_sanitize_json_floats,
@@ -100,19 +106,45 @@ def decompress_zst_bytes(
     return _common_decompress_zst_bytes(raw_bytes, max_bytes=max_bytes)
 
 
+_storage_client_lock = threading.Lock()
+_storage_client: Any = None
+
+
+def get_storage_client() -> Any:
+    """Return a lazily initialized, process-wide shared ``storage.Client``."""
+    global _storage_client
+    client = _storage_client
+    if client is None:
+        with _storage_client_lock:
+            if _storage_client is None:
+                _storage_client = storage.Client()
+            client = _storage_client
+    return client
+
+
+def reset_storage_client() -> None:
+    """Reset the shared GCS client cache (used by tests and fork resets)."""
+    global _storage_client
+    with _storage_client_lock:
+        _storage_client = None
+
+
 def download_from_gcs(
     gcs_uri: str, local_path: str, expected_bucket: str | None = None
 ) -> None:
     """Download file from GCS."""
     bucket_name, blob_name = validate_gcs_uri_in_bucket(gcs_uri, expected_bucket)
 
-    storage_client = storage.Client()
+    storage_client = get_storage_client()
     bucket = storage_client.bucket(bucket_name)
     blob = bucket.blob(blob_name)
-    blob.reload()
     blob.download_to_filename(local_path)
 
-    size_mb = blob.size / 1024 / 1024 if blob.size else 0
+    size_mb = (
+        os.path.getsize(local_path) / (1024 * 1024)
+        if os.path.exists(local_path)
+        else 0.0
+    )
     logger.info(f"Downloaded {gcs_uri} ({size_mb:.2f} MB)")
 
 
@@ -125,7 +157,7 @@ def upload_to_gcs(
     """Upload file to GCS."""
     bucket_name, blob_name = validate_gcs_uri_in_bucket(gcs_uri, expected_bucket)
 
-    storage_client = storage.Client()
+    storage_client = get_storage_client()
     bucket = storage_client.bucket(bucket_name)
     blob = bucket.blob(blob_name)
     if content_type:
@@ -197,7 +229,7 @@ def download_json_from_gcs(
     """Download and parse JSON file from GCS (handling .json and .json.zst)."""
     bucket_name, blob_name = validate_gcs_uri_in_bucket(gcs_uri, expected_bucket)
 
-    storage_client = storage.Client()
+    storage_client = get_storage_client()
     bucket = storage_client.bucket(bucket_name)
     blob = bucket.blob(blob_name)
     if gcs_uri.endswith(".zst"):
@@ -209,10 +241,45 @@ def download_json_from_gcs(
     return _sanitize_data(parsed)
 
 
+def download_json_files_parallel(
+    gcs_uris: Sequence[str],
+    *,
+    loader: Callable[[str], dict[str, Any]] | None = None,
+    max_workers: int = 8,
+) -> list[dict[str, Any]]:
+    """Download multiple GCS JSON files concurrently, preserving order and skipping failures."""
+    uris = list(gcs_uris)
+    if not uris:
+        return []
+    fetch = loader or download_json_from_gcs
+
+    def _safe_load(uri: str) -> dict[str, Any] | None:
+        try:
+            return fetch(uri)
+        except Exception as exc:
+            logger.error(f"Failed to read {uri}: {exc}")
+            return None
+
+    if (
+        isinstance(fetch, types.FunctionType)
+        and fetch is download_json_from_gcs
+        and not _ensure_storage_http_ready(get_storage_client())
+    ):
+        return []
+
+    if len(uris) == 1:
+        result = _safe_load(uris[0])
+        return [result] if result is not None else []
+
+    workers = max(1, min(max_workers, len(uris)))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        return [item for item in pool.map(_safe_load, uris) if item is not None]
+
+
 def download_text_from_gcs(gcs_uri: str, expected_bucket: str | None = None) -> str:
     """Download text file from GCS (handling plain text and .zst)."""
     bucket_name, blob_name = validate_gcs_uri_in_bucket(gcs_uri, expected_bucket)
-    storage_client = storage.Client()
+    storage_client = get_storage_client()
     bucket = storage_client.bucket(bucket_name)
     blob = bucket.blob(blob_name)
     if gcs_uri.endswith(".zst"):
@@ -225,7 +292,7 @@ def download_image_from_gcs(gcs_uri: str, expected_bucket: str | None = None) ->
     """Download image bytes from GCS."""
     bucket_name, blob_name = validate_gcs_uri_in_bucket(gcs_uri, expected_bucket)
 
-    storage_client = storage.Client()
+    storage_client = get_storage_client()
     bucket = storage_client.bucket(bucket_name)
     blob = bucket.blob(blob_name)
     return blob.download_as_bytes()
@@ -866,7 +933,7 @@ def wait_for_sibling_tasks(
         return True
 
     waited = 0
-    storage_client = storage.Client()
+    storage_client = get_storage_client()
     bucket = storage_client.bucket(bucket_name)
 
     prefix_clean = prefix.removeprefix(f"gs://{bucket_name}/").lstrip("/")
@@ -1067,6 +1134,6 @@ def build_and_upload_run_archive(
         analysis_path=analysis_path,
         bucket_name=bucket_name,
         summary_data=summary_data,
-        storage_client=storage.Client(),
+        storage_client=get_storage_client(),
         upload_fn=upload_to_gcs,
     )

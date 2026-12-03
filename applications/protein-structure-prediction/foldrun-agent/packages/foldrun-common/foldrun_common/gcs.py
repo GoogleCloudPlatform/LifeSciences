@@ -20,10 +20,13 @@ import io
 import logging
 import math
 import re
-from collections.abc import Sequence
+import threading
+from collections.abc import Callable, Sequence
 from typing import Any
 
 logger = logging.getLogger(__name__)
+_UNSET = object()
+_storage_http_init_lock = threading.Lock()
 
 MAX_DECOMPRESSED_ZST_BYTES = 512 * 1024 * 1024  # 512 MB cap against compression bombs
 JOB_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+$")
@@ -182,3 +185,55 @@ def cleanup_stale_analysis_blobs(bucket: Any, analysis_prefix: str) -> int:
     except Exception as list_err:
         logger.warning(f"Could not list stale analysis blobs under {prefix}: {list_err}")
     return deleted
+
+
+def clear_failed_mtls_session(client: Any) -> None:
+    """Clear and close any partial plain-TLS session pinned before a GCS HTTP init failure."""
+    partial_http = getattr(client, "_http_internal", None)
+    if hasattr(client, "_http_internal"):
+        client._http_internal = None
+    close_fn = getattr(partial_http, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            pass
+
+
+def ensure_storage_http_ready(
+    client: Any,
+    *,
+    on_ready: Callable[[Any], None] | None = None,
+    raise_on_mtls_error: bool = False,
+) -> bool:
+    """Serialize cold ``google.cloud.storage.Client._http`` init and stay fail-closed.
+
+    ``google-cloud-core`` lazily assigns ``client._http_internal`` to a plain-TLS
+    ``AuthorizedSession`` before calling ``configure_mtls_channel()``. Warming
+    ``client._http`` under a lock prevents sibling worker threads from observing a
+    half-initialized plain-TLS session, and resetting ``_http_internal`` on any
+    initialization failure ensures subsequent requests stay fail-closed.
+    """
+    if client is None:
+        return True
+    try:
+        from google.auth.exceptions import MutualTLSChannelError
+    except ImportError:
+        MutualTLSChannelError = None  # type: ignore[assignment,misc]
+
+    with _storage_http_init_lock:
+        if getattr(client, "_http_internal", _UNSET) is not None:
+            return True
+        try:
+            storage_http = client._http
+        except BaseException as exc:
+            clear_failed_mtls_session(client)
+            if MutualTLSChannelError is not None and isinstance(exc, MutualTLSChannelError):
+                logger.warning(f"GCS mTLS channel initialization failed: {exc}")
+                if raise_on_mtls_error:
+                    raise
+                return False
+            raise
+        if on_ready is not None:
+            on_ready(storage_http)
+        return True

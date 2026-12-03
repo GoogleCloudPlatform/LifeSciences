@@ -26,4 +26,5 @@ from test_security import (  # noqa: F401
     TestFinding445JobIdValidation,
     TestGenerateSvgsDefusedXml,
     TestScientificIntegrityAndBfactors,
+    TestViewerDiscoveryAndCaching,
 )

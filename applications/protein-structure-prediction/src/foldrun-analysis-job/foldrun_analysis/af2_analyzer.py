@@ -16,17 +16,18 @@
 
 import json
 import logging
+import math
 import os
 import pickle
 import sys
 import tempfile
 import time
 from datetime import UTC, datetime
+from typing import Any
 
 import matplotlib
 import numpy as np
 from google import genai
-from google.cloud import storage
 from google.genai import types
 
 matplotlib.use("Agg")  # Use non-interactive backend for Cloud Run
@@ -36,9 +37,11 @@ from .shared_utils import (
     build_and_upload_run_archive,
     calculate_plddt_stats,
     download_from_gcs,
+    download_json_files_parallel,
     download_json_from_gcs,
     get_job_metadata,
     get_quality_assessment,
+    get_storage_client,
     plot_error_matrix,
     plot_plddt_distribution,
     upload_json_to_gcs,
@@ -365,7 +368,7 @@ def consolidate_results(
     if prefix.startswith("/"):
         prefix = prefix[1:]
 
-    storage_client = storage.Client()
+    storage_client = get_storage_client()
     bucket = storage_client.bucket(bucket_name)
 
     blobs = bucket.list_blobs(prefix=prefix)
@@ -377,13 +380,9 @@ def consolidate_results(
 
     logger.info(f"Found {len(completed_files)} analysis files to consolidate")
 
-    all_analyses = []
-    for file_path in completed_files:
-        try:
-            analysis = download_json_from_gcs(file_path)
-            all_analyses.append(analysis)
-        except Exception as e:
-            logger.error(f"Failed to read {file_path}: {e}")
+    all_analyses = download_json_files_parallel(
+        completed_files, loader=download_json_from_gcs
+    )
 
     if not all_analyses:
         logger.error("No analyses found to consolidate")
@@ -510,6 +509,52 @@ def consolidate_results(
     logger.info(f"✅ Consolidation complete! Summary written to {summary_uri}")
 
 
+def _extract_finite_float(value: Any) -> float | None:
+    """Convert a numeric or 0-D NumPy scalar to a finite Python float, else None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, np.ndarray):
+        if value.ndim != 0:
+            return None
+        value = value.item()
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    return numeric if math.isfinite(numeric) else None
+
+
+def _resolve_ranking_confidence(
+    raw_prediction: dict[str, Any],
+    configured_value: Any,
+    plddt_mean: float | None,
+) -> float | None:
+    """Resolve authoritative AF2 ranking_confidence from raw_prediction.pkl first.
+
+    Viewer-triggered GCS discovery writes placeholder ``0.0`` into ``task_config.json``,
+    while ``raw_prediction.pkl`` stores AlphaFold2's authoritative ``ranking_confidence``
+    (mean pLDDT for monomers, ``0.8 * ipTM + 0.2 * pTM`` for multimers).
+    """
+    from_pkl = _extract_finite_float(raw_prediction.get("ranking_confidence"))
+    if from_pkl is not None:
+        return from_pkl
+
+    from_cfg = _extract_finite_float(configured_value)
+    if from_cfg is not None and from_cfg > 0.0:
+        return from_cfg
+
+    iptm = _extract_finite_float(raw_prediction.get("iptm"))
+    ptm = _extract_finite_float(raw_prediction.get("ptm"))
+    if iptm is not None and ptm is not None:
+        return 0.8 * iptm + 0.2 * ptm
+
+    mean_val = _extract_finite_float(plddt_mean)
+    if mean_val is not None:
+        return mean_val
+
+    return from_cfg
+
+
 def run_task(
     task_index: int,
     task_count: int,
@@ -536,7 +581,7 @@ def run_task(
             prediction_index = pred.get("index", pred_idx)
             prediction_uri = pred["uri"]
             model_name = pred["model_name"]
-            ranking_confidence = pred["ranking_confidence"]
+            configured_ranking_confidence = pred.get("ranking_confidence")
             output_uri = pred["output_uri"]
 
             logger.info(
@@ -555,6 +600,11 @@ def run_task(
                 raw_prediction = load_raw_prediction(local_pickle)
                 plddt_stats = calculate_plddt_stats(raw_prediction["plddt"].tolist())
                 pae_stats = calculate_pae_stats(raw_prediction)
+                ranking_confidence = _resolve_ranking_confidence(
+                    raw_prediction,
+                    configured_ranking_confidence,
+                    plddt_stats.get("mean"),
+                )
 
                 quality = get_quality_assessment(plddt_stats["mean"])
 

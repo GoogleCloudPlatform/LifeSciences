@@ -309,3 +309,221 @@ class TestAnalyzeJobStaleBlobCleanup:
             with patch("foldrun_app.core.kfp_tools.storage.Client", return_value=mock_storage):
                 deleted = tool._cleanup_stale_analysis_blobs(f"gs://test-bucket/{prefix}")
             assert deleted == 5
+
+    def test_analyze_job_caps_task_count_at_25(self):
+        from foldrun_app.models.af2.config import Config
+        from foldrun_app.models.af2.tools.analyze_job import AF2JobAnalysisTool
+
+        tool = AF2JobAnalysisTool(tool_config={"name": "analyze_job_parallel"}, config=Config())
+        job = _make_job("af2-big", "af2-big", labels={"model_type": "alphafold2"})
+
+        mock_bucket = MagicMock()
+        mock_bucket.list_blobs.return_value = []
+        mock_bucket.blob.return_value.exists.return_value = False
+        mock_storage = MagicMock()
+        mock_storage.bucket.return_value = mock_bucket
+
+        mock_jobs_client = MagicMock()
+        mock_jobs_client.return_value.run_job.return_value.metadata.name = (
+            "projects/test-project/locations/us-central1/jobs/"
+            "foldrun-analysis-job/executions/exec-30"
+        )
+
+        predictions = [
+            {
+                "uri": f"gs://test-bucket/pipeline_runs/20260301_120000/predict/model_{i}/raw_prediction.pkl",
+                "model_name": f"model_{i}",
+                "ranking_confidence": 0.9,
+            }
+            for i in range(30)
+        ]
+
+        with (
+            patch("foldrun_app.core.kfp_tools.get_pipeline_job", return_value=job),
+            patch(
+                "foldrun_app.models.af2.tools.analyze_job.get_task_details",
+                return_value={"predictions": predictions},
+            ),
+            patch("foldrun_app.core.kfp_tools.storage.Client", return_value=mock_storage),
+            patch("foldrun_app.core.kfp_tools.run_v2.JobsClient", mock_jobs_client),
+        ):
+            res = tool.run({"job_id": "af2-big", "overwrite": True})
+
+        assert res["status"] == "started"
+        run_job_call = mock_jobs_client.return_value.run_job.call_args
+        req = run_job_call.kwargs["request"]
+        assert req.overrides.task_count == 25
+
+    def test_af3_stage4_caps_cloud_run_task_count_at_25(self):
+        from pathlib import Path
+
+        af3_pipeline = (
+            Path(__file__).resolve().parents[4] / "foldrun_app" / "models" / "af3" / "pipeline.py"
+        )
+        source = af3_pipeline.read_text(encoding="utf-8")
+        assert '"taskCount": max(1, min(len(predictions_cfg), 25)),' in source
+
+
+class TestListJobsParallelAnalysisChecks:
+    """Verify ListJobsTool checks analysis/summary.json in parallel and isolates per-job errors."""
+
+    def test_parallel_analysis_checks_preserve_order_and_handle_errors(self):
+        from foldrun_app.core.config import CoreConfig
+        from foldrun_app.core.tools.list_jobs import ListJobsTool
+
+        tool = ListJobsTool(tool_config={"name": "list_jobs"}, config=CoreConfig())
+        jobs = [
+            _make_job("job-0", "j0", {"model_type": "alphafold2"}),
+            _make_job("job-1", "j1", {"model_type": "openfold3"}),
+            _make_job("job-2", "j2", {"model_type": "boltz2"}),
+            _make_job("job-3", "j3", {"model_type": "esmfold2"}),
+        ]
+
+        def fake_status(job):
+            jid = job.name.split("/")[-1]
+            state = "PIPELINE_STATE_RUNNING" if jid == "job-1" else "PIPELINE_STATE_SUCCEEDED"
+            return {
+                "state": state,
+                "labels": job.labels,
+                "pipeline_spec": "spec",
+                "create_time": "2026-03-01T12:00:00Z",
+                "start_time": "2026-03-01T12:01:00Z",
+                "duration_seconds": 60.0,
+            }
+
+        checked: list[str] = []
+
+        def fake_check(job) -> bool:
+            jid = job.name.split("/")[-1]
+            checked.append(jid)
+            if jid == "job-0":
+                return True
+            if jid == "job-2":
+                raise RuntimeError("transient check failure")
+            return False
+
+        with (
+            patch(
+                "foldrun_app.core.tools.list_jobs.list_pipeline_jobs",
+                return_value=jobs,
+            ),
+            patch(
+                "foldrun_app.core.tools.list_jobs.get_job_status",
+                side_effect=fake_status,
+            ),
+            patch.object(tool, "_check_analysis_exists_for_job", side_effect=fake_check),
+        ):
+            res = tool.run({"check_analysis": True})
+
+        assert [j["job_id"] for j in res["jobs"]] == ["job-0", "job-1", "job-2", "job-3"]
+        assert set(checked) == {"job-0", "job-2", "job-3"}
+        by_id = {j["job_id"]: j for j in res["jobs"]}
+        assert by_id["job-0"]["has_analysis"] is True
+        assert by_id["job-1"]["has_analysis"] is False
+        assert by_id["job-2"]["has_analysis"] is False
+        assert by_id["job-3"]["has_analysis"] is False
+
+    def test_parallel_checks_warm_cold_storage_http_and_fail_closed_on_mtls_error(self):
+        import google.auth.exceptions
+
+        from foldrun_app.core.config import CoreConfig
+        from foldrun_app.core.tools.list_jobs import ListJobsTool
+
+        tool = ListJobsTool(tool_config={"name": "list_jobs"}, config=CoreConfig())
+        jobs = [
+            _make_job("job-0", "j0", {"model_type": "alphafold2"}),
+            _make_job("job-1", "j1", {"model_type": "openfold3"}),
+        ]
+
+        def fake_status(job):
+            return {
+                "state": "PIPELINE_STATE_SUCCEEDED",
+                "labels": job.labels,
+                "pipeline_spec": "spec",
+                "create_time": "2026-03-01T12:00:00Z",
+                "start_time": "2026-03-01T12:01:00Z",
+                "duration_seconds": 60.0,
+            }
+
+        # Warm path: cold _http_internal=None initializes once BEFORE spawning worker checks
+        warm_calls = 0
+
+        class _ColdStorageClient:
+            def __init__(self):
+                self._http_internal = None
+
+            @property
+            def _http(self):
+                nonlocal warm_calls
+                if self._http_internal is None:
+                    warm_calls += 1
+                    self._http_internal = object()
+                return self._http_internal
+
+        warm_client = _ColdStorageClient()
+        saw_warm: list[bool] = []
+        tool.storage_client = warm_client
+        with (
+            patch(
+                "foldrun_app.core.tools.list_jobs.list_pipeline_jobs",
+                return_value=jobs,
+            ),
+            patch(
+                "foldrun_app.core.tools.list_jobs.get_job_status",
+                side_effect=fake_status,
+            ),
+            patch.object(
+                tool,
+                "_check_analysis_exists_for_job",
+                side_effect=lambda _j: (
+                    saw_warm.append(warm_client._http_internal is not None) or True
+                ),
+            ),
+        ):
+            res = tool.run({"check_analysis": True})
+
+        assert warm_calls == 1
+        assert saw_warm == [True, True]
+        assert all(j["has_analysis"] is True for j in res["jobs"])
+
+        # Error path: MutualTLSChannelError leaves _http_internal=None, closes partial session, skips pool
+        closed: list[bool] = []
+
+        class _PartialSession:
+            def close(self):
+                closed.append(True)
+
+        class _BrokenMtlsClient:
+            def __init__(self):
+                self._http_internal = None
+                self.bucket_called = False
+
+            @property
+            def _http(self):
+                if self._http_internal is None:
+                    self._http_internal = _PartialSession()
+                    raise google.auth.exceptions.MutualTLSChannelError("missing cert agent")
+                return self._http_internal
+
+            def bucket(self, _name):
+                self.bucket_called = True
+                raise AssertionError("bucket() must not be called when mTLS init fails")
+
+        broken_client = _BrokenMtlsClient()
+        tool.storage_client = broken_client
+        with (
+            patch(
+                "foldrun_app.core.tools.list_jobs.list_pipeline_jobs",
+                return_value=jobs,
+            ),
+            patch(
+                "foldrun_app.core.tools.list_jobs.get_job_status",
+                side_effect=fake_status,
+            ),
+        ):
+            res_broken = tool.run({"check_analysis": True})
+
+        assert broken_client._http_internal is None
+        assert closed == [True]
+        assert broken_client.bucket_called is False
+        assert all(j["has_analysis"] is False for j in res_broken["jobs"])

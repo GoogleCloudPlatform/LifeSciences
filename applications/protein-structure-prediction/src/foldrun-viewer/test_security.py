@@ -723,5 +723,618 @@ class TestCustomSlugResolutionAndAnalyzeRouting(unittest.TestCase):
         )
 
 
+class TestViewerDiscoveryAndCaching(unittest.TestCase):
+    """Tests for O(page) analysis discovery, AF3 match_glob listing, pooled sessions, and Cache-Control."""
+
+    def setUp(self):
+        self.client = viewer_app.app.test_client()
+        viewer_app._reset_authed_session_cache()
+
+    def tearDown(self):
+        viewer_app._reset_authed_session_cache()
+
+    def test_list_jobs_uses_parallel_exists_checks_and_af3_match_glob(self):
+        """GET /api/jobs must not scan pipeline_runs/ and must filter af3_predictions/ via match_glob."""
+        mock_authed = MagicMock()
+        primary_resp = MagicMock()
+        primary_resp.raise_for_status.return_value = None
+        primary_resp.json.return_value = {
+            "pipelineJobs": [
+                {
+                    "name": "projects/p/locations/r/pipelineJobs/af2-analyzed",
+                    "displayName": "af2-analyzed",
+                    "labels": {"model_type": "alphafold2"},
+                    "state": "PIPELINE_STATE_SUCCEEDED",
+                    "createTime": "2026-11-20T12:00:00Z",
+                    "runtimeConfig": {
+                        "gcsOutputDirectory": "gs://allowed-foldrun-bucket/pipeline_runs/20261120_120000"
+                    },
+                },
+                {
+                    "name": "projects/p/locations/r/pipelineJobs/of3-running",
+                    "displayName": "of3-running",
+                    "labels": {"model_type": "openfold3"},
+                    "state": "PIPELINE_STATE_SUCCEEDED",
+                    "createTime": "2026-11-20T11:00:00Z",
+                    "runtimeConfig": {
+                        "gcsOutputDirectory": "gs://allowed-foldrun-bucket/pipeline_runs/custom-of3-slug/"
+                    },
+                },
+                {
+                    "name": "projects/p/locations/r/pipelineJobs/boltz-foreign",
+                    "displayName": "boltz-foreign",
+                    "labels": {"model_type": "boltz2"},
+                    "state": "PIPELINE_STATE_SUCCEEDED",
+                    "createTime": "2026-11-20T10:00:00Z",
+                    "runtimeConfig": {
+                        "gcsOutputDirectory": "gs://foreign-bucket/pipeline_runs/evil"
+                    },
+                },
+            ],
+            "nextPageToken": "page-2-token",
+        }
+        legacy_resp = MagicMock()
+        legacy_resp.ok = True
+        legacy_resp.json.return_value = {"pipelineJobs": []}
+        mock_authed.get.side_effect = [primary_resp, legacy_resp]
+
+        existing_paths = {
+            "pipeline_runs/20261120_120000/analysis/summary.json",
+            "pipeline_runs/custom-of3-slug/analysis/analysis_metadata.json",
+        }
+        probed_paths: list[str] = []
+
+        def _fake_blob(path: str):
+            probed_paths.append(path)
+            b = MagicMock()
+            b.exists.return_value = path in existing_paths
+            return b
+
+        af3_blob = MagicMock()
+        af3_blob.name = "af3_predictions/af3_standalone_1/analysis/summary.json"
+        af3_blob.time_created = None
+
+        mock_bucket = MagicMock()
+        mock_bucket.blob.side_effect = _fake_blob
+        mock_bucket.list_blobs.return_value = [af3_blob]
+
+        with (
+            patch.object(viewer_app, "_get_authed_session", return_value=mock_authed),
+            patch.object(viewer_app.storage_client, "bucket", return_value=mock_bucket),
+        ):
+            resp = self.client.get("/api/jobs")
+
+        self.assertEqual(resp.status_code, 200)
+        payload = resp.get_json()
+        self.assertEqual(payload["next_page_token"], "page-2-token")
+        by_id = {j["job_id"]: j for j in payload["jobs"]}
+
+        self.assertTrue(by_id["af2-analyzed"]["has_analysis"])
+        self.assertFalse(by_id["af2-analyzed"]["analysis_running"])
+        self.assertFalse(by_id["of3-running"]["has_analysis"])
+        self.assertTrue(by_id["of3-running"]["analysis_running"])
+        # Foreign bucket is ignored without probing GCS
+        self.assertFalse(by_id["boltz-foreign"]["has_analysis"])
+        self.assertFalse(by_id["boltz-foreign"]["analysis_running"])
+        self.assertNotIn("pipeline_runs/evil/analysis/summary.json", probed_paths)
+        # Analyzed AF2 job short-circuits after summary.json exists() check
+        self.assertNotIn(
+            "pipeline_runs/20261120_120000/analysis/analysis_metadata.json",
+            probed_paths,
+        )
+        # No internal temporary keys leaked in JSON response
+        for job in payload["jobs"]:
+            self.assertNotIn("_gcs_output_dir", job)
+            self.assertNotIn("_gcs_ts", job)
+        # Standalone AF3 job included via server-side match_glob
+        self.assertTrue(by_id["af3_standalone_1"]["has_analysis"])
+        mock_bucket.list_blobs.assert_called_once_with(
+            prefix="af3_predictions/",
+            match_glob="af3_predictions/*/analysis/{summary,analysis_metadata}.json",
+        )
+
+    def test_list_jobs_paginated_checks_af3_dir_directly_without_listing(self):
+        """Subsequent pages must skip bucket.list_blobs while resolving AF3 KFP jobs directly."""
+        mock_authed = MagicMock()
+        page_resp = MagicMock()
+        page_resp.raise_for_status.return_value = None
+        page_resp.json.return_value = {
+            "pipelineJobs": [
+                {
+                    "name": "projects/p/locations/r/pipelineJobs/af3-kfp-2",
+                    "displayName": "af3_target_page2",
+                    "labels": {"model_type": "alphafold3"},
+                    "state": "PIPELINE_STATE_SUCCEEDED",
+                    "createTime": "2026-11-18T08:00:00Z",
+                    "runtimeConfig": {
+                        "gcsOutputDirectory": "gs://allowed-foldrun-bucket/pipeline_runs/af3_p2"
+                    },
+                }
+            ]
+        }
+        mock_authed.get.return_value = page_resp
+
+        existing = {"af3_predictions/af3_target_page2/analysis/summary.json"}
+        mock_bucket = MagicMock()
+        mock_bucket.blob.side_effect = lambda p: MagicMock(
+            exists=MagicMock(return_value=p in existing)
+        )
+
+        with (
+            patch.object(viewer_app, "_get_authed_session", return_value=mock_authed),
+            patch.object(viewer_app.storage_client, "bucket", return_value=mock_bucket),
+        ):
+            resp = self.client.get("/api/jobs?page_token=tok2")
+
+        self.assertEqual(resp.status_code, 200)
+        jobs = resp.get_json()["jobs"]
+        self.assertEqual(len(jobs), 1)
+        self.assertTrue(jobs[0]["has_analysis"])
+        self.assertFalse(jobs[0]["analysis_running"])
+        mock_bucket.list_blobs.assert_not_called()
+
+    def test_get_authed_session_is_cached_per_thread(self):
+        """_get_authed_session must reuse one session per thread without calling google.auth.default."""
+        import threading
+
+        created: list[object] = []
+
+        def _make_session(_creds):
+            obj = MagicMock()
+            created.append(obj)
+            return obj
+
+        with (
+            patch(
+                "google.auth.transport.requests.AuthorizedSession",
+                side_effect=_make_session,
+            ),
+            patch("google.auth.default") as mock_auth_default,
+        ):
+            s1 = viewer_app._get_authed_session()
+            s2 = viewer_app._get_authed_session()
+            self.assertIs(s1, s2)
+
+            other_thread_sessions: list[object] = []
+
+            def _worker():
+                other_thread_sessions.append(viewer_app._get_authed_session())
+
+            t = threading.Thread(target=_worker)
+            t.start()
+            t.join()
+
+        self.assertEqual(len(created), 2)
+        self.assertIsNot(s1, other_thread_sessions[0])
+        mock_auth_default.assert_not_called()
+
+    def test_list_jobs_paginated_skips_non_succeeded_af3_shared_dir(self):
+        """Non-SUCCEEDED jobs sharing an AF3 display_name must not inherit stale analysis state."""
+        mock_authed = MagicMock()
+        page_resp = MagicMock()
+        page_resp.raise_for_status.return_value = None
+        page_resp.json.return_value = {
+            "pipelineJobs": [
+                {
+                    "name": "projects/p/locations/r/pipelineJobs/af3-failed-retry",
+                    "displayName": "af3_shared_target",
+                    "labels": {"model_type": "alphafold3"},
+                    "state": "PIPELINE_STATE_FAILED",
+                    "createTime": "2026-11-17T08:00:00Z",
+                    "runtimeConfig": {
+                        "gcsOutputDirectory": "gs://allowed-foldrun-bucket/pipeline_runs/af3_failed"
+                    },
+                },
+                {
+                    "name": "projects/p/locations/r/pipelineJobs/af3-cancelled-retry",
+                    "displayName": "af3_shared_target",
+                    "labels": {"model_type": "alphafold3"},
+                    "state": "PIPELINE_STATE_CANCELLED",
+                    "createTime": "2026-11-17T09:00:00Z",
+                    "runtimeConfig": {
+                        "gcsOutputDirectory": "gs://allowed-foldrun-bucket/pipeline_runs/af3_cancelled"
+                    },
+                },
+                {
+                    "name": "projects/p/locations/r/pipelineJobs/af3-running-stage4",
+                    "displayName": "af3_shared_target",
+                    "labels": {"model_type": "alphafold3"},
+                    "state": "PIPELINE_STATE_RUNNING",
+                    "createTime": "2026-11-18T08:00:00Z",
+                    "runtimeConfig": {
+                        "gcsOutputDirectory": "gs://allowed-foldrun-bucket/pipeline_runs/af3_running"
+                    },
+                },
+            ]
+        }
+        mock_authed.get.return_value = page_resp
+
+        existing = {
+            "af3_predictions/af3_shared_target/analysis/summary.json",
+            "pipeline_runs/af3_failed/analysis/task_config.json",
+            "pipeline_runs/af3_running/analysis/task_config.json",
+        }
+        probed_paths: list[str] = []
+
+        def _fake_blob(path: str):
+            probed_paths.append(path)
+            return MagicMock(exists=MagicMock(return_value=path in existing))
+
+        mock_bucket = MagicMock()
+        mock_bucket.blob.side_effect = _fake_blob
+
+        with (
+            patch.object(viewer_app, "_get_authed_session", return_value=mock_authed),
+            patch.object(viewer_app.storage_client, "bucket", return_value=mock_bucket),
+        ):
+            resp = self.client.get("/api/jobs?page_token=tok2")
+
+        self.assertEqual(resp.status_code, 200)
+        by_id = {j["job_id"]: j for j in resp.get_json()["jobs"]}
+        self.assertFalse(by_id["af3-failed-retry"]["has_analysis"])
+        self.assertFalse(by_id["af3-failed-retry"]["analysis_running"])
+        self.assertFalse(by_id["af3-cancelled-retry"]["has_analysis"])
+        self.assertFalse(by_id["af3-cancelled-retry"]["analysis_running"])
+        # Running pipeline reports its own run dir's in-progress analysis, never the shared AF3 summary
+        self.assertFalse(by_id["af3-running-stage4"]["has_analysis"])
+        self.assertTrue(by_id["af3-running-stage4"]["analysis_running"])
+        # Zero probes against failed/cancelled dirs or the shared AF3 dir
+        self.assertFalse(any("af3_failed" in p for p in probed_paths))
+        self.assertFalse(any("af3_cancelled" in p for p in probed_paths))
+        self.assertFalse(any("af3_predictions/" in p for p in probed_paths))
+
+    def test_tune_storage_http_pool_preserves_mtls_and_swallows_channel_errors(self):
+        """Pool tuning must fail closed on MutualTLSChannelError and keep mTLS untouched."""
+        import google.auth.exceptions
+        import requests
+        from requests.adapters import HTTPAdapter
+
+        # Mirror google-cloud-core's Client._http: populates _http_internal BEFORE
+        # configure_mtls_channel() raises MutualTLSChannelError.
+        closed_sessions: list[bool] = []
+
+        class _TrackedSession(requests.Session):
+            def close(self):
+                closed_sessions.append(True)
+                super().close()
+
+        class _BrokenClient:
+            def __init__(self):
+                self._http_internal = None
+
+            @property
+            def _http(self):
+                if self._http_internal is None:
+                    self._http_internal = _TrackedSession()
+                    raise google.auth.exceptions.MutualTLSChannelError(
+                        "missing apihelper"
+                    )
+                return self._http_internal
+
+        broken = _BrokenClient()
+        viewer_app._tune_storage_http_pool(broken)
+        # Must reset _http_internal and close the partial plain-TLS session so the
+        # next real GCS request still fails closed with MutualTLSChannelError.
+        self.assertIsNone(broken._http_internal)
+        self.assertEqual(len(closed_sessions), 1)
+        with self.assertRaises(google.auth.exceptions.MutualTLSChannelError):
+            _ = broken._http
+        if broken._http_internal is not None:
+            broken._http_internal.close()
+
+        # Plain session gets resized adapter preserving max_retries / pool_block
+        plain_session = requests.Session()
+        orig_adapter = HTTPAdapter(
+            pool_connections=10, pool_maxsize=10, max_retries=3, pool_block=True
+        )
+        orig_close = MagicMock(side_effect=orig_adapter.close)
+        orig_adapter.close = orig_close  # type: ignore[method-assign]
+        plain_session.adapters["https://"] = orig_adapter
+        plain_client = MagicMock(_http=plain_session)
+        viewer_app._tune_storage_http_pool(plain_client)
+        orig_close.assert_called_once()
+        new_adapter = plain_session.adapters["https://"]
+        self.assertEqual(new_adapter._pool_connections, 16)
+        self.assertEqual(new_adapter._pool_maxsize, 32)
+        self.assertEqual(new_adapter.max_retries.total, 3)
+        self.assertTrue(new_adapter._pool_block)
+        plain_session.close()
+
+        # Active mTLS session leaves existing adapter intact without re-invoking cert auth
+        mtls_session = requests.Session()
+        mtls_orig = MagicMock()
+        mtls_session.adapters["https://"] = mtls_orig
+        mtls_session.is_mtls = True  # type: ignore[attr-defined]
+        mtls_session.configure_mtls_channel = MagicMock()  # type: ignore[attr-defined]
+        viewer_app._tune_storage_http_pool(MagicMock(_http=mtls_session))
+        self.assertIs(mtls_session.adapters["https://"], mtls_orig)
+        mtls_orig.close.assert_not_called()
+        mtls_session.configure_mtls_channel.assert_not_called()
+
+    def test_artifact_routes_emit_private_cache_control(self):
+        """Immutable structures cache for 1h; mutable plots use no-cache + ETag/304."""
+        mock_bucket = MagicMock()
+        pdb_blob = MagicMock()
+        pdb_blob.download_as_bytes.return_value = b"ATOM      1  N   MET A   1       1.0   2.0   3.0  1.00 90.00           N\n"
+        mock_bucket.blob.return_value = pdb_blob
+
+        with patch.object(
+            viewer_app.storage_client, "bucket", return_value=mock_bucket
+        ):
+            pdb_resp = self.client.get(
+                "/api/pdb?uri=gs://allowed-foldrun-bucket/pipeline_runs/run1/model.pdb"
+            )
+            cif_resp = self.client.get(
+                "/api/cif?uri=gs://allowed-foldrun-bucket/pipeline_runs/run1/model.cif"
+            )
+            img_blob = MagicMock()
+            img_blob.download_as_bytes.return_value = b"\x89PNG\r\n\x1a\nv1"
+            mock_bucket.blob.return_value = img_blob
+            img_url = "/api/image?uri=gs://allowed-foldrun-bucket/pipeline_runs/run1/analysis/plot.png"
+            img_resp = self.client.get(img_url)
+            etag = img_resp.headers.get("ETag")
+            img_304_strong = self.client.get(img_url, headers={"If-None-Match": etag})
+            img_304_weak = self.client.get(
+                img_url, headers={"If-None-Match": f"W/{etag}"}
+            )
+            img_304_star = self.client.get(img_url, headers={"If-None-Match": "*"})
+            # Re-analysis overwrites PNG bytes -> must return 200 with a new ETag
+            img_blob.download_as_bytes.return_value = b"\x89PNG\r\n\x1a\nv2"
+            img_updated = self.client.get(img_url, headers={"If-None-Match": etag})
+
+        for r in (pdb_resp, cif_resp):
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.headers.get("Cache-Control"), "private, max-age=3600")
+        self.assertEqual(img_resp.status_code, 200)
+        self.assertEqual(img_resp.headers.get("Cache-Control"), "private, no-cache")
+        self.assertIsNotNone(etag)
+        assert etag is not None
+        self.assertTrue(etag.startswith('"') and etag.endswith('"'))
+        for r304 in (img_304_strong, img_304_weak, img_304_star):
+            self.assertEqual(r304.status_code, 304)
+            self.assertEqual(r304.data, b"")
+            self.assertEqual(r304.headers.get("ETag"), etag)
+            self.assertEqual(r304.headers.get("Cache-Control"), "private, no-cache")
+        self.assertEqual(img_updated.status_code, 200)
+        self.assertEqual(img_updated.data, b"\x89PNG\r\n\x1a\nv2")
+        self.assertNotEqual(img_updated.headers.get("ETag"), etag)
+
+        # Uppercase .JPG must resolve to image/jpeg content-type
+        with patch.object(
+            viewer_app.storage_client, "bucket", return_value=mock_bucket
+        ):
+            jpg_resp = self.client.get(
+                "/api/image?uri=gs://allowed-foldrun-bucket/pipeline_runs/run1/analysis/PLOT.JPG"
+            )
+        self.assertEqual(jpg_resp.status_code, 200)
+        self.assertEqual(jpg_resp.content_type, "image/jpeg")
+
+    def test_list_jobs_stays_fail_closed_when_mtls_remains_broken(self):
+        """After a startup MutualTLSChannelError, GET /api/jobs must not pin a plain-TLS session."""
+        import google.auth.exceptions
+        import requests
+
+        closed_count = 0
+
+        class _TrackedSession(requests.Session):
+            def close(self):
+                nonlocal closed_count
+                closed_count += 1
+                super().close()
+
+        class _BrokenStorageClient:
+            def __init__(self):
+                self._http_internal = None
+                self.bucket_calls = 0
+
+            @property
+            def _http(self):
+                if self._http_internal is None:
+                    self._http_internal = _TrackedSession()
+                    raise google.auth.exceptions.MutualTLSChannelError(
+                        "cert agent down"
+                    )
+                return self._http_internal
+
+            def bucket(self, _name):
+                self.bucket_calls += 1
+                raise AssertionError("bucket() should be skipped while mTLS fails")
+
+        broken_client = _BrokenStorageClient()
+        mock_authed = MagicMock()
+        primary_resp = MagicMock()
+        primary_resp.raise_for_status.return_value = None
+        primary_resp.json.return_value = {
+            "pipelineJobs": [
+                {
+                    "name": "projects/p/locations/r/pipelineJobs/af2-cold-1",
+                    "displayName": "af2-cold-1",
+                    "labels": {"model_type": "alphafold2"},
+                    "state": "PIPELINE_STATE_SUCCEEDED",
+                    "createTime": "2026-11-20T12:00:00Z",
+                    "runtimeConfig": {
+                        "gcsOutputDirectory": "gs://allowed-foldrun-bucket/pipeline_runs/20261120_120000"
+                    },
+                },
+                {
+                    "name": "projects/p/locations/r/pipelineJobs/af2-cold-2",
+                    "displayName": "af2-cold-2",
+                    "labels": {"model_type": "alphafold2"},
+                    "state": "PIPELINE_STATE_SUCCEEDED",
+                    "createTime": "2026-11-20T11:00:00Z",
+                    "runtimeConfig": {
+                        "gcsOutputDirectory": "gs://allowed-foldrun-bucket/pipeline_runs/20261120_110000"
+                    },
+                },
+            ]
+        }
+        legacy_resp = MagicMock()
+        legacy_resp.ok = True
+        legacy_resp.json.return_value = {"pipelineJobs": []}
+        mock_authed.get.side_effect = [primary_resp, legacy_resp]
+
+        with (
+            patch.object(viewer_app, "storage_client", broken_client),
+            patch.object(viewer_app, "_get_authed_session", return_value=mock_authed),
+        ):
+            resp = self.client.get("/api/jobs")
+
+        self.assertEqual(resp.status_code, 200)
+        jobs = resp.get_json()["jobs"]
+        self.assertEqual(len(jobs), 2)
+        self.assertTrue(
+            all(not j["has_analysis"] and not j["analysis_running"] for j in jobs)
+        )
+        # Both _check_analysis_states_parallel and the af3_predictions fallback stay fail-closed
+        self.assertIsNone(broken_client._http_internal)
+        self.assertEqual(broken_client.bucket_calls, 0)
+        self.assertEqual(closed_count, 2)
+
+    def test_data_routes_fail_closed_without_poisoning_subsequent_list_jobs(self):
+        """A failing GET /api/image must not pin plain TLS for subsequent /api/jobs calls."""
+        import google.auth.exceptions
+        import requests
+
+        closed_count = 0
+
+        class _TrackedSession(requests.Session):
+            def close(self):
+                nonlocal closed_count
+                closed_count += 1
+                super().close()
+
+        class _BrokenStorageClient:
+            def __init__(self):
+                self._http_internal = None
+                self.bucket_calls = 0
+
+            @property
+            def _http(self):
+                if self._http_internal is None:
+                    self._http_internal = _TrackedSession()
+                    raise google.auth.exceptions.MutualTLSChannelError(
+                        "cert agent down"
+                    )
+                return self._http_internal
+
+            def bucket(self, _name):
+                self.bucket_calls += 1
+                raise AssertionError("bucket() must not be called while mTLS fails")
+
+        broken_client = _BrokenStorageClient()
+        mock_authed = MagicMock()
+        primary_resp = MagicMock()
+        primary_resp.raise_for_status.return_value = None
+        primary_resp.json.return_value = {"pipelineJobs": []}
+        legacy_resp = MagicMock()
+        legacy_resp.ok = True
+        legacy_resp.json.return_value = {"pipelineJobs": []}
+        mock_authed.get.side_effect = [primary_resp, legacy_resp]
+
+        with (
+            patch.object(viewer_app, "storage_client", broken_client),
+            patch.object(viewer_app, "_get_authed_session", return_value=mock_authed),
+        ):
+            img_resp = self.client.get(
+                "/api/image?uri=gs://allowed-foldrun-bucket/pipeline_runs/run1/analysis/plot.png"
+            )
+            self.assertEqual(img_resp.status_code, 500)
+            self.assertIsNone(broken_client._http_internal)
+
+            jobs_resp = self.client.get("/api/jobs")
+            self.assertEqual(jobs_resp.status_code, 200)
+            self.assertIsNone(broken_client._http_internal)
+
+        self.assertEqual(broken_client.bucket_calls, 0)
+        self.assertEqual(closed_count, 2)
+
+    def test_trigger_analysis_af2_extracts_model_names_and_ranking_confidences(self):
+        """POST /api/analyze for AF2 extracts model_name & ranking_confidence from PipelineJob taskDetails."""
+        mock_authed = MagicMock()
+        pj_resp = MagicMock()
+        pj_resp.status_code = 200
+        pj_resp.raise_for_status.return_value = None
+        pj_resp.json.return_value = {
+            "name": "projects/test-project/locations/us-central1/pipelineJobs/af2-job-1",
+            "displayName": "crambin-run",
+            "labels": {"model_type": "alphafold2", "managed_by": "foldrun"},
+            "runtimeConfig": {
+                "gcsOutputDirectory": "gs://allowed-foldrun-bucket/pipeline_runs/af2-run-01"
+            },
+            "jobDetail": {
+                "taskDetails": [
+                    {
+                        "taskName": "predict",
+                        "execution": {"metadata": {"input:model_name": "model_1"}},
+                        "outputs": {
+                            "raw_prediction": {
+                                "artifacts": [
+                                    {
+                                        "uri": "gs://allowed-foldrun-bucket/pipeline_runs/af2-run-01/predict_1/raw_prediction.pkl",
+                                        "metadata": {"ranking_confidence": 88.5},
+                                    }
+                                ]
+                            }
+                        },
+                    },
+                    {
+                        "taskName": "predict",
+                        "execution": {"metadata": {"input:model_name": "model_3"}},
+                        "outputs": {
+                            "raw_prediction": {
+                                "artifacts": [
+                                    {
+                                        "uri": "gs://allowed-foldrun-bucket/pipeline_runs/af2-run-01/predict_3/raw_prediction.pkl",
+                                        "metadata": {"ranking_confidence": 92.4},
+                                    }
+                                ]
+                            }
+                        },
+                    },
+                    {
+                        # Cross-bucket URI must be rejected
+                        "taskName": "predict",
+                        "execution": {"metadata": {"input:model_name": "evil_model"}},
+                        "outputs": {
+                            "raw_prediction": {
+                                "artifacts": [
+                                    {
+                                        "uri": "gs://evil-bucket/pipeline_runs/af2-run-01/raw_prediction.pkl",
+                                        "metadata": {"ranking_confidence": 99.9},
+                                    }
+                                ]
+                            }
+                        },
+                    },
+                ]
+            },
+        }
+        cr_resp = MagicMock()
+        cr_resp.raise_for_status.return_value = None
+        mock_authed.get.return_value = pj_resp
+        mock_authed.post.return_value = cr_resp
+
+        mock_bucket = MagicMock()
+        mock_bucket.list_blobs.return_value = []
+        tc_blob_mock = MagicMock()
+        mock_bucket.blob.return_value = tc_blob_mock
+
+        with (
+            patch.object(viewer_app, "_get_authed_session", return_value=mock_authed),
+            patch.object(viewer_app.storage_client, "bucket", return_value=mock_bucket),
+        ):
+            resp = self.client.post(
+                "/api/analyze", json={"job_id": "af2-job-1", "model_type": "alphafold2"}
+            )
+
+        self.assertEqual(resp.status_code, 200)
+        uploaded_json = json.loads(
+            tc_blob_mock.upload_from_string.call_args_list[0].args[0]
+        )
+        preds = uploaded_json["predictions"]
+        self.assertEqual([p["model_name"] for p in preds], ["model_3", "model_1"])
+        self.assertEqual([p["ranking_confidence"] for p in preds], [92.4, 88.5])
+
+
 if __name__ == "__main__":
     unittest.main()

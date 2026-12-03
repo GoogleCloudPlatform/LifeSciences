@@ -71,6 +71,9 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["foldrun_common"]
 
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = "foldrun_common/**/*.py" }]
+
 [[tool.uv.index]]
 url = "https://pypi.org/simple"
 default = true

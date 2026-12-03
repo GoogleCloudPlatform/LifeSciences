@@ -17,10 +17,14 @@ FoldRun Structure Viewer
 Cloud Run web application for viewing AlphaFold2, AlphaFold 3, OpenFold3, and Boltz-2 predictions
 """
 
+import concurrent.futures
+import hashlib
 import json
 import logging
+import math
 import os
 import re
+import threading
 import urllib.parse
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -28,6 +32,8 @@ from typing import Any
 import google.auth
 import google.auth.exceptions
 import google.auth.transport.requests
+import requests
+import requests.adapters
 from flask import (
     Flask,
     Response,
@@ -40,18 +46,21 @@ from flask import (
 )
 from google.auth.compute_engine import credentials as compute_engine_credentials
 from google.cloud import storage
+from requests.adapters import HTTPAdapter
 
 from foldrun_common import (
     JOB_ID_PATTERN,
     MAX_DECOMPRESSED_ZST_BYTES,
     AnalysisMetadata,
     build_analysis_task_config,
+    clear_failed_mtls_session,
     discover_af2_predictions_in_gcs,
     discover_af3_predictions,
     discover_boltz2_predictions,
     discover_esmfold2_predictions,
     discover_of3_predictions,
     ensure_run_archive_in_gcs,
+    ensure_storage_http_ready,
     resolve_boltz2_query_yaml_uri,
     resolve_esmfold2_query_json_uri,
     validate_gcs_uri,
@@ -103,7 +112,95 @@ _creds, _ = google.auth.default(
     scopes=["https://www.googleapis.com/auth/cloud-platform"],
     quota_project_id=_quota_project,
 )
+ARTIFACT_CACHE_CONTROL = "private, max-age=3600"
+IMAGE_CACHE_CONTROL = "private, no-cache"
+_MAX_STATUS_CHECK_WORKERS = 10
+_AF3_ANALYSIS_MATCH_GLOB = "af3_predictions/*/analysis/{summary,analysis_metadata}.json"
+_authed_session_local = threading.local()
+
+
+def _configure_https_pool(
+    session: Any,
+    *,
+    pool_connections: int,
+    pool_maxsize: int,
+) -> None:
+    """Resize a plain-TLS ``requests.Session`` HTTPS pool without altering mTLS."""
+    if not isinstance(session, requests.Session):
+        return
+    if getattr(session, "is_mtls", False):
+        logger.debug("Leaving active mTLS HTTPS adapter unchanged")
+        return
+    old_adapter = session.adapters.get("https://")
+    adapter_kwargs: dict[str, Any] = {
+        "pool_connections": pool_connections,
+        "pool_maxsize": pool_maxsize,
+    }
+    if old_adapter is not None:
+        max_retries = getattr(old_adapter, "max_retries", None)
+        retry_cls = getattr(requests.adapters, "Retry", None)
+        if (isinstance(max_retries, int) and not isinstance(max_retries, bool)) or (
+            isinstance(retry_cls, type) and isinstance(max_retries, retry_cls)
+        ):
+            adapter_kwargs["max_retries"] = max_retries
+        pool_block = getattr(old_adapter, "_pool_block", None)
+        if isinstance(pool_block, bool):
+            adapter_kwargs["pool_block"] = pool_block
+    pooled_adapter = HTTPAdapter(**adapter_kwargs)
+    session.mount("https://", pooled_adapter)
+    if old_adapter is not None and old_adapter is not pooled_adapter:
+        old_adapter.close()
+
+
+def _resize_viewer_storage_pool(storage_http: Any) -> None:
+    """Expand plain-TLS GCS connection pool size for concurrent viewer HEAD checks."""
+    _configure_https_pool(storage_http, pool_connections=16, pool_maxsize=32)
+
+
+def _ensure_storage_http_ready(
+    client: Any, *, raise_on_mtls_error: bool = False
+) -> bool:
+    """Serialize cold GCS ``_http`` init and keep the client fail-closed on errors."""
+    return ensure_storage_http_ready(
+        client,
+        on_ready=_resize_viewer_storage_pool,
+        raise_on_mtls_error=raise_on_mtls_error,
+    )
+
+
+def _tune_storage_http_pool(client: Any) -> bool:
+    """Safely initialize and expand a GCS client's HTTPS connection pool."""
+    if client is None:
+        return True
+    if hasattr(client, "_http_internal") and client._http_internal is None:
+        return _ensure_storage_http_ready(client)
+    try:
+        storage_http = getattr(client, "_http", None)
+    except BaseException as exc:
+        clear_failed_mtls_session(client)
+        if isinstance(exc, google.auth.exceptions.MutualTLSChannelError):
+            logger.warning(
+                f"Skipping GCS HTTP pool tuning due to mTLS channel error: {exc}"
+            )
+            return False
+        raise
+    _resize_viewer_storage_pool(storage_http)
+    return True
+
+
+def _ready_storage_client():
+    """Return ``storage_client`` only after serialized mTLS initialization succeeds."""
+    _ensure_storage_http_ready(storage_client, raise_on_mtls_error=True)
+    return storage_client
+
+
+def _storage_bucket(bucket_name: str = BUCKET_NAME):
+    """Return a GCS bucket handle after ensuring cold mTLS initialization succeeds."""
+    return _ready_storage_client().bucket(bucket_name)
+
+
 storage_client = storage.Client(project=PROJECT_ID, credentials=_creds)
+_tune_storage_http_pool(storage_client)
 
 
 ALLOWED_GCS_PREFIXES = ("pipeline_runs/", "af3_predictions/")
@@ -239,7 +336,7 @@ def load_gcs_file(uri, as_json=False, allowed_extensions=None):
         bucket_name, blob_path = parse_gcs_uri(
             uri, allowed_extensions=allowed_extensions
         )
-        bucket = storage_client.bucket(bucket_name)
+        bucket = _storage_bucket(bucket_name)
         blob = bucket.blob(blob_path)
 
         content = blob.download_as_bytes()
@@ -283,7 +380,7 @@ def _resolve_summary_and_uri(job_id=None, summary_uri=None):
     if not JOB_ID_PATTERN.fullmatch(str(job_id)):
         raise ValueError(f"Invalid job_id format: {job_id}")
 
-    bucket = storage_client.bucket(BUCKET_NAME)
+    bucket = _storage_bucket(BUCKET_NAME)
 
     # 1. Check AlphaFold 3 predictions directory first
     af3_summary_path = f"af3_predictions/{job_id}/analysis/summary.json"
@@ -415,57 +512,180 @@ def get_analysis_summary(job_id=None, summary_uri=None):
     return summary
 
 
+def _reset_authed_session_cache() -> None:
+    """Clear the thread-local cached AuthorizedSession (for tests / fork resets)."""
+    if hasattr(_authed_session_local, "session_entry"):
+        delattr(_authed_session_local, "session_entry")
+
+
 def _get_authed_session():
-    """Return an AuthorizedSession using application default credentials."""
-    quota_project = (
-        PROJECT_ID if os.environ.get("GOOGLE_APPLICATION_CREDENTIALS") else None
-    )
-    creds, _ = google.auth.default(
-        scopes=["https://www.googleapis.com/auth/cloud-platform"],
-        quota_project_id=quota_project,
-    )
-    return google.auth.transport.requests.AuthorizedSession(creds)
+    """Return a thread-local, connection-pooled AuthorizedSession reusing module ADC."""
+    pid = os.getpid()
+    cached = getattr(_authed_session_local, "session_entry", None)
+    if cached is not None and cached[0] == pid:
+        return cached[1]
+    session = google.auth.transport.requests.AuthorizedSession(_creds)
+    _configure_https_pool(session, pool_connections=16, pool_maxsize=16)
+    _authed_session_local.session_entry = (pid, session)
+    return session
 
 
-def _scan_analysis_state():
-    """Scan GCS for analysis state files in a single listing pass.
+def _check_single_job_analysis_state(
+    bucket: Any, gcs_output_dir: str, af3_display_name: str = ""
+) -> tuple[bool, bool]:
+    """Return ``(has_analysis, analysis_running)`` via targeted GCS ``exists()`` checks."""
+    analysis_prefixes: list[str] = []
+    raw_dir = (gcs_output_dir or "").rstrip("/")
+    if raw_dir:
+        try:
+            _, summary_blob_path = parse_gcs_uri(f"{raw_dir}/analysis/summary.json")
+            analysis_prefixes.append(summary_blob_path[: -len("summary.json")])
+        except ValueError:
+            pass
+    if af3_display_name and JOB_ID_PATTERN.fullmatch(af3_display_name):
+        af3_prefix = f"af3_predictions/{af3_display_name}/analysis/"
+        if af3_prefix not in analysis_prefixes:
+            analysis_prefixes.append(af3_prefix)
 
-    Returns (complete, running):
-        complete: set of run directory keys (e.g. '20260504224020' or custom slug) where summary.json exists
-        running:  set of run directory keys where analysis_metadata.json or task_config.json exists but summary.json does not
-    """
-    complete = set()
-    has_metadata = set()
+    if not analysis_prefixes:
+        return False, False
+
     try:
-        bucket = storage_client.bucket(BUCKET_NAME)
-        blobs = bucket.list_blobs(prefix="pipeline_runs/")
-        for blob in blobs:
-            name = blob.name
-            if "/analysis/" not in name:
-                continue
-            parts = name.split("/")
-            if len(parts) < 3 or parts[0] != "pipeline_runs":
-                continue
-            run_dir = parts[1]
-            m = re.match(r"^(\d{8})_(\d{6})$", run_dir)
-            key = (m.group(1) + m.group(2)) if m else run_dir
-            if name.endswith("/analysis/summary.json"):
-                complete.add(key)
-            elif name.endswith("/analysis/analysis_metadata.json") or name.endswith(
-                "/analysis/task_config.json"
+        for analysis_prefix in analysis_prefixes:
+            if bucket.blob(f"{analysis_prefix}summary.json").exists():
+                return True, False
+        for analysis_prefix in analysis_prefixes:
+            if (
+                bucket.blob(f"{analysis_prefix}analysis_metadata.json").exists()
+                or bucket.blob(f"{analysis_prefix}task_config.json").exists()
             ):
-                has_metadata.add(key)
-    except Exception as e:
-        logger.warning(f"Could not scan analysis state: {e}")
-    running = has_metadata - complete
-    return complete, running
+                return False, True
+    except Exception as exc:
+        logger.warning(f"Could not check analysis state for {gcs_output_dir}: {exc}")
+    return False, False
 
 
-def _discover_af2_predictions(pipeline_root: str) -> list:
-    """Scan GCS for AF2 raw_prediction.pkl files under pipeline_root."""
+def _check_analysis_states_parallel(
+    jobs: list[dict[str, Any]], *, include_af3_dir_check: bool = False
+) -> None:
+    """Populate ``has_analysis`` / ``analysis_running`` on the current page in parallel."""
+    check_targets: list[tuple[int, str, str]] = []
+    for idx, job in enumerate(jobs):
+        gcs_output_dir = str(job.pop("_gcs_output_dir", "") or "")
+        job_state = job.get("state")
+        if job_state not in ("PIPELINE_STATE_SUCCEEDED", "PIPELINE_STATE_RUNNING"):
+            continue
+        af3_display_name = ""
+        if (
+            include_af3_dir_check
+            and job.get("model_type") == "alphafold3"
+            and job_state == "PIPELINE_STATE_SUCCEEDED"
+        ):
+            af3_display_name = str(job.get("display_name", "") or "")
+        if gcs_output_dir or af3_display_name:
+            check_targets.append((idx, gcs_output_dir, af3_display_name))
+
+    if not check_targets:
+        return
+
+    if not _ensure_storage_http_ready(storage_client):
+        return
+
+    bucket = storage_client.bucket(BUCKET_NAME)
+    if len(check_targets) == 1:
+        idx, gcs_output_dir, af3_name = check_targets[0]
+        complete, running = _check_single_job_analysis_state(
+            bucket, gcs_output_dir, af3_name
+        )
+        jobs[idx]["has_analysis"] = complete
+        jobs[idx]["analysis_running"] = running
+        return
+
+    workers = min(_MAX_STATUS_CHECK_WORKERS, len(check_targets))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        future_map = {
+            pool.submit(
+                _check_single_job_analysis_state, bucket, gcs_output_dir, af3_name
+            ): idx
+            for idx, gcs_output_dir, af3_name in check_targets
+        }
+        for fut in concurrent.futures.as_completed(future_map):
+            idx = future_map[fut]
+            try:
+                complete, running = fut.result()
+            except Exception as exc:
+                logger.warning(f"Parallel analysis state check failed: {exc}")
+                complete, running = False, False
+            jobs[idx]["has_analysis"] = complete
+            jobs[idx]["analysis_running"] = running
+
+
+def _extract_af2_predictions_from_pipeline_job(pj: dict | None) -> list[dict]:
+    """Extract AF2 raw_prediction URIs, model names, and ranking confidences from PipelineJob JSON."""
+    if not isinstance(pj, dict):
+        return []
+    task_details = (pj.get("jobDetail") or {}).get("taskDetails") or []
+    predictions: list[dict] = []
+    seen_uris: set[str] = set()
+
+    for task in task_details:
+        if not isinstance(task, dict) or task.get("taskName") != "predict":
+            continue
+        outputs = task.get("outputs") or {}
+        raw_pred = outputs.get("raw_prediction") or {}
+        artifacts = raw_pred.get("artifacts") or []
+        if not artifacts or not isinstance(artifacts[0], dict):
+            continue
+        artifact = artifacts[0]
+        uri = str(artifact.get("uri") or "").strip()
+        if not uri or uri in seen_uris:
+            continue
+        try:
+            parse_gcs_uri(uri, allowed_extensions=(".pkl",))
+        except ValueError:
+            logger.warning(f"Skipping invalid AF2 raw_prediction artifact URI: {uri}")
+            continue
+
+        exec_meta = (task.get("execution") or {}).get("metadata") or {}
+        raw_model_name = exec_meta.get("input:model_name")
+        if raw_model_name and str(raw_model_name).strip():
+            model_name = str(raw_model_name).strip()
+        else:
+            parts = uri.split("/")
+            model_name = parts[-2] if len(parts) >= 2 else "model"
+
+        art_meta = artifact.get("metadata") or {}
+        raw_conf = art_meta.get("ranking_confidence", 0.0)
+        ranking_confidence = 0.0
+        if not isinstance(raw_conf, bool):
+            try:
+                parsed_conf = float(raw_conf)
+                if math.isfinite(parsed_conf):
+                    ranking_confidence = parsed_conf
+            except (TypeError, ValueError):
+                pass
+
+        seen_uris.add(uri)
+        predictions.append(
+            {
+                "uri": uri,
+                "model_name": model_name,
+                "ranking_confidence": ranking_confidence,
+            }
+        )
+
+    predictions.sort(key=lambda x: x["ranking_confidence"], reverse=True)
+    return predictions
+
+
+def _discover_af2_predictions(pipeline_root: str, pj: dict | None = None) -> list:
+    """Resolve AF2 predictions from PipelineJob metadata first, falling back to GCS scan."""
+    from_pj = _extract_af2_predictions_from_pipeline_job(pj)
+    if from_pj:
+        return from_pj
     return discover_af2_predictions_in_gcs(
         pipeline_root,
-        storage_client,
+        _ready_storage_client(),
         expected_bucket=BUCKET_NAME,
         allowed_prefixes=ALLOWED_GCS_PREFIXES,
     )
@@ -475,7 +695,7 @@ def _discover_of3_predictions(pipeline_root: str) -> list:
     """Scan GCS for OF3 *_confidences_aggregated.json files under pipeline_root."""
     return discover_of3_predictions(
         pipeline_root,
-        storage_client,
+        _ready_storage_client(),
         expected_bucket=BUCKET_NAME,
         allowed_prefixes=ALLOWED_GCS_PREFIXES,
     )
@@ -487,7 +707,7 @@ def _discover_boltz2_predictions_and_affinity(
     """Scan GCS for Boltz-2 confidence_*.json and optional affinity_*.json files."""
     return discover_boltz2_predictions(
         pipeline_root,
-        storage_client,
+        _ready_storage_client(),
         expected_bucket=BUCKET_NAME,
         allowed_prefixes=ALLOWED_GCS_PREFIXES,
     )
@@ -513,7 +733,7 @@ def _discover_esmfold2_predictions(pipeline_root: str) -> list:
     """Scan GCS for ESMFold2 *_confidences.json files under pipeline_root."""
     return discover_esmfold2_predictions(
         pipeline_root,
-        storage_client,
+        _ready_storage_client(),
         expected_bucket=BUCKET_NAME,
         allowed_prefixes=ALLOWED_GCS_PREFIXES,
     )
@@ -628,7 +848,11 @@ def get_pdb():
 
     try:
         content = get_pdb_content(pdb_uri)
-        return content, 200, {"Content-Type": "text/plain"}
+        return (
+            content,
+            200,
+            {"Content-Type": "text/plain", "Cache-Control": ARTIFACT_CACHE_CONTROL},
+        )
     except ValueError as e:
         logger.warning(f"Invalid PDB URI: {e}")
         return jsonify({"error": str(e)}), 400
@@ -648,7 +872,11 @@ def get_cif():
     try:
         content = load_gcs_file(cif_uri, allowed_extensions=(".cif", ".cif.zst"))
         content = _sanitize_structure_bfactors(content, fmt="cif")
-        return content, 200, {"Content-Type": "text/plain"}
+        return (
+            content,
+            200,
+            {"Content-Type": "text/plain", "Cache-Control": ARTIFACT_CACHE_CONTROL},
+        )
     except ValueError as e:
         logger.warning(f"Invalid CIF URI: {e}")
         return jsonify({"error": str(e)}), 400
@@ -689,7 +917,7 @@ def get_image():
         bucket_name, blob_path = parse_gcs_uri(
             uri, allowed_extensions=(".png", ".jpg", ".jpeg")
         )
-        bucket = storage_client.bucket(bucket_name)
+        bucket = _storage_bucket(bucket_name)
         blob = bucket.blob(blob_path)
 
         # Download image content
@@ -697,10 +925,29 @@ def get_image():
 
         # Determine content type based on file extension
         content_type = "image/png"
-        if blob_path.endswith(".jpg") or blob_path.endswith(".jpeg"):
+        if blob_path.lower().endswith((".jpg", ".jpeg")):
             content_type = "image/jpeg"
 
-        return image_bytes, 200, {"Content-Type": content_type}
+        etag = hashlib.sha256(image_bytes).hexdigest()[:32]
+        quoted_etag = f'"{etag}"'
+        if request.if_none_match.contains_weak(etag):
+            return Response(
+                status=304,
+                headers={
+                    "Cache-Control": IMAGE_CACHE_CONTROL,
+                    "ETag": quoted_etag,
+                },
+            )
+
+        return (
+            image_bytes,
+            200,
+            {
+                "Content-Type": content_type,
+                "Cache-Control": IMAGE_CACHE_CONTROL,
+                "ETag": quoted_etag,
+            },
+        )
     except ValueError as e:
         logger.warning(f"Invalid image URI: {e}")
         return jsonify({"error": str(e)}), 400
@@ -778,17 +1025,7 @@ def list_jobs():
                 or job_id.startswith("alphafold3-idle-drain-")
             ):
                 continue
-            # Extract exact GCS timestamp or custom slug from gcsOutputDirectory (e.g.
-            # "gs://bucket/pipeline_runs/20260504_224020" → "20260504224020").
             gcs_output_dir = pj.get("runtimeConfig", {}).get("gcsOutputDirectory", "")
-            gcs_ts = None
-            m = re.search(r"pipeline_runs/(\d{8})_(\d{6})", gcs_output_dir)
-            if m:
-                gcs_ts = m.group(1) + m.group(2)
-            else:
-                m_dir = re.search(r"pipeline_runs/([^/]+)", gcs_output_dir)
-                if m_dir:
-                    gcs_ts = m_dir.group(1)
             disp_name = pj.get("displayName", job_id)
             raw_mt = labels.get("model_type") or _infer_model_type_from_display_name(
                 disp_name
@@ -807,7 +1044,7 @@ def list_jobs():
                 "has_analysis": False,
                 "analysis_running": False,
                 "pipeline_url": pipeline_url,
-                "_gcs_ts": gcs_ts,
+                "_gcs_output_dir": gcs_output_dir,
             }
             if job_entry["model_type"] == "alphafold3":
                 q_name = labels.get("query_name") or disp_name
@@ -818,19 +1055,19 @@ def list_jobs():
                 )
             jobs.append(job_entry)
 
-        # Single GCS scan to determine analysis state per job
-        complete_ts, running_ts = _scan_analysis_state()
-        for job in jobs:
-            ts = job.pop("_gcs_ts", None)
-            if ts:
-                job["has_analysis"] = ts in complete_ts
-                job["analysis_running"] = ts in running_ts and not job["has_analysis"]
+        # Check analysis state for only the jobs on this page in parallel (O(page))
+        _check_analysis_states_parallel(jobs, include_af3_dir_check=bool(page_token))
 
         # Include AlphaFold 3 Endpoint prediction jobs stored under af3_predictions/
-        if not page_token:
+        if not page_token and _ensure_storage_http_ready(storage_client):
             try:
                 bucket = storage_client.bucket(BUCKET_NAME)
-                af3_blobs = list(bucket.list_blobs(prefix="af3_predictions/"))
+                af3_blobs = list(
+                    bucket.list_blobs(
+                        prefix="af3_predictions/",
+                        match_glob=_AF3_ANALYSIS_MATCH_GLOB,
+                    )
+                )
                 af3_by_job: dict[str, dict] = {}
                 for b in af3_blobs:
                     parts = b.name.split("/")
@@ -958,7 +1195,7 @@ def _discover_af3_predictions(job_prefix: str) -> list:
     """Scan GCS for AF3 seed-*_sample-* outputs (.cif/.cif.zst and .json/.json.zst)."""
     return discover_af3_predictions(
         job_prefix,
-        storage_client,
+        _ready_storage_client(),
         default_bucket=BUCKET_NAME,
         expected_bucket=BUCKET_NAME,
         allowed_prefixes=ALLOWED_GCS_PREFIXES,
@@ -1083,7 +1320,7 @@ def trigger_analysis():
                 "query_json_uri": _resolve_esmfold2_query_json_uri(pj),
             }
         else:
-            raw_predictions = _discover_af2_predictions(gcs_output_dir)
+            raw_predictions = _discover_af2_predictions(gcs_output_dir, pj=pj)
 
         cr_job_name = os.environ.get("ANALYSIS_JOB_NAME", "foldrun-analysis-job")
 
@@ -1104,7 +1341,7 @@ def trigger_analysis():
         # Clear any stale analysis artifacts before writing task_config.json so
         # sibling tasks do not prematurely consolidate against old outputs.
         tc_bucket_name, tc_blob_path = parse_gcs_uri(f"{analysis_path}task_config.json")
-        tc_bucket = storage_client.bucket(tc_bucket_name)
+        tc_bucket = _storage_bucket(tc_bucket_name)
         _, analysis_prefix = parse_gcs_uri(analysis_path)
         _cleanup_stale_analysis_blobs(tc_bucket, analysis_prefix)
 
@@ -1189,7 +1426,7 @@ def _ensure_bundle_in_gcs(summary: dict, summary_uri: str) -> str:
     bundle_uri = ensure_run_archive_in_gcs(
         analysis_path=analysis_path,
         summary_data=summary,
-        storage_client=storage_client,
+        storage_client=_ready_storage_client(),
         expected_bucket=BUCKET_NAME,
         allowed_prefixes=ALLOWED_GCS_PREFIXES,
         raise_on_error=True,
@@ -1207,7 +1444,7 @@ def _generate_signed_url_or_none(
     """Attempt to generate a 60-minute V4 Signed URL; return None if local user ADC cannot sign."""
     try:
         bucket_name, blob_path = parse_gcs_uri(gcs_uri)
-        bucket = storage_client.bucket(bucket_name)
+        bucket = _storage_bucket(bucket_name)
         blob = bucket.blob(blob_path)
 
         safe_filename = _sanitize_filename(download_filename)
@@ -1292,7 +1529,7 @@ def _serve_gcs_download(
         if parsed.scheme == "https" and parsed.netloc == "storage.googleapis.com":
             return redirect(signed_url, code=302)
 
-    bucket = storage_client.bucket(bucket_name)
+    bucket = _storage_bucket(bucket_name)
     blob = bucket.blob(blob_path)
     if not blob.exists():
         return jsonify({"error": f"Artifact not found: {blob_path}"}), 404
@@ -1393,7 +1630,7 @@ def download_file():
             bucket_name, aff_blob_path = parse_gcs_uri(
                 affinity_uri, allowed_extensions=(".json",)
             )
-            if storage_client.bucket(bucket_name).blob(aff_blob_path).exists():
+            if _storage_bucket(bucket_name).blob(aff_blob_path).exists():
                 return _serve_gcs_download(
                     gcs_uri=affinity_uri,
                     download_filename=f"{effective_job_id}_affinity.json",

@@ -14,12 +14,14 @@
 
 """Tool for listing FoldRun prediction jobs."""
 
+import concurrent.futures
 import logging
 from datetime import datetime
 from typing import Any
 
 from foldrun_app.core.base_tool import BaseTool
 from foldrun_app.core.vertex_utils import get_job_status, list_pipeline_jobs
+from foldrun_common import ensure_storage_http_ready
 
 logger = logging.getLogger(__name__)
 
@@ -134,7 +136,7 @@ class ListJobsTool(BaseTool):
                 'seq_name': Optional sequence name filter (partial match),
                 'min_seq_length': Optional minimum sequence length,
                 'max_seq_length': Optional maximum sequence length,
-                'check_analysis': Optional boolean to check for analysis files (default: False, can be slow)
+                'check_analysis': Optional boolean to check for analysis files (default: True)
             }
 
         Returns:
@@ -200,6 +202,7 @@ class ListJobsTool(BaseTool):
 
         # Extract job information with console-like formatting
         job_list = []
+        analysis_check_targets: list[tuple[int, Any]] = []
         for job in jobs:
             status = get_job_status(job)
 
@@ -254,10 +257,10 @@ class ListJobsTool(BaseTool):
             job_id = job.name.split("/")[-1]
             console_url = f"https://console.cloud.google.com/vertex-ai/locations/{self.config.region}/pipelines/runs/{job_id}?project={self.config.project_id}"
 
-            # Check if analysis exists (only if requested and only for succeeded jobs)
+            # Check if analysis exists in parallel after filtering (only for succeeded jobs)
             has_analysis = False
             if check_analysis and status["state"] == "PIPELINE_STATE_SUCCEEDED":
-                has_analysis = self._check_analysis_exists_for_job(job)
+                analysis_check_targets.append((len(job_list), job))
 
             job_info = {
                 "job_id": job_id,
@@ -305,6 +308,32 @@ class ListJobsTool(BaseTool):
                 job_info["gpu_type"] = labels["gpu_type"]
 
             job_list.append(job_info)
+
+        if analysis_check_targets and not ensure_storage_http_ready(self.storage_client):
+            pass
+        elif len(analysis_check_targets) == 1:
+            idx, target_job = analysis_check_targets[0]
+            try:
+                job_list[idx]["has_analysis"] = bool(
+                    self._check_analysis_exists_for_job(target_job)
+                )
+            except Exception as e:
+                logger.debug(f"Error checking analysis for {job_list[idx]['job_id']}: {e}")
+                job_list[idx]["has_analysis"] = False
+        elif len(analysis_check_targets) > 1:
+            workers = min(8, len(analysis_check_targets))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                future_map = {
+                    pool.submit(self._check_analysis_exists_for_job, target_job): idx
+                    for idx, target_job in analysis_check_targets
+                }
+                for fut in concurrent.futures.as_completed(future_map):
+                    idx = future_map[fut]
+                    try:
+                        job_list[idx]["has_analysis"] = bool(fut.result())
+                    except Exception as e:
+                        logger.debug(f"Error checking analysis for {job_list[idx]['job_id']}: {e}")
+                        job_list[idx]["has_analysis"] = False
 
         logger.info(f"Listed {len(job_list)} jobs (filter: {filter_str})")
 

@@ -60,7 +60,7 @@ resource "google_cloud_run_v2_job" "foldrun_analysis_job" {
           network    = local.network_id
           subnetwork = local.subnet_id
         }
-        egress = "ALL_TRAFFIC"
+        egress = var.cloud_run_vpc_egress
       }
       containers {
         image = "us-docker.pkg.dev/cloudrun/container/hello"

@@ -27,7 +27,13 @@ from typing import Any
 
 from google.cloud import storage
 
-from .gcs import maybe_decompress_zst, sanitize_filename, sanitize_json_floats, validate_gcs_uri
+from .gcs import (
+    ensure_storage_http_ready,
+    maybe_decompress_zst,
+    sanitize_filename,
+    sanitize_json_floats,
+    validate_gcs_uri,
+)
 from .report import build_archive_readme, build_expert_analysis_markdown
 
 logger = logging.getLogger(__name__)
@@ -68,6 +74,7 @@ def build_and_upload_run_archive(
     )
 
     client = storage_client or storage.Client(project=project_id)
+    ensure_storage_http_ready(client, raise_on_mtls_error=True)
     bucket = client.bucket(target_bucket)
 
     def _uri_to_blob_name(gcs_uri: str) -> str | None:
@@ -270,6 +277,7 @@ def ensure_run_archive_in_gcs(
             allowed_extensions=(".zip",),
         )
         client = storage_client or storage.Client(project=project_id)
+        ensure_storage_http_ready(client, raise_on_mtls_error=True)
         bucket = client.bucket(bucket_name)
         if bucket.blob(bundle_blob_name).exists():
             return bundle_uri

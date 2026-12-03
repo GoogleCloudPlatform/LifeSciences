@@ -438,3 +438,138 @@ class TestSharedUtilsFixes:
             )
         assert len(failed_paths) == 1
         assert not os.path.exists(failed_paths[0])
+
+    @patch.object(shared_utils.storage, "Client")
+    def test_get_storage_client_reuses_singleton_until_reset(self, mock_storage_cls):
+        """get_storage_client caches a single client instance and resets cleanly."""
+        c1 = MagicMock()
+        c2 = MagicMock()
+        mock_storage_cls.side_effect = [c1, c2]
+
+        shared_utils.reset_storage_client()
+        assert shared_utils.get_storage_client() is c1
+        assert shared_utils.get_storage_client() is c1
+        assert mock_storage_cls.call_count == 1
+
+        shared_utils.reset_storage_client()
+        assert shared_utils.get_storage_client() is c2
+        assert mock_storage_cls.call_count == 2
+
+    @patch.object(shared_utils.storage, "Client")
+    def test_download_from_gcs_skips_extra_reload_rpc(self, mock_storage_cls, tmp_path):
+        """download_from_gcs must download directly without an extra blob.reload() metadata RPC."""
+        target = tmp_path / "prediction.pkl"
+        mock_blob = MagicMock()
+        mock_blob.download_to_filename.side_effect = lambda p: (
+            __import__("pathlib").Path(p).write_bytes(b"123456")
+        )
+        mock_storage_cls.return_value.bucket.return_value.blob.return_value = mock_blob
+
+        shared_utils.download_from_gcs(
+            "gs://test-bucket/pipeline_runs/run1/raw_prediction.pkl",
+            str(target),
+        )
+        mock_blob.reload.assert_not_called()
+        mock_blob.download_to_filename.assert_called_once_with(str(target))
+
+    def test_download_json_files_parallel_preserves_order_and_skips_failures(self):
+        """download_json_files_parallel handles empty, single, ordered batch, and error isolation."""
+        assert shared_utils.download_json_files_parallel([]) == []
+        assert shared_utils.download_json_files_parallel(
+            ["gs://b/only.json"], loader=lambda u: {"uri": u}
+        ) == [{"uri": "gs://b/only.json"}]
+
+        uris = [f"gs://b/prediction_{i}_analysis.json" for i in range(6)]
+
+        def _fake_loader(uri: str) -> dict:
+            if "prediction_2_" in uri:
+                raise RuntimeError("transient GCS error")
+            return {"uri": uri}
+
+        results = shared_utils.download_json_files_parallel(
+            uris, loader=_fake_loader, max_workers=4
+        )
+        assert [r["uri"] for r in results] == [
+            u for u in uris if "prediction_2_" not in u
+        ]
+
+    def test_download_json_files_parallel_warms_cold_client_and_fails_closed_on_mtls_error(
+        self,
+    ):
+        """Cold _http_internal=None resets to None and closes partial session on mTLS failure."""
+        import google.auth.exceptions
+
+        closed: list[bool] = []
+
+        class _PartialSession:
+            def close(self):
+                closed.append(True)
+
+        class _BrokenClient:
+            def __init__(self):
+                self._http_internal = None
+
+            @property
+            def _http(self):
+                if self._http_internal is None:
+                    self._http_internal = _PartialSession()
+                    raise google.auth.exceptions.MutualTLSChannelError(
+                        "cert agent down"
+                    )
+                return self._http_internal
+
+            def bucket(self, _name):
+                raise AssertionError("bucket() must not be called when mTLS init fails")
+
+        client = _BrokenClient()
+        with patch.object(shared_utils, "get_storage_client", return_value=client):
+            assert shared_utils.download_json_files_parallel(["gs://b/a.json"]) == []
+            assert client._http_internal is None
+            assert (
+                shared_utils.download_json_files_parallel(
+                    ["gs://b/a.json", "gs://b/b.json"]
+                )
+                == []
+            )
+            assert client._http_internal is None
+        assert len(closed) == 2
+
+        # Healthy cold client initializes once before dispatching worker downloads
+        warm_calls = 0
+
+        class _WarmableClient:
+            def __init__(self):
+                self._http_internal = None
+
+            @property
+            def _http(self):
+                nonlocal warm_calls
+                if self._http_internal is None:
+                    warm_calls += 1
+                    self._http_internal = object()
+                return self._http_internal
+
+            def bucket(self, _name):
+                bkt = MagicMock()
+                bkt.blob.side_effect = lambda p: MagicMock(
+                    download_as_text=MagicMock(return_value=f'{{"path": "{p}"}}')
+                )
+                return bkt
+
+        warm_client = _WarmableClient()
+        with patch.object(shared_utils, "get_storage_client", return_value=warm_client):
+            loaded = shared_utils.download_json_files_parallel(
+                ["gs://b/a.json", "gs://b/b.json"]
+            )
+        assert warm_calls == 1
+        assert [item["path"] for item in loaded] == ["a.json", "b.json"]
+
+    def test_dockerfile_prewarms_matplotlib_font_cache(self):
+        """foldrun-analysis-job Dockerfile must pre-warm MPLCONFIGDIR at build time."""
+        from pathlib import Path
+
+        dockerfile = Path(__file__).resolve().parents[1] / "Dockerfile"
+        text = dockerfile.read_text(encoding="utf-8")
+        assert "ENV MPLCONFIGDIR=/opt/matplotlib-cache" in text
+        assert "import matplotlib.font_manager" in text
+        assert 'test -n "$(ls -A /opt/matplotlib-cache)"' in text

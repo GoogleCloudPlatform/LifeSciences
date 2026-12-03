@@ -46,8 +46,15 @@ WORKDIR /app
 COPY --from=builder --chown=appuser:appuser /app/.venv /app/.venv
 ENV PATH="/app/.venv/bin:$PATH"
 
-RUN chown appuser:appuser /app
+RUN mkdir -p /opt/matplotlib-cache \
+    && chown appuser:appuser /app /opt/matplotlib-cache
 USER appuser
+
+# Pre-warm matplotlib's font cache at image build time as appuser to eliminate
+# redundant font-manager scans across up to 25 parallel Cloud Run Job tasks.
+ENV MPLCONFIGDIR=/opt/matplotlib-cache
+RUN python3 -c "import matplotlib.font_manager" \
+    && test -n "$(ls -A /opt/matplotlib-cache)"
 
 ENV PYTHONUNBUFFERED=1
 

@@ -1283,7 +1283,7 @@ def process_af3_results_task(
         )
         cr_body = {
             "overrides": {
-                "taskCount": len(predictions_cfg),
+                "taskCount": max(1, min(len(predictions_cfg), 25)),
                 "timeout": "600s",
                 "containerOverrides": [
                     {

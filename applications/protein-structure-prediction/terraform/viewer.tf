@@ -105,9 +105,8 @@ resource "google_cloud_run_v2_service" "foldrun_viewer" {
       network_interfaces {
         network    = local.network_id
         subnetwork = local.subnet_id
-
       }
-      egress = "ALL_TRAFFIC"
+      egress = var.cloud_run_vpc_egress
     }
     scaling {
       min_instance_count = 0

@@ -23,7 +23,6 @@ from datetime import UTC, datetime
 import matplotlib
 import numpy as np
 from google import genai
-from google.cloud import storage
 from google.genai import types
 
 matplotlib.use("Agg")
@@ -34,10 +33,12 @@ from .shared_utils import (
     calculate_per_chain_plddt,
     calculate_plddt_stats,
     download_image_from_gcs,
+    download_json_files_parallel,
     download_json_from_gcs,
     download_text_from_gcs,
     get_job_metadata,
     get_quality_assessment,
+    get_storage_client,
     parse_cif_chains,
     plot_error_matrix,
     plot_iptm_matrix,
@@ -354,7 +355,7 @@ def consolidate_results(
     task_config = task_config or {}
     prefix = analysis_path.replace(f"gs://{bucket_name}/", "").lstrip("/")
 
-    storage_client = storage.Client()
+    storage_client = get_storage_client()
     bucket = storage_client.bucket(bucket_name)
 
     blobs = bucket.list_blobs(prefix=prefix)
@@ -365,12 +366,9 @@ def consolidate_results(
     ]
     logger.info(f"Found {len(completed_files)} AF3 analysis files to consolidate")
 
-    all_analyses = []
-    for file_path in completed_files:
-        try:
-            all_analyses.append(download_json_from_gcs(file_path))
-        except Exception as e:
-            logger.error(f"Failed to read {file_path}: {e}")
+    all_analyses = download_json_files_parallel(
+        completed_files, loader=download_json_from_gcs
+    )
 
     if not all_analyses:
         logger.error("No AF3 analyses found to consolidate")
@@ -706,7 +704,7 @@ def run_task(
     assigned_indices = list(range(task_index, total_predictions, stride))
 
     try:
-        storage_client = storage.Client()
+        storage_client = get_storage_client()
         bucket = storage_client.bucket(bucket_name)
 
         for pred_idx in assigned_indices:

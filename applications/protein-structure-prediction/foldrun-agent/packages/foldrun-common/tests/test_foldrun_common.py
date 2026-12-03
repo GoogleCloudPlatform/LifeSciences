@@ -340,3 +340,112 @@ class TestReportAndArchive:
         )
         assert meta["artifacts_bundle_file_count"] == 8
         assert uri in custom_uploaded
+
+
+class TestStorageHttpReadiness:
+    def test_ensure_storage_http_ready_warms_cold_client_and_clears_on_errors(self):
+        import google.auth.exceptions
+
+        from foldrun_common import ensure_storage_http_ready
+
+        # Healthy cold client initializes once and runs on_ready callback
+        ready_sessions: list[object] = []
+
+        class _HealthyColdClient:
+            def __init__(self):
+                self._http_internal = None
+                self.http_accesses = 0
+
+            @property
+            def _http(self):
+                if self._http_internal is None:
+                    self.http_accesses += 1
+                    self._http_internal = object()
+                return self._http_internal
+
+        healthy = _HealthyColdClient()
+        assert ensure_storage_http_ready(healthy, on_ready=ready_sessions.append) is True
+        assert ensure_storage_http_ready(healthy, on_ready=ready_sessions.append) is True
+        assert healthy.http_accesses == 1
+        assert ready_sessions == [healthy._http_internal]
+
+        # MutualTLSChannelError resets _http_internal, closes partial session, returns False or raises
+        closed: list[bool] = []
+
+        class _PartialSession:
+            def close(self):
+                closed.append(True)
+
+        class _BrokenMtlsClient:
+            def __init__(self, exc: BaseException):
+                self._http_internal = None
+                self._exc = exc
+
+            @property
+            def _http(self):
+                if self._http_internal is None:
+                    self._http_internal = _PartialSession()
+                    raise self._exc
+                return self._http_internal
+
+        mtls_client = _BrokenMtlsClient(
+            google.auth.exceptions.MutualTLSChannelError("cert agent down")
+        )
+        assert ensure_storage_http_ready(mtls_client) is False
+        assert mtls_client._http_internal is None
+        with pytest.raises(google.auth.exceptions.MutualTLSChannelError):
+            ensure_storage_http_ready(mtls_client, raise_on_mtls_error=True)
+        assert mtls_client._http_internal is None
+
+        # Unexpected non-MutualTLSChannelError (e.g. malformed cert config TypeError) also clears session
+        type_err_client = _BrokenMtlsClient(TypeError("bad cert_provider_command"))
+        with pytest.raises(TypeError, match="bad cert_provider_command"):
+            ensure_storage_http_ready(type_err_client)
+        assert type_err_client._http_internal is None
+        assert len(closed) == 3
+
+    def test_archive_builders_fail_closed_when_cold_storage_client_mtls_fails(self):
+        import google.auth.exceptions
+
+        closed: list[bool] = []
+
+        class _PartialSession:
+            def close(self):
+                closed.append(True)
+
+        class _BrokenClient:
+            def __init__(self):
+                self._http_internal = None
+
+            @property
+            def _http(self):
+                if self._http_internal is None:
+                    self._http_internal = _PartialSession()
+                    raise google.auth.exceptions.MutualTLSChannelError("cert agent down")
+                return self._http_internal
+
+            def bucket(self, _name):
+                raise AssertionError("bucket() must not be called when mTLS init fails")
+
+        broken = _BrokenClient()
+        summary = {"job_id": "job-1", "all_predictions_summary": []}
+        with pytest.raises(google.auth.exceptions.MutualTLSChannelError):
+            build_and_upload_run_archive(
+                analysis_path="gs://test-bucket/pipeline_runs/r1/analysis/",
+                bucket_name="test-bucket",
+                summary_data=summary,
+                storage_client=broken,
+            )
+        assert broken._http_internal is None
+        assert (
+            ensure_run_archive_in_gcs(
+                "gs://test-bucket/pipeline_runs/r1/analysis/",
+                summary,
+                storage_client=broken,
+                expected_bucket="test-bucket",
+                raise_on_error=False,
+            )
+            is None
+        )
+        assert broken._http_internal is None
+        assert len(closed) == 2

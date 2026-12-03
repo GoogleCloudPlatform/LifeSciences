@@ -518,7 +518,7 @@ class KFPAnalyzeJobTool(KFPModelTool):
         job_path = (
             f"projects/{self.config.project_id}/locations/{self.config.region}/jobs/{self.job_name}"
         )
-        task_count = total_predictions
+        task_count = max(1, min(total_predictions, 25))
 
         try:
             request = run_mod.RunJobRequest(
