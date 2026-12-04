@@ -1,110 +1,74 @@
-# Bootstrapping an OASE tools environment
+# Bootstrapping an OASE Tools Environment
 
-For an agent standing in a blank directory in a fresh container, told to
-make the `oase` CLI work. It covers what has to be installed in *your
-own container* before `install.sh` can run, which is the part that is
-easy to discover the expensive way.
+Authoritative guide for provisioning the `oase` CLI environment (`tools/`) in a container or local workstation. Inside a Scion Hub deployment, the [`bootstrapper`](../templates/bootstrapper/agents.md) agent executes this procedure automatically.
 
-Read the [Fast path](#fast-path) if the container is already equipped.
-Read the rest if the preflight says it is not, or if anything fails.
-
----
-
-> **The OASE tools live on `main` in the `applications/open-agentic-science-engine` directory.**
->
-> ```bash
-> git clone https://github.com/GoogleCloudPlatform/LifeSciences.git
-> cd LifeSciences/applications/open-agentic-science-engine/tools
-> ```
->
-> Or, if you have already cloned the repository:
->
-> ```bash
-> cd applications/open-agentic-science-engine/tools
-> ```
+Use the [Fast path](#fast-path) if your container already has the required OS packages; read the sections below if preflight reports missing prerequisites or if provisioning fails.
 
 ---
 
 ## Fast path
 
+From `applications/open-agentic-science-engine/tools`:
+
 ```bash
-cd tools
-./bootstrap-preflight.sh        # auto-installs missing packages when sudo is available
-./install.sh                    # ~10-20 min, mostly pip and the fpocket build
+./bootstrap-preflight.sh        # checks prerequisites (auto-installs on Debian with sudo)
+./install.sh                    # ~10-20 min, mostly pip and the fpocket static build
 source /scion-volumes/tools/env.sh
 oase doctor; echo "doctor exit=$?"
 ```
 
-Four commands, and **each exit code matters**:
+Check each exit code:
 
-| command | 0 | non-zero |
+| Command | `0` | Non-zero |
 |---|---|---|
-| `bootstrap-preflight.sh` | ready (auto-remediated if needed) | 1 = missing prerequisites that could not be auto-installed, 2 = could not check |
-| `install.sh` | complete | 3 = science stack failed, 4 = a declared binary is missing |
-| `oase doctor` | usable | something is wrong; read the output, it names what |
+| `bootstrap-preflight.sh` | Ready (auto-remediated if needed) | `1` = missing prerequisites that could not be auto-installed, `2` = could not check |
+| `install.sh` | Complete | `1` = fatal error (invalid args, missing venv, or core CLI deps failed), `3` = science stack failed, `4` = a declared binary is missing |
+| `oase doctor` | Usable (`PROCEED`) | Broken prerequisite or drift (`STOP`); read the output for the named remedy |
 
-`install.sh` exiting 3 or 4 still leaves a **working CLI**. That is
-deliberate and it is also the trap: the environment is usable and
-incomplete, and nothing downstream will notice unless you read the code.
-Do not record provisioning as complete on a non-zero exit.
+> **Important:** `install.sh` exiting `3` or `4` still leaves a partially working `oase` CLI. Do not treat provisioning as complete on a non-zero exit code.
 
 ---
 
-## What you are building
+## What provisioning builds
 
-One directory containing four things:
+Provisioning creates a single shared environment directory (default `/scion-volumes/tools/`):
 
-```
+```text
 /scion-volumes/tools/
 ├── .venv/               Python venv: the CLI, Hypex deps, and science stack
-├── bin/                 external tools plus source-built Hypex commands
-├── env.sh               the file agents source — GENERATED, do not edit
-└── env-manifest.txt     what ENV_VERSION is the hash of
+├── bin/                 External binaries (vina, fpocket) and source-built Hypex tools
+├── env.sh               Generated activation script — do not edit manually
+└── env-manifest.txt     Manifest hashed into ENV_VERSION
 ```
 
-The normal case is **one environment on a shared volume that several
-agents run out of**, not a copy each. `ENV_VERSION` is the sha256 of
-`env-manifest.txt` — interpreter, every installed package, and every
-file in `bin/` with its own digest — and it is stamped into the
-provenance sidecar of every artifact any agent produces. One environment
-means one `ENV_VERSION` means artifacts that are comparable to each
-other.
+In Scion deployments, multiple agents share one environment on a shared volume rather than building separate copies. `ENV_VERSION` is the SHA-256 of `env-manifest.txt` (interpreter, installed Python packages, and hashed binaries in `bin/`) and is stamped into every artifact's provenance sidecar so results remain directly comparable.
 
-This is also why **specialists never install packages**. A package added
-to the shared venv for one agent changes the `ENV_VERSION` recorded by
-every other agent, and partitions the program's artifacts into
-before-and-after sets that cannot be directly compared. Provisioning is
-the tooling lead's job. If you are bootstrapping, you are doing that job
-for the duration.
+Because modifying the shared venv changes `ENV_VERSION` for every agent, **specialists never install packages** — provisioning and updates are handled exclusively during bootstrap or controlled environment updates.
 
 ---
 
-## Prerequisites in your own container
+## Container prerequisites
 
-`bootstrap-preflight.sh` checks all of these and prints the exact
-`apt-get` line for whatever is absent. The table is here so you can see
-*why* each one is needed — a list of package names tells you what to
-install and not what to do when you cannot.
-
-Names are Debian 12 (bookworm), which is what this has been run on.
+`bootstrap-preflight.sh` checks every requirement below and prints the exact `apt-get` command for anything missing. Package names reflect Debian 12 (bookworm):
 
 | Need | Debian package | Why | Without it |
 |---|---|---|---|
-| `python3` ≥ 3.10 | `python3` | The CLI uses PEP 604 annotations at runtime. Tested only on 3.11.2. | Nothing runs |
-| working `python3 -m venv` | `python3-venv` | venv creation | `install.sh` fails on its first command |
-| `Python.h` | `python3-dev` | `prody` publishes no CPython 3.11 wheel and compiles C extensions | Science stack fails; **CLI still works**; exit 3 |
-| `curl` | `curl` | vina release, fpocket source tarball | No binaries |
-| CA certificates | `ca-certificates` | every download is https | Every download fails, as a TLS error rather than a missing-package error |
-| `tar`, `sha256sum`, `install` | `tar`, `coreutils` | unpack, verify the pin, place the binary | fpocket cannot be built or verified |
-| `gcc`, `g++`, `make` | `build-essential` | **fpocket is compiled here, not downloaded** | No fpocket; exit 4 |
-| `libc.a` | `libc6-dev` | fpocket is linked `-static` | Build succeeds, install **refuses** |
-| `libstdc++.a` | `libstdc++-N-dev` | vendored molfile plugin is C++ | Static link fails |
-| `ldd` | `libc-bin` | verifying the link really is static | Cannot verify; install refuses |
-| `git` | `git` | provenance, not construction | Every artifact records an environment nobody can reproduce |
-| Go 1.26.1+ | deployment image | build vendored `hypex` and `elo` source | Hypex unavailable; exit 4 |
-| `obabel` *(optional)* | `openbabel` | format conversion for chemistry skills | A warning; exit stays 0 |
+| `python3` ≥ 3.10 | `python3` | CLI uses PEP 604 runtime annotations | Nothing runs |
+| Working `python3 -m venv` | `python3-venv` | Virtual environment creation | `install.sh` fails immediately |
+| `Python.h` | `python3-dev` | Required to compile C extensions (e.g. `prody`) | Science stack fails; exit `3` |
+| `curl` | `curl` | Downloading Vina release and fpocket source tarball | No binaries |
+| CA certificates | `ca-certificates` | HTTPS downloads | TLS errors on every download |
+| `tar`, `sha256sum`, `install` | `tar`, `coreutils` | Unpack, checksum-verify, and install binaries | fpocket cannot be built or verified |
+| `gcc`, `g++`, `make` | `build-essential` | Compiling `fpocket` from source | No fpocket; exit `4` |
+| `libc.a` | `libc6-dev` | Static linking (`-static`) of `fpocket` | Build succeeds, install refuses |
+| `libstdc++.a` | `libstdc++-N-dev` | Vendored molfile C++ plugin static link | Static link fails |
+| `ldd` | `libc-bin` | Verifying `fpocket` is statically linked | Cannot verify; install refuses |
+| `git` | `git` | Recording commit provenance in `oase env stamp` | Artifacts record unpinned provenance |
+| Go 1.26.1+ | Deployment image / Go install | Building vendored `hypex` and `elo` Go CLIs | Hypex unavailable; exit `4` |
+| `node` ≥ 18, `npm` | Deployment image / `nodejs` + `npm` | Installing KaTeX (`katex@0.16.21`) for site math rendering | Preflight exits `1` (not auto-remediated); site math rendering unavailable |
+| `obabel` *(optional)* | `openbabel` | Format conversion for chemistry skills | Warning only; exit stays `0` |
 
-On a Debian container with none of it:
+On a minimal Debian container:
 
 ```bash
 sudo apt-get update && sudo apt-get install -y \
@@ -113,76 +77,23 @@ sudo apt-get update && sudo apt-get install -y \
     curl ca-certificates tar coreutils git
 ```
 
-`libstdc++-12-dev` tracks the gcc major version. On a different base
-image it is a different number — run the preflight and use the name it
-derives rather than pasting this one.
+*(The `libstdc++-<N>-dev` suffix tracks the installed `gcc` major version; run `./bootstrap-preflight.sh --no-remediate` to print the exact package name for your base image. Also ensure Go 1.26.1+ and Node.js ≥ 18 with `npm` are present in the image, as `bootstrap-preflight.sh` checks them but does not auto-install them.)*
 
-### Three that are easy to miss
+### Easy-to-miss dependencies
 
-**`libc6-dev` and `libstdc++-N-dev`.** `gcc` and `make` being present
-does not mean a static link will work. Those `.a` archives live in
-separate `-dev` packages, and a container can compile perfectly well
-without them. `install.sh` links fpocket `-static` on purpose — a
-dynamically linked fpocket runs in the container that built it and fails
-in every other one, surfacing as a missing `.so` at the moment a
-specialist needs an answer. The install step checks with `ldd` and
-**refuses to install a dynamically linked binary**, so the symptom is a
-build that appears to succeed followed by an install that declines.
+- **`libc6-dev` and `libstdc++-<N>-dev`:** `install.sh` links `fpocket` statically (`-static`) so the binary works across all specialist containers regardless of container shared libraries, and refuses to install a dynamically linked binary.
+- **`ca-certificates`:** Minimal container images often include `curl` without root CA certificates, causing TLS errors that look like network failures.
+- **`git`:** Required so `oase env stamp` records a reproducible commit SHA verified by `oase doctor`.
 
-**`ca-certificates`.** Minimal images ship `curl` without a CA store.
-Every https URL then fails with a certificate error that reads like a
-network problem.
+### Fail-stop behavior
 
-**`git`.** Not needed to build anything. Needed for the environment to
-be *accountable*: `oase env stamp` records the commit the environment
-was provisioned from, and `oase doctor` checks that commit is
-reachable from a remote. Without git, everything installs, everything
-runs, and every artifact carries an environment that cannot be
-reproduced by anyone.
+`bootstrap-preflight.sh` distinguishes remediable vs. blocked conditions:
 
-### Fail-stop precedence: when to stop, when to fix and continue
+1. **Missing Debian packages with root or passwordless `sudo`:** auto-remediates via `apt-get install` (`--remediate`, on by default) and re-checks with `--no-remediate`.
+2. **Missing packages without `sudo`/root:** prints the exact package list and exits `1` (blocked — do not work around by skipping the science stack or dynamically linking `fpocket`).
+3. **Re-check still fails (e.g., non-`x86_64` architecture, unreachable network, insufficient disk):** exits `1` and names the remaining failure.
 
-**Rule: fail-stop applies to conditions the agent _cannot_ remediate,
-not to conditions with a documented remedy in hand.**
-
-The preflight script distinguishes three cases:
-
-1. **Missing packages + root or passwordless sudo (Debian-family):**
-   The preflight auto-remediates — it runs `apt-get install` for the
-   missing packages and re-runs itself (`--no-remediate`) to verify.
-   This is the default behavior (`--remediate` flag, on by default).
-   The agent continues if the re-check passes.
-
-2. **Missing packages + no sudo / no root:**
-   This is a **blocked task**. The preflight prints the exact package
-   list and exits 1. Report it and name the packages. Do not work
-   around it.
-
-3. **Re-check still fails after remediation:**
-   Also blocked. The auto-install ran but something is still wrong —
-   possibly a non-package issue (architecture, network, disk). The
-   preflight's output names what is still missing.
-
-The available workarounds — build fpocket dynamically, skip the
-science stack quietly, fetch a wheel from elsewhere — each produce an
-environment that is not the one its `ENV_VERSION` describes, and the
-`ENV_VERSION` is the only claim anyone downstream can check. A missing
-tool is a blocked task; a misrepresented environment is bad data with
-provenance attached.
-
-The same precedence rule applies to every other fail-stop step in
-this bootstrap:
-
-| Step | Remediable? | Action |
-|---|---|---|
-| Missing OS packages | Yes, with sudo | Auto-remediate, re-check |
-| Wrong architecture (not x86_64) | No | Blocked — report it |
-| Network unreachable (pypi, github) | No (from inside the container) | Blocked — report it |
-| Insufficient disk | No (from inside the container) | Blocked — report it |
-| Python too old (< 3.10) | Sometimes (if the right version is available to install) | Blocked unless another Python can be installed |
-| `install.sh` exits 3 or 4 | Depends on cause | Re-run preflight, fix what it finds, retry |
-
-To suppress auto-remediation (detect-only mode):
+To run detection only without auto-installing packages:
 
 ```bash
 ./bootstrap-preflight.sh --no-remediate
@@ -190,7 +101,9 @@ To suppress auto-remediation (detect-only mode):
 
 ---
 
-## Running the install
+## Running `install.sh`
+
+To provision into a shared volume (default):
 
 ```bash
 cd tools
@@ -200,196 +113,112 @@ OASE_TOOLS_HOME=/scion-volumes/tools \
   ./install.sh
 ```
 
-Omit all three and everything lands under `tools/` for a local checkout.
-
-Expect 10–20 minutes; most of it is pip resolving the science stack, and
-a few minutes compiling fpocket. Needs ~2.5 GB free.
+Inside a Scion container with `/scion-volumes/tools` mounted, you can omit all three variables (they default to `/scion-volumes/tools`, `${OASE_TOOLS_HOME}/.venv`, and `${OASE_TOOLS_HOME}/bin`; run `./install.sh --help` to inspect defaults). On a local workstation checkout without `/scion-volumes/tools`, set `OASE_TOOLS_HOME="$PWD"` so the venv, binaries, and `env.sh` land under `tools/`. Expect 10–20 minutes and ~2.5 GB of free disk space.
 
 Useful flags:
 
-| flag | for |
+| Flag | Purpose |
 |---|---|
-| `--update` | existing venv; skip creation, refresh packages and binaries |
-| `--core-only` | CLI and Go tools only; skip Hypex Python deps, `prox`, and the science stack |
-| `--binaries-only` | `bin/` and the stamp; touch no Python package |
+| `--update` | Reuse an existing venv and refresh Python packages and binaries |
+| `--core-only` | Install CLI and Go tools only; skip Hypex Python deps (`prox`) and science stack |
+| `--binaries-only` | Rebuild/refresh `bin/` tools and re-stamp without touching Python packages |
 
-**Re-running is free and does not churn `ENV_VERSION`.** That is a
-property worth relying on: an environment you cannot re-provision
-without changing its identity is one nobody will re-provision.
+Re-running `install.sh` is idempotent and does not change `ENV_VERSION` when packages and binaries are unchanged.
 
-### fpocket is compiled, and what it verifies
+### `fpocket` source build and checks
 
-There is no upstream binary release, so `install.sh` builds
-fpocket 4.2.2 from a pinned source tarball. The build is not the
-interesting part — the four things it refuses on are:
+Because there is no prebuilt upstream binary release, `install.sh` compiles `fpocket` 4.2.2 from a pinned source tarball and enforces four gates before installing:
+1. **SHA-256 checksum** matches the pinned tarball digest.
+2. **Static link** confirmed via `ldd` (`not a dynamic executable`).
+3. **Reference accuracy** validated against upstream's `1UYD` reference input/output (excluding Monte Carlo pocket volume, matching upstream's test suite).
+4. **Presence** verified at exit (missing binary exits `4`).
 
-1. **Checksum.** The tarball's sha256 is compared to a pin. A pinned URL
-   without a checksum records a version number and guarantees nothing
-   about the bytes.
-2. **Static.** `ldd` must report "not a dynamic executable". If the link
-   went dynamic anyway, the binary works here and breaks elsewhere.
-3. **Correct.** It runs upstream's own reference input (1UYD) and
-   diffs against upstream's reference output. Volume is excluded —
-   fpocket estimates pocket volume by Monte Carlo seeded from the clock,
-   so it moves between runs, and upstream's own test suite excludes it.
-4. **Present.** If the binary is missing at the end, `install.sh`
-   exits 4.
+### Vendored Hypex tools
 
-Any of these failing leaves the binary uninstalled and the script
-exiting non-zero, and the environment is still stamped for what it
-actually is. A stamp that waits for a perfect install is a stamp that is
-absent exactly when artifacts are being produced by a partial one.
-
-### Hypex is vendored and built during provisioning
-
-OASE owns the Hypex deployment source under `tools/vendor/hypex/`. The
-bootstrapper does not clone the standalone Hypex repository and no binary is
-committed to this repository. `install.sh` uses the deployment's Go 1.26.1+
-toolchain to build `hypex` and `elo` from source (dependencies resolved via
-`go mod` at build time), copies the JSON schemas into `share/hypex/schemas`,
-and installs the vendored `prox` Python source with a launcher in `bin/`.
-
-`prox` depends on scikit-learn, scipy, NumPy, NetworkX, and Click. They are
-installed from `requirements-hypex.txt` in a transaction separate from the
-larger science stack. An unrelated source-build failure in that stack cannot
-roll back `prox`. `--core-only` deliberately skips `prox` and does not provide
-the Hypex strategy; the normal bootstrapper path performs a full install.
-`--binaries-only` can refresh the Hypex tools only after a full environment
-already contains those dependencies.
-
-Provisioning smoke-tests all three commands with `--help`. `oase doctor`
-repeats those executable checks and reports the Hypex strategy as available
-only when the complete toolchain is runnable.
+OASE vendors Hypex under `tools/vendor/hypex/`. During a full install, `install.sh` builds `hypex` and `elo` with Go 1.26.1+, copies JSON schemas to `share/hypex/schemas`, installs `prox` and its dependencies from `requirements-hypex.txt` in a separate transaction from the main science stack, and smoke-tests all three commands. See [`docs/hypex-integration.md`](../docs/hypex-integration.md) for details.
 
 ---
 
-## Activating it
+## Activating the environment
+
+Always source the generated `env.sh` — **not** `.venv/bin/activate`:
 
 ```bash
 source /scion-volumes/tools/env.sh
 ```
 
-**Source `env.sh`, not the venv's `activate`.** `env.sh` sets three
-things `activate` does not:
+`env.sh` sets three things that `.venv/bin/activate` does not:
+- Prepends `${OASE_BIN}` (`bin/`) to `PATH` so `fpocket`, `vina`, `hypex`, `elo`, and `prox` resolve to the exact hashed binaries recorded in `ENV_VERSION`.
+- Exports `OASE_TOOLS_HOME` so the CLI reads this environment's stamp instead of falling back to `unpinned-dev`.
+- Sets `PYTHONDONTWRITEBYTECODE=1` to prevent stale `.pyc` conflicts across containers sharing one volume.
 
-- `bin/` on `PATH`, so `fpocket`, `vina`, `hypex`, `elo`, and `prox` resolve — and resolve to the
-  binaries that are hashed into `ENV_VERSION`, rather than to something
-  else on the system that provenance cannot account for.
-- `OASE_TOOLS_HOME`, so the CLI reads *this* environment's stamp
-  rather than a compiled-in default.
-- `PYTHONDONTWRITEBYTECODE=1`, because agents share one `__pycache__` on
-  a shared volume, and an agent has already been served stale bytecode
-  from before a commit it had pulled.
-
-Activating the venv alone gives you a working `oase` and a silently
-degraded environment: missing binaries, and `unpinned-dev` written into
-the provenance of every artifact you produce.
-
-`env.sh` is **generated by `install.sh`**. Edit the script, not the
-file; the next provisioning run overwrites it. It was hand-maintained
-once and had drifted — `bin/` was never on `PATH`, so `oase doctor`
-reported fpocket present and unreachable in the same line.
-
-Then point it at somewhere to write:
+Then initialize or select a program directory:
 
 ```bash
 oase init ~/my-program
 export OASE_PROJECT=~/my-program
 ```
 
-The CLI refuses to guess a project from the working directory, so an
-unset `OASE_PROJECT` gives you a clear error rather than files in a
-surprising place.
-
 ---
 
-## Verifying
+## Verifying the installation
 
 ```bash
 oase doctor; echo "exit=$?"
 ```
 
-**Read the exit code, not the warning count.** Warnings are expected on
-a healthy install — `doctor` groups them and tells you what each group
-does and does not affect, and ends in a `PROCEED` or `STOP` verdict.
-Judge by the verdict.
+Read the final `PROCEED` / `STOP` verdict and exit code rather than counting warnings — optional capability warnings are expected on a healthy install.
 
-`doctor` is what turns a missing tool into a blocked task instead of an
-invented number. It also fails when the environment has drifted from its
-own stamp, or was provisioned from a commit nobody else can fetch.
-
-Then confirm the environment is identified and the tools resolve:
+Confirm the environment stamp and external binaries:
 
 ```bash
-oase env show          # the ENV_VERSION and whether it still matches
+oase env show
 fpocket -h 2>&1 | head -1
 vina --version
 ```
 
-Optionally run the repository's gates, which check the tree rather than
-the environment:
+Optionally run the repository documentation gates (with the tools environment activated so `check_invocations.py` can import `click`):
 
 ```bash
 cd /workspace/tools
 for g in check_invocations check_artifact_paths check_skill_uris check_threshold_names; do
-    python3 $g.py >/dev/null 2>&1; echo "$g exit=$?"
+    python3 "$g.py" >/dev/null 2>&1; echo "$g exit=$?"
 done
 ```
 
-Exit 0 is clean, 1 is a real finding, and **2 means the checker could
-not run** — which is not the same as clean, and is the answer you get if
-the environment is not activated.
+(`0` = clean, `1` = finding reported, `2` = checker could not run, typically because the environment is not activated.)
 
 ---
 
-## Changing the environment afterwards
+## Updating an existing environment
 
-An environment change partitions the program's artifacts: results either
-side of it carry different `ENV_VERSION` values and are not directly
-comparable. **Price the change before making it.**
+Changing packages or binaries changes `ENV_VERSION`, partitioning artifacts produced before and after the change. Inspect the impact first:
 
 ```bash
-oase env plan     # what ENV_VERSION would become, and what differs
-oase env show     # what it is now, and whether it still matches
-oase env diff <before> [after]    # explain a partition after the fact
+oase env plan                   # preview whether ENV_VERSION would change
+oase env show                   # display current ENV_VERSION and drift status
+oase env diff <before> [after]  # compare two stamped environments
 ```
-
-`oase env plan` reporting "unchanged" means the change is free. That
-is worth checking first every time, because roughly half of them are.
 
 ---
 
 ## When something fails
 
-| symptom | cause | do |
+| Symptom | Likely cause | Remedy |
 |---|---|---|
-| `install.sh` exits 3 | science stack did not build | Usually `python3-dev` + `build-essential`. The CLI works meanwhile. |
-| `install.sh` exits 4 | a declared binary is missing | Read the warnings above it: no toolchain, no network, or the static link failed. `--binaries-only` retries without touching pip. |
-| fpocket built, "refusing to install" | linked dynamically | Missing `libc6-dev` / `libstdc++-N-dev` |
-| fpocket "does not match upstream's reference" | build produced wrong answers | Do not install it. Report it. This is the check working. |
-| `oase: command not found` after install | sourced `activate`, not `env.sh` | `source <tools-home>/env.sh` |
-| every artifact says `unpinned-dev` | `OASE_TOOLS_HOME` unset, or no stamp | Same fix. Check `oase env show`. |
-| `doctor` says fpocket present and unreachable | `bin/` not on `PATH` | Same fix. |
-| a checker exits 2 | it could not run | Not clean. Activate the environment and re-run. |
-
-If the answer is not here, `oase doctor` names what is wrong more
-precisely than this table can, and it is designed to be read by whoever
-is about to rely on the environment rather than by whoever built it.
+| `install.sh` exits `3` | Science stack failed to build | Install `python3-dev` and `build-essential`, then re-run `install.sh`. |
+| `install.sh` exits `4` | A declared binary is missing | Check warnings above the exit (missing toolchain, network, Go version, or static link failure); retry with `--binaries-only`. |
+| `fpocket` built, `"refusing to install"` | Linked dynamically | Install `libc6-dev` and `libstdc++-<N>-dev`. |
+| `fpocket` `"does not match upstream's reference"` | Reference output mismatch | Do not install; investigate compiler/environment flags. |
+| `oase: command not found` after install | Sourced `activate` instead of `env.sh` | Run `source <tools-home>/env.sh`. |
+| Artifacts record `unpinned-dev` | `OASE_TOOLS_HOME` unset or environment unstamped | Source `<tools-home>/env.sh` and check `oase env show`. |
+| `oase doctor` reports `fpocket` present but unreachable | `bin/` not on `PATH` | Source `<tools-home>/env.sh`. |
+| A doc checker exits `2` | Checker could not import dependencies | Source `<tools-home>/env.sh` and re-run. |
 
 ---
 
-## Notes for whoever automates this
+## Automation notes
 
-Preston has floated a `tool-bootstrapper` role template. Until that
-exists, this document is the procedure. Two things worth carrying into
-it:
-
-- **The preflight and the install are separate on purpose.** `install.sh`
-  is a long operation that fails in the middle, and its failures are
-  informative only if you are watching. The preflight is cheap, needs no
-  privilege, writes nothing, and answers "can this container do the job"
-  before anyone has waited fifteen minutes to find out.
-- **Every non-zero exit here means something specific**, and the useful
-  distinction is 1 versus 2: "I checked and it is wrong" versus "I could
-  not check". An automated bootstrapper that collapses those will report
-  an unexamined container as a broken one, or worse, the reverse.
+In Scion Hub deployments, this procedure is automated by the [`bootstrapper`](../templates/bootstrapper/agents.md) agent template. Two invariants are preserved by that automation:
+- **Preflight and install remain separate** so missing container packages fail fast without privilege before a 10–20 minute build starts.
+- **Exit codes distinguish `1` vs. `2`** (`"checked and failed"` vs. `"could not run check"`) so unexamined containers are never misreported as healthy or broken.

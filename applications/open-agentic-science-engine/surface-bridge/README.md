@@ -5,23 +5,58 @@ Zero-runtime-dependency MCP server (`scion`), CLI (`oase-bridge`), client skill,
 1. **Antigravity**
 2. **Gemini Agent**
 3. **Science Workbench**
-4. **Any MCP-compatible agent harness** *(e.g. Gemini CLI, Claude Code, IDEs supporting MCP stdio or Streamable HTTP)*
+4. **Any MCP-compatible agent harness** *(e.g. Claude Code, or IDEs supporting MCP stdio or Streamable HTTP)*
+
+Once installed and authenticated, you can either **create and bootstrap new OASE projects on your Scion Hub** directly from your harness (`create_project` / `bootstrap_campaign`) or **attach to an existing project** (`list_projects`).
 
 ---
 
-## 1. Prerequisites & Zero-Dependency Design
+## 1. Prerequisites & Platform Support
 
-- **Python `>= 3.13`** (100% Python standard library at runtime — zero external PyPI packages required).
-- **Scion Hub Authentication**:
-  - **IAP-Protected Hub** *(recommended for the default OASE deployment in the [OASE README](../README.md#part-1-setting-up-scion))*: configure transport-layer IAP credentials using `oase-bridge iap-login` (preferred — preserves your user identity) or `SCION_TRANSPORT_MODE=iap` with `SCION_TRANSPORT_TOKEN_FILE` / `SCION_TRANSPORT_TOKEN`. See [§1.1 IAP-Protected Hub Setup](#11-iap-protected-hub-setup) below.
-  - **Hub Reachable Without IAP** *(direct OAuth/dev Hub without an IAP proxy in front)*:
-    - **Google ADC**: `gcloud auth application-default login` (automatically exchanges your Google ADC token at `/api/v1/auth/login` and caches `~/.scion/credentials.json` with `0600` permissions). Plain user ADC tokens do not carry an IAP audience and will be rejected if the Hub is behind IAP.
-    - **Bearer Token**: `SCION_HUB_URL` + `SCION_BEARER_TOKEN` (or `SCION_HUB_TOKEN`) environment variables (for direct non-IAP Hubs, or paired with an IAP transport credential in dual-layer mode).
-- **Direct HTTPS Client (No Go `scion` Binary Required)**: Direct Scion Hub REST + WebDAV over Python stdlib HTTPS is used by default for all OASE operations (once Hub authentication and, if applicable, IAP transport credentials are configured); set `SCION_PREFER_CLI=1` to delegate to a `scion` Go CLI binary on `PATH` instead. (You can optionally download a SHA-256-verified official `GoogleCloudPlatform/scion` release binary with `--ensure-scion-cli`.)
+- **A running Scion Hub** — see [Step 1 of the OASE README](../README.md#step-1-deploy-a-scion-hub) and the [official Scion documentation](https://googlecloudplatform.github.io/scion/choosing-a-mode/).
+- **Python `>= 3.13`** — uses only the Python standard library at runtime (no `pip install` or third-party packages required; `uv` is only needed to run unit tests).
+- **Linux, macOS, and Windows** — the installer writes executable shims into `~/.local/bin/` (`.cmd` wrappers on Windows, falling back to file copies when symlinks are unavailable). If `gcloud` is not on your `PATH`, set `GCLOUD_BIN` to its path.
+- **Direct HTTPS Client (No Go `scion` Binary Required)** — all OASE operations run over Scion Hub REST and WebDAV via Python stdlib HTTPS once Hub authentication (and IAP transport credentials, if applicable) is configured. Set `SCION_PREFER_CLI=1` to delegate to a `scion` Go CLI binary on `PATH` instead, or pass `--ensure-scion-cli` to download a SHA-256-verified official `GoogleCloudPlatform/scion` release binary.
 
-### 1.1 IAP-Protected Hub Setup
+---
 
-If your Scion Hub is deployed behind **Google Cloud Identity-Aware Proxy (IAP)** (the recommended topology in the [OASE README](../README.md#part-1-setting-up-scion)), every HTTP/REST/WebDAV request must carry an outer IAP OIDC ID token in `Proxy-Authorization: Bearer <id_token>` (leaving the app-layer `Authorization` header untouched).
+## 2. Install & Configure
+
+From `applications/open-agentic-science-engine/surface-bridge`:
+
+**For Antigravity, Gemini Agent, or Science Workbench** (auto-detects present surfaces):
+
+```bash
+python3 scripts/install_oase.py \
+  --hub-url "https://<YOUR_SCION_HUB_HOST>" \
+  --gcp-project "<YOUR_GCP_PROJECT_ID>"
+```
+
+What `install_oase.py` does:
+- Writes configuration (`0600` permissions) to `~/.config/oase/config.toml` (overrideable with `OASE_CONFIG` or `SCION_HUB_URL`). Pass `--set-hub-url` when re-running to overwrite previously saved `[oase]` values.
+- Derives the default OASE agent service account email as `oase-agent-sa@<YOUR_GCP_PROJECT_ID>.iam.gserviceaccount.com` (pass `--service-account "<EMAIL>"` to use a different service account).
+- Installs `oase-bridge` and `scion-mcp-server` wrappers into `~/.local/bin/` (make sure `~/.local/bin` is on your `PATH`).
+- Wires every detected agent harness (or restrict with `--surface antigravity|gemini_agent|workbench`). Pass `--no-relay` to skip installing the optional `oase-inbound-relay.service` wakeup service.
+
+**For other MCP harnesses (Claude Code, IDEs) or CLI-only workstations:** `install_oase.py` exits with `NO_SURFACE_FOUND` if none of Antigravity, Gemini Agent, or Science Workbench is detected. Configure directly with the stdlib CLI instead (pass `--force` to overwrite existing values), then register `tools/scion_mcp_server.py` per [§4D](#d-any-mcp-compatible-harness-claude-code-ides):
+
+```bash
+python3 tools/oase_cli.py configure \
+  --hub-url "https://<YOUR_SCION_HUB_HOST>" \
+  --gcp-project "<YOUR_GCP_PROJECT_ID>"
+```
+
+*(If `~/.local/bin/oase-bridge` is not installed on your `PATH`, substitute `python3 tools/oase_cli.py` for `oase-bridge` in the commands below.)*
+
+---
+
+## 3. Authenticate to Your Scion Hub & Verify
+
+Choose the authentication flow that matches your Scion Hub topology (see [Scion Authentication](https://googlecloudplatform.github.io/scion/hosted/single-node/auth/) and [Scion IAP Proxy Auth](https://googlecloudplatform.github.io/scion/hosted/ha/auth-proxy-iap/)).
+
+### IAP-Protected Hub
+
+If your Scion Hub is deployed behind **Google Cloud Identity-Aware Proxy (IAP)** (the recommended topology in [Step 1 of the OASE README](../README.md#step-1-deploy-a-scion-hub)), every HTTP/REST/WebDAV request must carry an outer IAP OIDC ID token in `Proxy-Authorization: Bearer <id_token>` (leaving the app-layer `Authorization` header untouched). Plain `gcloud auth application-default login` tokens do not carry an IAP audience and will be rejected by IAP.
 
 #### Option A — User-Identity Programmatic IAP Auth (Recommended for Workstations)
 
@@ -57,9 +92,7 @@ Using IAP's [programmatic authentication for user accounts](https://cloud.google
    *(Note: if your project's OAuth consent screen is External in "Testing" mode, refresh tokens expire after 7 days; Internal Workspace apps do not expire.)*
 3. **Sign in once with `oase-bridge iap-login`**:
    ```bash
-   oase-bridge configure --hub-url "https://<YOUR_SCION_HUB_HOST>"
    oase-bridge iap-login --client-secrets-file /path/to/client_secret.json
-   oase-bridge doctor --live
    ```
    This runs a local loopback PKCE authorization-code flow (`openid email`), stores the refresh token with `0600` permissions in `~/.config/oase/iap_credentials.json`, and automatically mints and refreshes your user ID token (~1 hour TTL) on every REST/WebDAV request. Pass `--write-token-file ~/.scion/iap-transport-token` if you also want to share the refreshed token file with the `scion` CLI.
 
@@ -90,50 +123,41 @@ export SCION_HUB_URL="https://<YOUR_SCION_HUB_HOST>"
 export SCION_TRANSPORT_MODE=iap
 export SCION_TRANSPORT_TOKEN_FILE=~/.scion/iap-transport-token
 export SCION_HUB_TOKEN="scion_pat_..."   # Your Hub User Access Token (UAT)
+```
+
+### Hub Reachable Without IAP
+
+For a direct OAuth or development Scion Hub without an IAP proxy in front, use either:
+- **Google ADC**: run `gcloud auth application-default login` (`surface-bridge` exchanges the ADC token at `/api/v1/auth/login` and caches `~/.scion/credentials.json` with `0600` permissions).
+- **Bearer Token**: export `SCION_HUB_URL` and `SCION_BEARER_TOKEN` (or `SCION_HUB_TOKEN`).
+
+### Verify Connectivity
+
+Run the preflight doctor check to verify configuration, harness wiring, transport credentials, and live Scion Hub reachability:
+
+```bash
 oase-bridge doctor --live
 ```
 
 ---
 
-## 2. One-Command Install & Configuration
-
-From `applications/open-agentic-science-engine/surface-bridge`:
-
-```bash
-# 1. Install into every detected agent harness + configure your OASE Scion Hub URL:
-python3 scripts/install_oase.py \
-  --hub-url "https://<YOUR_SCION_HUB_HOST>" \
-  --gcp-project "<YOUR_GCP_PROJECT_ID>"
-
-# 2. Verify configuration, harness wiring, and live Scion Hub connectivity:
-~/.local/bin/oase-bridge doctor --live
-```
-
-Configuration is persisted with `0600` permissions at `~/.config/oase/config.toml` (override with `OASE_CONFIG` or `SCION_HUB_URL`).
-
----
-
-## 3. Harness-by-Harness Setup
+## 4. Harness-Specific Setup
 
 ### A. Antigravity
-- **Configured by `install_oase.py --surface antigravity`**:
-  - `~/.gemini/antigravity/skills/scion` (`SKILL.md`)
-  - `~/.gemini/antigravity/rules/oase-surface-governance.md`
-  - `~/.gemini/antigravity/mcp_config.json` (`mcpServers.scion`)
+Configured automatically by `install_oase.py --surface antigravity`:
+- `~/.gemini/antigravity/skills/scion` (`SKILL.md`)
+- `~/.gemini/antigravity/rules/oase-surface-governance.md`
+- `~/.gemini/antigravity/mcp_config.json` (`mcpServers.scion`)
 
 ### B. Gemini Agent
-- **Configured by `install_oase.py --surface gemini_agent`**:
-  - Copies `skills/scion/` (with embedded stdlib runtime) and `rules/oase-surface-governance.md` into the Gemini Agent workspace (`$OASE_GEMINI_AGENT_WORKSPACE`, defaulting to `~/gemini-agent-workspace`).
-  - Installs standalone `scion_mcp_server` + `scicore_pkg` into `.gemini-agent/bin/`, registers `scion` in `.gemini-agent/mcp_servers.json`, and allowlists the `scion` MCP tools in `.gemini-agent/policies.jsonl`.
+Configured automatically by `install_oase.py --surface gemini_agent`:
+- Copies `skills/scion/` (with embedded stdlib runtime) and `rules/oase-surface-governance.md` into the Gemini Agent workspace (`$OASE_GEMINI_AGENT_WORKSPACE`, defaulting to `~/gemini-agent-workspace`).
+- Installs standalone `scion_mcp_server` + `scicore_pkg` into `.gemini-agent/bin/`, registers `scion` in `.gemini-agent/mcp_servers.json`, and allowlists the `scion` MCP tools in `.gemini-agent/policies.jsonl`.
 
 ### C. Science Workbench
-See [`workbench/WORKBENCH_ONBOARDING.md`](workbench/WORKBENCH_ONBOARDING.md):
-1. In **Settings > Permissions > Allowed domains**, add `<YOUR_SCION_HUB_HOST>` (and `oauth2.googleapis.com` if auto-refreshing IAP OAuth tokens).
-2. In **Settings > Credentials**, add `SCION_HUB_URL`, plus either IAP transport credentials (`SCION_IAP_CLIENT_ID` / `SCION_IAP_CLIENT_SECRET` / `SCION_IAP_REFRESH_TOKEN`, or `SCION_TRANSPORT_MODE=iap` + `SCION_TRANSPORT_TOKEN`) for IAP-protected Hubs, or `SCION_BEARER_TOKEN` for non-IAP Hubs.
-3. Run `python3 scripts/install_oase.py --surface workbench` (or publish to Google Cloud Agent Registry with `--publish-agent-registry --workbench-project <PROJECT_ID>`).
-4. Add [`workbench/oase-drug-discovery-workflow.md`](workbench/oase-drug-discovery-workflow.md) in **Settings > Workflows > New workflow**.
+Follow [`workbench/WORKBENCH_ONBOARDING.md`](workbench/WORKBENCH_ONBOARDING.md) for Science Workbench allowed domains, IAP/Hub credentials, in-session or Agent Registry provisioning (`--surface workbench` / `--publish-agent-registry`), and adding the `/oase-drug-discovery` workflow.
 
-### D. Any MCP-Compatible Harness (Gemini CLI, Claude Code, IDEs)
+### D. Any MCP-Compatible Harness (Claude Code, IDEs)
 Register `tools/scion_mcp_server.py` as an MCP stdio server:
 
 ```json
@@ -151,6 +175,8 @@ Register `tools/scion_mcp_server.py` as an MCP stdio server:
 }
 ```
 
+*(On Windows, replace `"python3"` with the full path to your `python.exe`.)*
+
 Or run in Streamable HTTP mode (`POST /mcp`, protected by an auto-generated `0600` bearer token at `~/.config/oase/scion_mcp_http.token`):
 
 ```bash
@@ -159,9 +185,9 @@ python3 tools/scion_mcp_server.py --http --host 127.0.0.1 --port 8765
 
 ---
 
-## 4. Examples & Runnable Walkthrough
+## 5. Examples & Runnable Walkthrough
 
-Complete copy-pasteable scientist prompts, behind-the-scenes MCP tool payloads, a Bring-Your-Own (`oase.campaign-seed.v1`) template, and a runnable verification script live in [`examples/oase_interaction/`](examples/oase_interaction/README.md):
+Copy-pasteable scientist prompts, behind-the-scenes MCP tool payloads, a Bring-Your-Own (`oase.campaign-seed.v1`) seed template, and a runnable verification script live in [`examples/oase_interaction/`](examples/oase_interaction/README.md):
 
 ```bash
 # Offline 8-step MCP protocol walkthrough (zero network calls):
@@ -173,7 +199,7 @@ python3 examples/oase_interaction/oase_surface_walkthrough.py --mode live-read
 
 ---
 
-## 5. Exposed `scion` MCP Tools & `oase-bridge` Commands
+## 6. Exposed `scion` MCP Tools & `oase-bridge` Commands
 
 | MCP Tool (`scion`) | `oase-bridge` Subcommand | Mode | Purpose |
 | :--- | :--- | :--- | :--- |
@@ -196,9 +222,11 @@ python3 examples/oase_interaction/oase_surface_walkthrough.py --mode live-read
 | `oase_mission_snapshot` | *(MCP App)* | Read | Live snapshot fetcher for Mission Control UI |
 | `oase_mission_action` | *(MCP App)* | Write | Mission Control action dispatcher |
 
+`oase-bridge` also provides local setup and operations subcommands (`configure`, `iap-login`, `doctor`, `install`, `relay`, `poll-inbound`) — run `oase-bridge --help` for full usage.
+
 ---
 
-## 6. Testing
+## 7. Testing
 
 ```bash
 uv sync --frozen

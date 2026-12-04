@@ -14,7 +14,7 @@ Open **Settings** in Science Workbench and configure:
 2. **Settings > Credentials**:
    - Add **`SCION_HUB_URL`** set to your full HTTPS Scion Hub endpoint (`https://<your-scion-hub-host>`).
    - **If your Hub is behind Identity-Aware Proxy (IAP)** *(default OASE deployment)*:
-     - **Option 1 — User-identity OAuth refresh (recommended)**: Create a Desktop OAuth client allowlisted in IAP `accessSettings.oauthSettings.programmaticClients`, run `oase-bridge iap-login --client-secrets-file /path/to/client_secret.json` once on your workstation to obtain a refresh token (`~/.config/oase/iap_credentials.json`), and add **`SCION_IAP_CLIENT_ID`**, **`SCION_IAP_CLIENT_SECRET`**, and **`SCION_IAP_REFRESH_TOKEN`** in Workbench Credentials. For a Hub running `auth.mode: proxy`, no separate `SCION_BEARER_TOKEN` / `SCION_HUB_TOKEN` is required.
+     - **Option 1 — User-identity OAuth refresh (recommended)**: Follow [IAP-Protected Hub — Option A](../README.md#iap-protected-hub) once on your workstation to create an allowlisted Desktop OAuth client and run `oase-bridge iap-login`, then copy **`SCION_IAP_CLIENT_ID`**, **`SCION_IAP_CLIENT_SECRET`**, and **`SCION_IAP_REFRESH_TOKEN`** (from `~/.config/oase/iap_credentials.json`) into Workbench Credentials. For a Hub running `auth.mode: proxy`, no separate `SCION_BEARER_TOKEN` / `SCION_HUB_TOKEN` is required.
      - **Option 2 — Transport token / SA impersonation**: Add **`SCION_TRANSPORT_MODE=iap`** and **`SCION_TRANSPORT_TOKEN`** (or **`SCION_TRANSPORT_TOKEN_FILE`**), plus **`SCION_HUB_TOKEN`** (or **`SCION_BEARER_TOKEN`**) with your Hub User Access Token (UAT) if the transport token belongs to a shared service account.
    - **If your Hub is reachable without IAP**:
      - Add **`SCION_BEARER_TOKEN`** (or **`SCION_HUB_TOKEN`**); plain Google ADC (`gcloud auth application-default login`) only works against non-IAP Hubs where `/api/v1/auth/login` is directly reachable.
@@ -45,7 +45,7 @@ What `install_oase.py --surface workbench` installs:
 
 ### Mode B — Fleet Publishing via Google Cloud Agent Registry
 
-> **Capability State Disclosure**: `publish_oase_skill_registry` uses the `agentregistry.googleapis.com/v1alpha` API (`SCAFFOLDING_ONLY` until verified with 2xx against your target GCP project's Agent Registry). Use `--dry-run-registry` first to inspect the deterministic archive SHA-256 without network writes.
+> **Preview note:** `--publish-agent-registry` targets the `agentregistry.googleapis.com/v1alpha` API. Run with `--dry-run-registry` first to build and verify the deterministic archive SHA-256 without making network writes.
 
 From an authenticated workstation with `gcloud auth application-default login`:
 

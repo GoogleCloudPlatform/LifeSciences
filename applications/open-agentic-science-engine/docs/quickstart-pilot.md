@@ -1,165 +1,92 @@
-# Pilot Bootstrapping Quickstart
+# Running an OASE Program
 
-Start an OASE program from a blank environment. One user action; everything else
-is automated by the controller.
+Start and monitor an OASE drug discovery program once your Scion Hub and OASE project are configured (see the [OASE README](../README.md#getting-started)).
+
+One action starts the program — everything else (tools provisioning, verification, program initialization, and launching the Science Program Lead) is automated by `controller`.
 
 ---
 
 ## 1. Prerequisites
 
-Before starting, confirm:
+Before starting a program, confirm your setup matches your chosen path:
 
-| Requirement | Check |
-|---|---|
-| Repo cloned | `ls /workspace/tools/install.sh` |
-| Scion CLI available | `scion version` |
-| Hub configured and broker running | `scion list` returns without error |
-| Docker / container runtime | Required by scion for agent containers |
-| Python 3 with `venv` module | `python3 -m venv --help` |
-
-### Environment variables
-
-| Variable | Purpose | Notes |
-|---|---|---|
-| `OASE_VENV` | Override venv location | Default: `tools/.venv` |
-| `OASE_TOOLS_HOME` | Where the env stamp and `env.sh` land | Default: `/scion-volumes/tools` |
-| `GOOGLE_APPLICATION_CREDENTIALS` | AlphaFold 3 (Vertex) access | Required for AF3 predictions |
-| `ALPHAGENOME_API_KEY` | AlphaGenome access | Required for AlphaGenome skills |
-
-> **Note:** The volume path `/scion-volumes/tools/` is an environment
-> default. Your deployment may use a different path — set `OASE_TOOLS_HOME`
-> to override. See [environment-specific notes](#7-environment-specific-notes).
+- **Scion Hub & OASE project configured** — either via [`surface-bridge`](../surface-bridge/README.md) (MCP `create_project` / `bootstrap_campaign` with `create_project=true`, or CLI `oase-bridge bootstrap-campaign --create-project`) or in the Scion Web UI ([`scion-ui-walkthrough.md`](scion-ui-walkthrough.md)), with the OASE agent GCP service account assigned, the `tools` shared directory mounted, and OASE templates imported.
+- **External credentials (optional by capability)** — Gemini platform tools (AlphaFold 3, AlphaGenome Gemini platform backend) authenticate automatically via Scion's GCP service account metadata emulation (no static key file needed). Set `ALPHAGENOME_API_KEY` only if you need the AlphaGenome pip backend (`oase alphagenome ism`). See [`operating-environment.md`](operating-environment.md) for the full credential reference.
 
 ---
 
-## 2. Starting a program run
+## 2. Starting a Program
 
-Start the Research Operations Controller with a program directive:
-
-```bash
-scion start controller --type research-operations-controller "Read and follow <brief path>"
-```
-
-Or pass the directive inline:
-
-```bash
-scion start controller --type research-operations-controller \
-  "Program directive: Investigate <target> as a therapeutic target for <indication>. \
-   Modality: small molecule. Program directory: /workspace/<program-name>"
-```
-
-**This is the only step you perform.** The controller handles everything else:
-environment setup, verification, template sync, program directory creation, and
-starting the Science Program Lead.
-
-### What a program directive includes
-
+Start or message the Research Operations Controller (`controller`) with a **program directive** describing:
 - Scientific objective (target, indication, hypothesis)
 - Modality (small molecule, biologic, etc.)
-- Program directory path
-- Any configuration overrides or resource constraints
+- Program directory path (e.g., `/workspace/<program-name>`)
+- Any configuration overrides, seed data paths, or resource constraints
+
+Choose whichever interface matches your setup:
+
+- **External Agent Harness (`surface-bridge`)**: Ask your harness in plain English to start a new OASE campaign (or run `oase-bridge bootstrap-campaign ...`). See [`surface-bridge/examples/oase_interaction/README.md`](../surface-bridge/examples/oase_interaction/README.md).
+- **Scion Web UI**: Open your `operations` chat thread targeting `controller` and send the program directive directly.
+- **Scion CLI**:
+  ```bash
+  scion start controller --type research-operations-controller \
+    "Program directive: Investigate <target> as a therapeutic target for <indication>. \
+     Modality: small molecule. Program directory: /workspace/<program-name>"
+  ```
 
 ---
 
-## 3. What the controller does (automated)
+## 3. What `controller` Automates
 
-You do not need to run these steps — the controller executes them automatically
-(ROC template §0). Understanding the sequence helps with troubleshooting.
+You do not need to run these steps manually — `controller` executes them automatically on first startup (`templates/research-operations-controller/agents.md` §0). Understanding the sequence helps when monitoring or troubleshooting:
 
-### 3a. Environment setup
+1. **Runs `bootstrapper`** (`scion start bootstrap --type bootstrapper ...`):
+   - Ensures the OASE `tools/` checkout is available at `/workspace/tools`.
+   - Runs `tools/bootstrap-preflight.sh` and `tools/install.sh` into `${OASE_TOOLS_HOME}` (default `/scion-volumes/tools`), generating `env.sh` and the `ENV_VERSION` stamp.
+   - Verifies the environment with `oase doctor --json` (any `FAIL` halts bootstrap; `WARN` advisories are recorded as capability limitations).
+   - Initializes the program directory with `oase init <program-directory>` (or preserves an existing `.oase/` directory when resuming a prior phase).
+   - Reports `BOOTSTRAP_RESULT: READY` (or `FAILED` with `FAILED_STEP`, `ERROR`, and `REMEDY`) back to `controller` and terminates.
+2. **Starts `science-program-lead`**:
+   - Writes a startup brief containing the directive, program directory, and any `oase doctor` capability warnings, starts `science-program-lead`, and waits for acknowledgment.
+3. **Starts `<program>-head-of-discovery`**:
+   - Launches the advisory Head of Discovery role alongside `science-program-lead`.
+4. **Enters normal operations**:
+   - Accepts versioned work orders from `science-program-lead`, dispatches ephemeral specialists and `finding-validator`, and publishes accepted outputs.
 
-```bash
-cd /workspace/tools && ./install.sh        # fresh install
-cd /workspace/tools && ./install.sh --update  # update existing
-```
-
-Installs the Python venv, pip dependencies, and non-pip binaries (AutoDock Vina,
-fpocket). Then activates via:
-
-```bash
-source /scion-volumes/tools/env.sh
-```
-
-> `env.sh` — not the venv's `activate` directly. `env.sh` also adds provisioned
-> binaries to `PATH` and sets `OASE_TOOLS_HOME`.
-
-### 3b. Doctor verification
-
-```bash
-oase doctor --json
-```
-
-Checks that all tools, credentials, and dependencies are present. Any `"fail"`
-check stops bootstrap. Capability warnings (`"warn"`) are recorded for the
-session but do not block startup.
-
-### 3c. Template sync
-
-```bash
-scion template sync --all
-```
-
-Pushes all agent templates to the hub. Must complete before starting any agent.
-
-### 3d. Program directory
-
-```bash
-oase init <directory>
-```
-
-Creates the program root with `.oase/` marker and `raw/` tree. If continuing
-from a prior phase, the controller detects the existing `.oase/` and skips
-init.
-
-### 3e. Start the Science Program Lead
-
-The controller writes a brief containing the scientific objective, doctor
-findings, and capability limitations, then starts the science lead:
-
-```bash
-scion start science-program-lead --type science-program-lead "Read and follow <brief path>"
-```
-
-After the science lead acknowledges the brief, bootstrap is complete and normal
-operations begin.
+For details on how the `oase` CLI environment itself is provisioned, updated, or debugged, see [`tools/BOOTSTRAP.md`](../tools/BOOTSTRAP.md).
 
 ---
 
-## 4. Verifying the program is running
+## 4. Verifying the Program Is Running
 
-### Check agent status
+### Agent status
 
-```bash
-scion list
-```
-
-After bootstrap completes, expect:
+From `surface-bridge` (`oase-bridge agents --project "<project>"`), the Scion Web UI **Agents** page, or the `scion` CLI (`scion list`), expect these persistent agents after bootstrap completes:
 
 | Agent | Status | Role |
 |---|---|---|
 | `controller` | running | Research Operations Controller |
 | `science-program-lead` | running | Science Program Lead |
+| `<program>-head-of-discovery` | running | Head of Discovery (advisory) |
 
-### Check environment health
+(`bootstrap` terminates automatically once it reports `READY`.)
+
+### Environment health
+
+Inside an agent container or shell with the shared volume mounted:
 
 ```bash
 source /scion-volumes/tools/env.sh
 oase doctor
 ```
 
-- **`STOP`** verdict: a prerequisite is broken — fix before proceeding.
-- **`PROCEED`** verdict: environment is healthy. Warnings are expected and are
-  not failures.
+Judge health by the final verdict line: **`PROCEED`** means the environment is usable (warnings are expected for optional tools or credentials); **`STOP`** means a required prerequisite must be fixed before running.
 
-### Check program state
+### Program state
 
-```bash
-ls -la <program-directory>/.oase/
-```
+Check that `<program-directory>/.oase/` was created:
 
-The `.oase/` directory should contain:
-
-```
+```text
 .oase/
 ├── thresholds.yaml
 ├── program.yaml
@@ -175,139 +102,50 @@ The `.oase/` directory should contain:
 
 ---
 
-## 5. Providing pre-existing data
+## 5. Providing Pre-Existing Data
 
 ### Continuing from a prior phase
 
-If continuing from a prior phase, the existing program directory is the source of
-truth. Point the controller at it — do not re-run `oase init`. The controller
-detects the existing `.oase/` marker and preserves the control state.
+Point `controller` at the existing program directory rather than re-running `oase init`. `bootstrapper` detects the existing `.oase/` marker and preserves the control state.
 
-### External data (e.g., co-scientist results)
+### External data (e.g., Co-Scientist or Hypex exports)
 
-Place external data under the program's `raw/` tree before or during the program
-run:
+Place external inputs under the program's `raw/` tree before or during the run:
 
-```
+```text
 <program-directory>/raw/
-├── structures/       # PDB files, AlphaFold predictions
-├── docking/          # docking results
-├── assays/           # screening data, dose-response
-├── compounds/        # computed molecular descriptors
-├── literature/       # literature references
-└── hypotheses/       # co-scientist exports, adopted hypothesis sets
+├── structures/       # PDB/mmCIF files, AlphaFold predictions
+├── docking/          # Docking results
+├── assays/           # Screening data, dose-response
+├── compounds/        # Compound records and computed descriptors
+├── literature/       # Literature references
+└── hypotheses/       # Co-Scientist exports, adopted hypothesis sets
 ```
 
-For co-scientist tournament exports specifically:
+For Co-Scientist tournament exports:
+1. Place the export under `raw/hypotheses/` (or the path named in your directive).
+2. Mention the path in your directive so `science-program-lead` knows it is available.
+3. Note whether the export is partial (e.g., 5 of 72 generated ideas) so downstream analysis accounts for the denominator.
 
-1. Place the export under `raw/hypotheses/` or the location specified in the
-   program directive.
-2. Include this path in the controller's program directive so the science lead
-   knows the data exists.
-3. Note the export scope — partial exports (e.g., 5 of 72 ideas) must be
-   flagged so downstream analysis accounts for the denominator.
+*(If you use `surface-bridge`, `bootstrap_campaign` can also stage `bring_your_own` or `sciarchitect` seed packages automatically over WebDAV — see [`surface-bridge/examples/oase_interaction/README.md`](../surface-bridge/examples/oase_interaction/README.md).)*
 
 ---
 
 ## 6. Troubleshooting
 
-### Controller stops during bootstrap
-
-```bash
-scion list                    # check controller status
-scion output controller       # check last output for which step failed
-```
-
-The controller stops at the first failing step and reports the failure and remedy.
-Check the output against the bootstrap sequence (§3 above) to identify which step
-failed.
-
-### install.sh failure
-
-```bash
-cd /workspace/tools && ./install.sh
-```
-
-Common causes:
-- Missing build tools: `apt-get install -y build-essential python3-dev`
-- Network access required for binary downloads (Vina, fpocket)
-- Exit code 3: science stack failed (CLI still works; specialist skills affected)
-- Exit code 4: a binary did not install (e.g., fpocket build failed)
-
-### Doctor FAIL
-
-```bash
-oase doctor --json
-```
-
-Each failed check includes a `remedy` field. Common issues:
-
-| Check | Remedy |
-|---|---|
-| Missing binary (fpocket, vina) | Re-run `install.sh` or install system package |
-| Missing credential (GOOGLE_APPLICATION_CREDENTIALS) | Set the environment variable |
-| Missing Python package (rdkit, biopython) | Re-run `install.sh`; check build toolchain |
-
-### Template sync failure
-
-```bash
-scion template sync --all
-```
-
-Verify hub connectivity. If the hub is unreachable, check `scion` configuration
-and network access.
-
-### Science lead doesn't start
-
-Check the controller's last action:
-
-```bash
-scion list                    # is the controller still running?
-scion output controller       # what was the last step it completed?
-```
-
-If the controller is blocked, it is waiting for the science lead to acknowledge
-the brief. If the controller has stopped, check its output for the failure point.
-
----
-
-## 7. Environment-specific notes
-
-### Volume paths
-
-The default tools home is `/scion-volumes/tools/`. This path is set by:
-
-1. The `OASE_TOOLS_HOME` environment variable (highest precedence)
-2. The default compiled into `install.sh`
-
-If your deployment uses a different volume layout, set `OASE_TOOLS_HOME` before
-starting the controller, or ensure the controller's environment includes it.
-
-### Venv location
-
-The venv defaults to `tools/.venv` but can be placed on a shared volume via
-`OASE_VENV` so multiple agents use one environment without each building their
-own copy.
-
-### Pilot processes
-
-For retrospective cadence, friction logging, and documentation procedures during
-a pilot deployment, see [`docs/pilot-handoff.md`](pilot-handoff.md).
-
-### Container requirements
-
-Agents run in containers managed by scion. Ensure:
-- The container runtime is available
-- Shared volumes are mounted at the expected paths
-- Network access is available for template sync, binary downloads, and any
-  external API calls (AlphaFold, AlphaGenome)
+| Symptom | Where to check | Next step |
+|---|---|---|
+| `controller` stops during bootstrap | `oase-bridge logs --project "<project>" --agent controller` / `scion logs controller` / Scion UI logs | `controller` halts at the first failing step and relays `bootstrapper`'s `FAILED_STEP`, `ERROR`, and `REMEDY`. |
+| `bootstrap-preflight.sh`, `install.sh`, or `oase doctor` fails | Run `oase doctor --json` and inspect `remedy` fields | Follow the troubleshooting table in [`tools/BOOTSTRAP.md`](../tools/BOOTSTRAP.md#when-something-fails). |
+| External API or Gemini platform credential warning | `oase doctor` output | Cross-check expected auth mechanisms in [`operating-environment.md`](operating-environment.md). |
+| `surface-bridge` returns `SCION_HUB_IAP_ERROR` or `401`/`403` | Run `oase-bridge doctor --live` | Verify IAP or Hub credentials in [`surface-bridge/README.md`](../surface-bridge/README.md#3-authenticate-to-your-scion-hub--verify). |
+| `science-program-lead` has not started | Check `controller` logs and agent list | Confirm `bootstrap` completed with `READY` and that all OASE templates were imported into the Scion project. |
 
 ---
 
 ## Reference
 
-- ROC template (full bootstrap sequence): `templates/research-operations-controller/agents.md` §0
-- Science Program Lead template: `templates/science-program-lead/agents.md`
-- Orchestration design: `docs/orchestration-design-guidance.md` §2–§5
-- Install script flags: `tools/install.sh --help`
-- Pilot handoff notes: `docs/pilot-handoff.md`
+- Controller bootstrap sequence: [`templates/research-operations-controller/agents.md`](../templates/research-operations-controller/agents.md) §0
+- Bootstrapper procedure: [`templates/bootstrapper/agents.md`](../templates/bootstrapper/agents.md) and [`tools/BOOTSTRAP.md`](../tools/BOOTSTRAP.md)
+- Orchestration design: [`docs/orchestration-design-guidance.md`](orchestration-design-guidance.md)
+- External API credentials: [`docs/operating-environment.md`](operating-environment.md)

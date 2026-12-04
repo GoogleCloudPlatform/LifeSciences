@@ -12,27 +12,17 @@ This directory contains end-to-end conversational prompts, surface-specific MCP 
 
 ## Contents of This Directory
 
-| File | Purpose | Capability State |
+| File | Purpose | Mode |
 | :--- | :--- | :--- |
-| [`README.md`](README.md) | Copy-pasteable scientist prompts + exact behind-the-scenes MCP traces for **Gemini Agent** and **Antigravity** across project creation, all 3 bootstrap seed modes, WebDAV artifact reads, work orders, and verbatim gatekeeper relays | Reference Guide |
-| [`oase_surface_walkthrough.py`](oase_surface_walkthrough.py) | Runnable zero-dependency Python walkthrough exercising the `scion` MCP protocol (`--mode dry-run` offline end-to-end simulation, `--mode preview-bootstrap` offline A2UI card preview, and `--mode live-read` live read-only Hub inspection) | `LOCAL_DETERMINISTIC` (`dry-run`, `preview-bootstrap`) / `LIVE_OPERATIONAL` (`live-read`) |
-| [`byo_campaign_seed_template.json`](byo_campaign_seed_template.json) | Annotated `oase.campaign-seed.v1` JSON template (with `<REPLACE_WITH_...>` placeholders) for `seed_mode="bring_your_own"` campaigns | `LOCAL_DETERMINISTIC` Template |
+| [`README.md`](README.md) | Copy-pasteable scientist prompts and behind-the-scenes MCP traces for **Gemini Agent** and **Antigravity** across project creation, all 3 bootstrap seed modes, WebDAV artifact reads, work orders, and verbatim gatekeeper relays | Reference guide |
+| [`oase_surface_walkthrough.py`](oase_surface_walkthrough.py) | Runnable zero-dependency Python walkthrough exercising the `scion` MCP protocol (`--mode dry-run` offline end-to-end simulation, `--mode preview-bootstrap` offline A2UI card preview, and `--mode live-read` live read-only Hub inspection) | Offline (`dry-run`, `preview-bootstrap`) / Live (`live-read`) |
+| [`byo_campaign_seed_template.json`](byo_campaign_seed_template.json) | Annotated `oase.campaign-seed.v1` JSON template (with `<REPLACE_WITH_...>` placeholders) for `seed_mode="bring_your_own"` campaigns | Seed template |
 
 ---
 
-## Core Surface Rules (Enforced Automatically)
+## Governance Rules
 
-1. **1 Hub Project : 1 OASE Campaign : 1 Chat Session (`SESSION_PROJECT_LOCKED`)**:
-   - Every new OASE campaign runs in its own isolated Scion Hub project (`/workspace/<program-slug>/`).
-   - Once a chat session creates or attaches to a Scion Hub project, all subsequent `scion` calls in that chat session automatically target that project, and any attempt to target a second project in the same chat session fails closed with `SESSION_PROJECT_LOCKED`. Open a new chat tab for a second campaign.
-2. **Why Surfaces Route Through the `scion` MCP Server**:
-   - On **Gemini Agent**, the host-side `scion` MCP server (`~/gemini-agent-workspace/.gemini-agent/bin/scion_mcp_server`) runs with your host Application Default Credentials (ADC) or bearer token and is pre-allowlisted in `.gemini-agent/policies.jsonl`.
-   - On **Antigravity** and other MCP harnesses, `mcp_config.json` spawns the exact same `scion` MCP server over stdio.
-3. **Single-Writer State Contract (`<10 KB` Outbound Messages)**:
-   - Surfaces **read** `/workspace/` artifacts directly over Scion Hub WebDAV (`decision_log`, `dav_list`, `dav_read`, `dde_finding`).
-   - Surfaces **never** edit `decision-log.md`, `.oase/control/events.ndjson`, or findings over WebDAV. All instructions, stage-gate sign-offs, and new work orders are sent via `request_work_order` or `send_message` (`< 10,240` bytes).
-4. **Mandatory Verbatim Relay**:
-   - Every campaign reply, gate package, or blocker alert from `science-program-lead`, `controller`, `<program-slug>-head-of-discovery`, `hypex-supervisor`, `finding-validator`, or domain specialists is shown to you **verbatim and in full** before any surface commentary.
+All examples below follow the surface governance rules defined in [`rules/oase-surface-governance.md`](../../rules/oase-surface-governance.md) (one Hub project per chat session via `SESSION_PROJECT_LOCKED`, WebDAV reads paired with `<10 KB` A2A writes, and mandatory verbatim relay of OASE agent replies and alerts).
 
 ---
 
@@ -364,13 +354,13 @@ call_mcp_tool(
 ### A. Run the Companion End-to-End Walkthrough Script (`oase_surface_walkthrough.py`)
 
 ```bash
-# 1. Offline end-to-end MCP protocol simulation (`LOCAL_DETERMINISTIC`, zero network calls):
+# 1. Offline end-to-end MCP protocol simulation (zero network calls):
 #    Exercises Gemini Agent + Antigravity JSON-RPC framing across A2UI_INPUT_REQUIRED,
 #    create_project + bootstrap_campaign, SESSION_PROJECT_LOCKED, decision_log,
 #    dde_finding, request_work_order, inbound verbatim wakeup polling, and send_message.
 python3 examples/oase_interaction/oase_surface_walkthrough.py --mode dry-run
 
-# 2. Offline A2UI Campaign Bootstrap Card preview (`LOCAL_DETERMINISTIC`, zero Hub writes):
+# 2. Offline A2UI Campaign Bootstrap Card preview (zero Hub writes):
 python3 examples/oase_interaction/oase_surface_walkthrough.py \
   --mode preview-bootstrap \
   --program-slug "<program-slug>" \
@@ -380,7 +370,7 @@ python3 examples/oase_interaction/oase_surface_walkthrough.py \
   --modality "<modality>" \
   --out-html /tmp/oase_bootstrap_preview.html
 
-# 3. Live read-only Hub & project check (`LIVE_OPERATIONAL` against configured SCION_HUB_URL):
+# 3. Live read-only Hub & project check against your configured SCION_HUB_URL:
 python3 examples/oase_interaction/oase_surface_walkthrough.py --mode live-read
 python3 examples/oase_interaction/oase_surface_walkthrough.py --mode live-read --project "<project-slug>"
 ```
