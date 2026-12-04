@@ -172,7 +172,10 @@ def test_cloudbuild_agent_steps_use_python_313_uv_image():
     steps_by_id = {step["id"]: step for step in config["steps"]}
 
     for step_id in ("deploy-agent-runtime", "register-agent"):
-        assert steps_by_id[step_id]["name"] == "ghcr.io/astral-sh/uv:python3.13-bookworm-slim"
+        assert (
+            steps_by_id[step_id]["name"]
+            == "ghcr.io/astral-sh/uv:0.13.5-python3.13-trixie-slim@sha256:331fbb158258608b9391e802305a9a2c9e42d689435c1d98706647122a122ab0"
+        )
 
 
 def test_cloudbuild_omits_private_pool_incompatible_options():
