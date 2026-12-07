@@ -4,7 +4,7 @@
 biopython>=1.88
 certifi>=2026.10.19
 click>=8.1.8
-filelock>=4.2.1
+filelock>=4.3.0
 grpcio>=1.84.1
 pillow>=13.0.0
 requests>=2.33.0

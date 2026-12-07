@@ -74,7 +74,7 @@ pre-commit = "*"
 
 # Explicit security lower bounds for transitive packages
 brotli-python = ">=1.2.1"
-filelock = ">=4.2.1"
+filelock = ">=4.3.0"
 gitpython = ">=3.2.1"
 h2 = ">=4.4.1"
 msgpack-python = ">=1.2.3"

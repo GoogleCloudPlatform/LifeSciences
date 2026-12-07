@@ -23,6 +23,18 @@ updates:
   # so each application runs in its own Dependabot job without hitting runner timeouts
   # or scanning non-uv pyproject.toml directories. Add an entry here when adding a new uv app.
   - package-ecosystem: "uv"
+    directory: "/applications/pharma-on-gemini-enterprise/alphagenome-fastq-to-atlas-agent"
+    schedule:
+      interval: "weekly"
+    versioning-strategy: "increase-if-necessary"
+    open-pull-requests-limit: 0
+    groups:
+      uv-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+
+  - package-ecosystem: "uv"
     directory: "/applications/pharma-on-gemini-enterprise/argus-on-gemini-enterprise"
     schedule:
       interval: "weekly"
