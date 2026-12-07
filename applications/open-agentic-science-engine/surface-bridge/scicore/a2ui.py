@@ -32,6 +32,11 @@ from typing import Any
 from scicore.decision_record import UnsurfacedDegradationRelay
 
 
+def _sh_quote(value: str) -> str:
+    """POSIX-quote a single-line CLI argument, collapsing CR/LF/NUL to match JS ``shQuote``."""
+    return shlex.quote(re.sub(r"[\r\n\x00]+", " ", str(value)))
+
+
 def _json_for_script(obj: Any) -> str:
     """Serialize ``obj`` for safe embedding inside an HTML ``<script>`` block.
 
@@ -870,7 +875,7 @@ class A2UIRenderer:
         const fullDirective = parts.join(". ") + ".";
         document.getElementById("live_directive_{dom_id}").textContent = fullDirective;
 
-        const shQuote = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
+        const shQuote = (s) => "'" + String(s).replace(/[\\r\\n\\0]+/g, " ").replace(/'/g, "'\\\\''") + "'";
         const projFlag = hubProjId
           ? ("--project-id " + shQuote(hubProjId) + (projName ? (" --project-name " + shQuote(projName)) : ""))
           : ("--create-project" + (projName ? (" --project-name " + shQuote(projName)) : ""));
@@ -1203,9 +1208,9 @@ class A2UICardFactory:
         canonical_directive = ". ".join(directive_parts) + "."
 
         proj_flag = (
-            f"--project-id {shlex.quote(hub_project_id)}"
+            f"--project-id {_sh_quote(hub_project_id)}"
             + (
-                f" --project-name {shlex.quote(proj_name_clean)}"
+                f" --project-name {_sh_quote(proj_name_clean)}"
                 if proj_name_clean
                 else ""
             )
@@ -1213,7 +1218,7 @@ class A2UICardFactory:
             else (
                 "--create-project"
                 + (
-                    f" --project-name {shlex.quote(proj_name_clean)}"
+                    f" --project-name {_sh_quote(proj_name_clean)}"
                     if proj_name_clean
                     else ""
                 )
@@ -1223,8 +1228,8 @@ class A2UICardFactory:
             "--seed-mode hypex"
             if mode_clean == "hypex"
             else (
-                f"--seed-mode {shlex.quote(mode_clean)} "
-                f"--stage-entry-point {shlex.quote(entry_clean)} "
+                f"--seed-mode {_sh_quote(mode_clean)} "
+                f"--stage-entry-point {_sh_quote(entry_clean)} "
                 "--seed-file campaign-seed.json"
             )
         )
@@ -1269,10 +1274,10 @@ class A2UICardFactory:
                 label="Bootstrap Campaign on OASE",
                 variant="primary",
                 command_snippet=(
-                    f"oase-bridge bootstrap-campaign --program-slug {shlex.quote(slug_clean)} "
-                    f"--directive {shlex.quote(directive_clean)} --gate-policy {shlex.quote(policy_clean)} "
-                    f"--harness {shlex.quote(harness_clean)} --model {shlex.quote(model_clean)} "
-                    f"--service-account {shlex.quote(sa_clean)} {seed_cli_flags} {proj_flag}"
+                    f"oase-bridge bootstrap-campaign --program-slug {_sh_quote(slug_clean)} "
+                    f"--directive {_sh_quote(directive_clean)} --gate-policy {_sh_quote(policy_clean)} "
+                    f"--harness {_sh_quote(harness_clean)} --model {_sh_quote(model_clean)} "
+                    f"--service-account {_sh_quote(sa_clean)} {seed_cli_flags} {proj_flag}"
                 ),
             ),
             A2UIAction(
@@ -1281,8 +1286,8 @@ class A2UICardFactory:
                 variant="secondary",
                 command_snippet=(
                     "scion start controller --type research-operations-controller "
-                    f"--project {shlex.quote(hub_project_id or proj_name_clean or '<project-id>')} "
-                    f"{shlex.quote(canonical_directive)}"
+                    f"--project {_sh_quote(hub_project_id or proj_name_clean or '<project-id>')} "
+                    f"{_sh_quote(canonical_directive)}"
                 ),
             ),
             A2UIAction(

@@ -28,9 +28,11 @@ This is Phase 3 of issue #22 — control plane CLI.
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import shutil
+import stat
 import tempfile
 import zipfile
 from pathlib import Path
@@ -50,7 +52,7 @@ from ..core.context import ARTIFACT_DIRS, normalize_artifact_class
 from ..core.controlstore import normalize_deliverables
 from ..core.env import CLI_VERSION
 from ..core.errors import ArtifactError, Refusal, UsageError
-from ..core.paths import confine_path
+from ..core.paths import confine_path, is_safe_to_open
 
 # ---------------------------------------------------------------------------
 # Viewer mapping — file extension to viewer HTML file
@@ -241,16 +243,25 @@ def _collect_artifact_classes(
         art_dir = project_root / rel_dir
 
         artifacts: list[dict[str, str]] = []
-        if art_dir.is_dir():
+        raw_root = project_root / "raw"
+        if (
+            art_dir.is_dir()
+            and not _is_link_or_junction(raw_root)
+            and not _is_link_or_junction(art_dir)
+        ):
             root_resolved = project_root.resolve()
             for child in sorted(art_dir.iterdir()):
-                if not child.is_file():
+                if _is_link_or_junction(child) or not child.is_file():
+                    continue
+                if _is_excluded_raw_name(child.name) or _is_excluded_raw_suffix(
+                    child.name
+                ):
                     continue
                 if child.name.endswith(".meta.json") or child.name.endswith(
                     ".analysis.json"
                 ):
                     continue
-                # Confine symlinks
+                # Confine resolved path within project root
                 if not child.resolve().is_relative_to(root_resolved):
                     continue
                 artifacts.append(
@@ -1555,6 +1566,21 @@ def build_cmd(
             ),
         )
 
+    # 5b. Bundle raw/ into tmp_dir before the atomic swap so any failure leaves
+    # any previous site build intact.
+    if bundled:
+        raw_src = project.root / "raw"
+        if raw_src.is_dir() and not _is_link_or_junction(raw_src):
+            try:
+                _bundle_raw_dir(
+                    raw_src,
+                    tmp_dir / "raw",
+                    exclude_dirs=(tmp_dir, out_path),
+                )
+            except Exception:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                raise
+
     # Move into final location atomically
     trash_dir = None
     if out_path.exists():
@@ -1571,25 +1597,6 @@ def build_cmd(
     # Clean up old site only after new is safely in place
     if trash_dir is not None and trash_dir.exists():
         shutil.rmtree(trash_dir, ignore_errors=True)
-
-    # 5b. Bundle raw/ artifacts into the site output for self-containment
-    if bundled:
-        raw_src = project.root / "raw"
-        if raw_src.is_dir():
-            raw_dst = out_path / "raw"
-            if raw_dst.exists():
-                shutil.rmtree(raw_dst)
-            shutil.copytree(
-                raw_src,
-                raw_dst,
-                symlinks=True,
-                ignore=shutil.ignore_patterns(
-                    ".*",
-                    "__pycache__",
-                    "*.pyc",
-                    ".DS_Store",
-                ),
-            )
 
     # 6. Record build in publish-state.json
     accepted_revisions = [f"{wo['id']}-r{wo['revision']}" for wo in work_orders]
@@ -1640,6 +1647,110 @@ def build_cmd(
     emit.line(f"  Artifact classes: {len(artifact_classes)}")
     emit.path(out_path, role="site_output")
     emit.flush()
+
+
+# Active browser-executable extensions excluded when bundling raw/ into static
+# site output to prevent stored XSS from untrusted third-party raw captures.
+_BUNDLED_RAW_EXCLUDED_SUFFIXES: frozenset[str] = frozenset(
+    {
+        ".pyc",
+        ".html",
+        ".htm",
+        ".xhtml",
+        ".xht",
+        ".shtml",
+        ".mhtml",
+        ".mht",
+        ".svg",
+        ".svgz",
+        ".xml",
+        ".xsl",
+        ".xslt",
+        ".rdf",
+        ".mml",
+        ".js",
+        ".mjs",
+        ".cjs",
+    }
+)
+_BUNDLED_RAW_EXCLUDED_NAMES: frozenset[str] = frozenset(
+    {
+        "__pycache__",
+        ".DS_Store",
+    }
+)
+
+
+def _is_link_or_junction(obj: Path | os.DirEntry[str]) -> bool:
+    """Return True if *obj* is a symlink or a Windows NTFS junction."""
+    if obj.is_symlink():
+        return True
+    is_junc = getattr(obj, "is_junction", None)
+    return bool(callable(is_junc) and is_junc())
+
+
+def _is_excluded_raw_name(name: str) -> bool:
+    return name.startswith(".") or name in _BUNDLED_RAW_EXCLUDED_NAMES
+
+
+def _is_excluded_raw_suffix(name: str) -> bool:
+    cleaned = name.rstrip(". ")
+    return Path(cleaned).suffix.lower() in _BUNDLED_RAW_EXCLUDED_SUFFIXES
+
+
+def _bundle_raw_dir(
+    raw_src: Path,
+    raw_dst: Path,
+    *,
+    exclude_dirs: tuple[Path, ...] = (),
+) -> None:
+    """Copy regular, non-executable files from *raw_src* into *raw_dst*.
+
+    Symlinks and NTFS junctions (files and directories) are skipped rather than
+    dereferenced or preserved, preventing file disclosure during static serving
+    or ``oase site export``. Hidden entries, bytecode, and active browser-executable
+    formats (HTML/XHTML/XML/SVG/JS) are also excluded.
+    """
+    if _is_link_or_junction(raw_src) or not raw_src.is_dir():
+        return
+    excluded_resolved = tuple(p.resolve() for p in (raw_dst, *exclude_dirs))
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_binary = getattr(os, "O_BINARY", 0)
+
+    def _copy_tree(src_dir: Path, dst_dir: Path) -> None:
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        with os.scandir(src_dir) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        for entry in entries:
+            name = entry.name
+            if _is_excluded_raw_name(name) or _is_link_or_junction(entry):
+                continue
+            src_path = Path(entry.path)
+            src_resolved = src_path.resolve()
+            if any(
+                src_resolved == ex or src_resolved.is_relative_to(ex)
+                for ex in excluded_resolved
+            ):
+                continue
+            dst_path = dst_dir / name
+            if entry.is_dir(follow_symlinks=False):
+                _copy_tree(src_path, dst_path)
+            elif entry.is_file(follow_symlinks=False):
+                if _is_excluded_raw_suffix(name):
+                    continue
+                try:
+                    fd = os.open(src_path, os.O_RDONLY | o_nofollow | o_binary)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOENT, errno.EISDIR):
+                        continue
+                    raise
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    os.close(fd)
+                    continue
+                with os.fdopen(fd, "rb") as src_fh, open(dst_path, "wb") as dst_fh:
+                    shutil.copyfileobj(src_fh, dst_fh)
+
+    _copy_tree(raw_src, raw_dst)
 
 
 def _deterministic_build_id(work_orders: list[dict[str, Any]]) -> str:
@@ -1795,16 +1906,53 @@ def export_cmd(state: AppState, output: str | None, site_dir: str) -> None:
         output = str(project_root / f"{slug}-site.zip")
 
     out_path = Path(output)
+    if not is_safe_to_open(out_path):
+        raise Refusal(
+            f"refusing to write zip archive through symlink: {out_path}",
+            remedy="remove the symlink or specify a regular output path with -o",
+        )
 
+    site_resolved = site_path.resolve()
+    out_resolved = out_path.resolve()
     with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for root_dir, dirs, files in os.walk(site_path):
-            # Skip hidden dirs
-            dirs[:] = [d for d in dirs if not d.startswith(".")]
+        for root_dir, dirs, files in os.walk(site_path, followlinks=False):
+            root_path = Path(root_dir)
+            rel_root = root_path.relative_to(site_path)
+            in_raw = bool(rel_root.parts and rel_root.parts[0].lower() == "raw")
+            # Skip hidden dirs, symlinked/junctioned dirs, and excluded raw/ dirs (e.g. __pycache__)
+            dirs[:] = [
+                d
+                for d in dirs
+                if not d.startswith(".")
+                and not _is_link_or_junction(root_path / d)
+                and not (in_raw and _is_excluded_raw_name(d))
+            ]
             for f in files:
                 if f.startswith("."):
                     continue
-                full = Path(root_dir) / f
+                full = root_path / f
+                if _is_link_or_junction(full):
+                    continue
+                try:
+                    if not stat.S_ISREG(full.lstat().st_mode):
+                        continue
+                    full_resolved = full.resolve()
+                except (OSError, RuntimeError):
+                    continue
+                if full_resolved == out_resolved or not full_resolved.is_relative_to(
+                    site_resolved
+                ):
+                    continue
                 arcname = full.relative_to(site_path)
+                if (
+                    arcname.parts
+                    and arcname.parts[0].lower() == "raw"
+                    and (
+                        _is_excluded_raw_name(full.name)
+                        or _is_excluded_raw_suffix(full.name)
+                    )
+                ):
+                    continue
                 zf.write(full, arcname)
 
     click.echo(f"Site exported to {out_path} ({out_path.stat().st_size} bytes)")

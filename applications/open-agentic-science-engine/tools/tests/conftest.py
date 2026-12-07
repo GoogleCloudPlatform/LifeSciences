@@ -66,11 +66,17 @@ def pytest_collection_finish(session: pytest.Session) -> None:
 
 @pytest.fixture(autouse=True)
 def _core_modules_are_real():
-    """Check before and after each test that core packages are not mocked."""
+    """Check before and after each test that core packages are not mocked, and reset phase-2 latches."""
     message = _leaked_core_module("before this test")
     if message:
         pytest.fail(message, pytrace=False)
     yield
+    from oase.core import http as oase_http
+    from oase.core import provenance as oase_provenance
+
+    oase_http._network_forbidden = None
+    oase_provenance.allow_overwrite(False)
+    oase_provenance.allow_overwrite_cross_wo(False)
     message = _leaked_core_module("after this test")
     if message:
         pytest.fail(message, pytrace=False)

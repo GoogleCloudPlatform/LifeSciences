@@ -152,6 +152,7 @@ from tools.mcp_server.project_bootstrap import (  # noqa: E402, F401
     DEFAULT_OASE_TEMPLATE_SOURCE_URLS,
     DEFAULT_SCION_AGENT_MODEL,
     DEFAULT_SCION_HARNESS_CONFIG,
+    TRUSTED_OASE_TEMPLATE_SOURCE_PREFIXES,
     _configure_project_service_account,
     _default_scion_service_account_email,
     _default_scion_service_account_gcp_project,
@@ -168,6 +169,7 @@ from tools.mcp_server.project_bootstrap import (  # noqa: E402, F401
     _stage_campaign_seed_webdav,
     _tool_bootstrap_campaign,
     _tool_create_project,
+    _validate_template_source_url,
     _verify_controller_template,
 )
 from tools.mcp_server.session_store import (  # noqa: E402, F401

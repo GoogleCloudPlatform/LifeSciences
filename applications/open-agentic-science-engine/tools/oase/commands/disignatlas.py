@@ -45,6 +45,7 @@ import logging
 import re
 import statistics
 from collections import Counter
+from pathlib import Path
 from typing import Any
 
 import click
@@ -58,7 +59,9 @@ from ..common import (
     pass_state,
 )
 from ..core import http, provenance
+from ..core.context import resolve_artifact_subdir
 from ..core.errors import ArtifactError, EndpointUnavailable, Refusal, SchemaError
+from ..core.paths import confine_path, is_safe_to_open, sanitize_slug
 from ..core.qps import qps_for_host
 
 _log = logging.getLogger(__name__)
@@ -95,10 +98,45 @@ _DISEASE_FIELDS = (
 )
 
 
+def _is_link_or_junction(path: Path) -> bool:
+    if not is_safe_to_open(path):
+        return True
+    is_junc = getattr(path, "is_junction", None)
+    return bool(callable(is_junc) and is_junc())
+
+
+def _resolve_safe_output_dir(project_root: Path, out: str | None) -> Path:
+    """Confine output directory to *project_root* and reject symlink/junction ancestors."""
+    if out is not None:
+        raw_out = Path(out)
+        candidate = raw_out if raw_out.is_absolute() else project_root / raw_out
+    else:
+        candidate = project_root / resolve_artifact_subdir(ARTIFACT_CLASS)
+    root_resolved = project_root.resolve()
+    cur = candidate
+    while cur != project_root and cur != root_resolved and cur != cur.parent:
+        if _is_link_or_junction(cur):
+            raise Refusal(
+                f"refusing to write DisigNAtlas output through symlink/junction: {cur}",
+                remedy="remove the symlink/junction and re-run `oase disignatlas search`",
+            )
+        cur = cur.parent
+    confined = confine_path(project_root, candidate)
+    if confined is None:
+        raise Refusal(
+            f"output directory escapes project root: {candidate}",
+            remedy="use an --out path within the project directory",
+        )
+    return confined
+
+
 def _slugify(query: str) -> str:
-    """Derive a filesystem-safe slug from a search query string."""
-    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", query).strip("-").lower()
-    return slug[:80] or "disignatlas-search"
+    """Derive a filesystem-safe, non-hidden slug from a search query string."""
+    try:
+        slug = sanitize_slug(query, max_length=80).lower().lstrip(".-")
+    except ValueError:
+        slug = ""
+    return slug or "disignatlas-search"
 
 
 def _parse_js_array(html: str) -> list[list[Any]]:
@@ -311,11 +349,21 @@ def search_cmd(
     expressed genes.
     """
     emit = emitter(as_json, quiet)
-    target_dir = state.project().artifact_dir(ARTIFACT_CLASS, out)
-
+    project = state.project()
     slug = _slugify(query)
+    target_dir = _resolve_safe_output_dir(project.root, out)
+    verbatim_path = target_dir / f"{slug}.disignatlas.html.txt"
+    artifact_path = target_dir / f"{slug}.disignatlas.artifact.json"
+    meta_target = target_dir / f"{slug}.disignatlas.meta.json"
+    for candidate in (target_dir, verbatim_path, artifact_path, meta_target):
+        if _is_link_or_junction(candidate):
+            raise Refusal(
+                f"refusing to write DisigNAtlas output through symlink/junction: {candidate}",
+                remedy="remove the symlink/junction and re-run `oase disignatlas search`",
+            )
 
     raw, artifact = _fetch_disignatlas(query, mode, organism)
+    target_dir.mkdir(parents=True, exist_ok=True)
 
     search_method = "gene_search" if mode == "gene" else "dataset_search"
     endpoint = (
@@ -335,18 +383,22 @@ def search_cmd(
     sidecar.note("source", "DisigNAtlas (www.inbirg.com/disignatlas)")
     sidecar.note("n_records", artifact["summary"]["n_records"])
 
-    # Write verbatim HTML response.
-    verbatim_path = target_dir / f"{slug}.disignatlas.html"
+    # Re-check targets before writing; store verbatim HTML with a non-executable .txt extension.
+    for candidate in (target_dir, verbatim_path, artifact_path, meta_target):
+        if _is_link_or_junction(candidate):
+            raise Refusal(
+                f"refusing to write DisigNAtlas output through symlink/junction: {candidate}",
+                remedy="remove the symlink/junction and re-run `oase disignatlas search`",
+            )
     verbatim_path.write_bytes(raw)
     sidecar.add_output(verbatim_path)
 
     # Write structured artifact.
-    artifact_path = target_dir / f"{slug}.disignatlas.artifact.json"
     artifact_path.write_text(json.dumps(artifact, indent=2) + "\n", encoding="utf-8")
     sidecar.add_output(artifact_path)
 
     # Write sidecar.
-    meta_path = sidecar.write(target_dir / f"{slug}.disignatlas.meta.json")
+    meta_path = sidecar.write(meta_target)
 
     n_records = artifact["summary"]["n_records"]
     emit.data("query", query)

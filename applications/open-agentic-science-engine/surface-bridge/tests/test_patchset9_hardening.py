@@ -611,6 +611,9 @@ class TestSection16A2UIShellQuoteAndEtagStore:
         )
         html = a2ui.A2UIRenderer.render_html(card)
         assert "const shQuote = (s) =>" in html
+        # Emitted JS must contain an escaped backslash so JS evaluates "'\\''" to '\''
+        assert """.replace(/'/g, "'\\\\''")""" in html
+        assert """.replace(/'/g, "'\\''")""" not in html
         # Python shlex.quote uses single-quote escaping in the CLI command
         assert (
             "Alzheimer&#x27;&quot;&#x27;&quot;&#x27;s $(whoami) &quot;quoted&quot;"

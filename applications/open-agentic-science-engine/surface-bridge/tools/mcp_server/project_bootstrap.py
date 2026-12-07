@@ -21,6 +21,7 @@ import json
 import os
 import re
 import secrets
+import urllib.parse
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -252,6 +253,164 @@ def _configure_project_service_account(
 DEFAULT_OASE_TEMPLATE_SOURCE_URLS: tuple[str, ...] = (
     "https://github.com/GoogleCloudPlatform/LifeSciences/tree/main/applications/open-agentic-science-engine/templates",
 )
+TRUSTED_OASE_TEMPLATE_SOURCE_PREFIXES: tuple[str, ...] = (
+    "https://github.com/GoogleCloudPlatform/LifeSciences/",
+)
+
+
+def _parse_https_origin_prefix(
+    raw_url: Any, *, what: str
+) -> tuple[str, int, tuple[str, ...]]:
+    """Parse and validate a strict HTTPS URL into ``(host_lower, port, path_segments)``."""
+    if not isinstance(raw_url, str):
+        raise ValueError(
+            f"UNTRUSTED_TEMPLATE_SOURCE_URL: Invalid {what} {raw_url!r}: expected an https:// URL string."
+        )
+    clean = raw_url.strip()
+    if (
+        not clean
+        or clean.startswith("-")
+        or "\x00" in clean
+        or "\\" in clean
+        or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in clean)
+    ):
+        raise ValueError(
+            f"UNTRUSTED_TEMPLATE_SOURCE_URL: Invalid {what} {raw_url!r}: "
+            "unsafe characters, whitespace, or leading '-'."
+        )
+    try:
+        parsed = urllib.parse.urlsplit(clean)
+        host = (parsed.hostname or "").lower()
+        raw_port = parsed.port
+    except ValueError as exc:
+        raise ValueError(
+            f"UNTRUSTED_TEMPLATE_SOURCE_URL: Malformed {what} {raw_url!r}: {exc}"
+        ) from exc
+    if parsed.netloc.endswith(":"):
+        raise ValueError(
+            f"UNTRUSTED_TEMPLATE_SOURCE_URL: Malformed {what} {raw_url!r}: empty port specifier."
+        )
+    port = 443 if raw_port is None else raw_port
+    if port < 1 or port > 65535:
+        raise ValueError(
+            f"UNTRUSTED_TEMPLATE_SOURCE_URL: Invalid port {port} in {what} {raw_url!r}."
+        )
+    if parsed.scheme != "https" or not host:
+        raise ValueError(
+            f"UNTRUSTED_TEMPLATE_SOURCE_URL: {what} {raw_url!r} must use https:// with a valid host."
+        )
+    if (
+        parsed.username
+        or parsed.password
+        or "@" in parsed.netloc
+        or parsed.query
+        or parsed.fragment
+        or "?" in clean
+        or "#" in clean
+    ):
+        raise ValueError(
+            f"UNTRUSTED_TEMPLATE_SOURCE_URL: {what} {raw_url!r} must not contain userinfo, query, or fragment."
+        )
+    raw_path = parsed.path or ""
+    if re.search(r"%(?:00|2f|5c)", raw_path, re.IGNORECASE):
+        raise ValueError(
+            f"UNTRUSTED_TEMPLATE_SOURCE_URL: {what} {raw_url!r} contains forbidden percent-encoded separators."
+        )
+    segments: list[str] = []
+    for raw_seg in raw_path.split("/"):
+        if not raw_seg:
+            continue
+        decoded = raw_seg
+        for _ in range(5):
+            unquoted = urllib.parse.unquote(decoded)
+            if unquoted == decoded:
+                break
+            decoded = unquoted
+        else:
+            if urllib.parse.unquote(decoded) != decoded:
+                raise ValueError(
+                    f"UNTRUSTED_TEMPLATE_SOURCE_URL: {what} {raw_url!r} contains nested percent-encoding in segment {raw_seg!r}."
+                )
+        if (
+            decoded in (".", "..")
+            or "/" in decoded
+            or "\\" in decoded
+            or any(ord(c) < 32 or ord(c) == 127 for c in decoded)
+        ):
+            raise ValueError(
+                f"UNTRUSTED_TEMPLATE_SOURCE_URL: {what} {raw_url!r} contains unsafe or traversal path segment {raw_seg!r}."
+            )
+        segments.append(decoded)
+    return host, port, tuple(segments)
+
+
+def _allowed_template_source_prefixes() -> list[tuple[str, int, tuple[str, ...]]]:
+    """Return parsed trusted HTTPS template repository origin/path prefixes."""
+    raw_prefixes = list(TRUSTED_OASE_TEMPLATE_SOURCE_PREFIXES)
+    extra = os.environ.get("OASE_ALLOWED_TEMPLATE_SOURCE_PREFIXES", "")
+    if extra:
+        entries = [entry.strip() for entry in extra.split(",") if entry.strip()]
+        if not entries:
+            raise ValueError(
+                "UNTRUSTED_TEMPLATE_SOURCE_URL: OASE_ALLOWED_TEMPLATE_SOURCE_PREFIXES is set "
+                "but contains no valid HTTPS origin prefixes."
+            )
+        raw_prefixes.extend(entries)
+    return [
+        _parse_https_origin_prefix(
+            p, what="OASE_ALLOWED_TEMPLATE_SOURCE_PREFIXES entry"
+        )
+        for p in raw_prefixes
+    ]
+
+
+def _normalize_github_prefix(segs: tuple[str, ...]) -> tuple[str, ...]:
+    """Lowercase only owner/repo (first two segments); preserve case for deeper paths."""
+    return tuple(s.lower() if idx < 2 else s for idx, s in enumerate(segs))
+
+
+def _validate_template_source_url(url: Any) -> str:
+    """Validate ``template_source_url`` against HTTPS and trusted repository origin allowlist."""
+    host, port, segments = _parse_https_origin_prefix(url, what="template_source_url")
+    clean = url.strip()
+    allowed = _allowed_template_source_prefixes()
+    for allow_host, allow_port, allow_segs in allowed:
+        if host != allow_host or port != allow_port:
+            continue
+        if len(segments) < len(allow_segs):
+            continue
+        if allow_host == "github.com":
+            cand_prefix = _normalize_github_prefix(segments[: len(allow_segs)])
+            req_prefix = _normalize_github_prefix(allow_segs)
+        else:
+            cand_prefix = segments[: len(allow_segs)]
+            req_prefix = allow_segs
+        if cand_prefix == req_prefix:
+            return clean
+    allowed_display = ", ".join(
+        f"https://{f'[{h}]' if ':' in h else h}{'' if p == 443 else f':{p}'}/{'/'.join(s)}"
+        for h, p, s in allowed
+    )
+    raise ValueError(
+        f"UNTRUSTED_TEMPLATE_SOURCE_URL: Refusing template_source_url {url!r}; "
+        f"must be an https:// URL under an allowed template repository prefix [{allowed_display}]. "
+        "Set OASE_ALLOWED_TEMPLATE_SOURCE_PREFIXES to authorize an additional trusted HTTPS origin."
+    )
+
+
+def _resolve_template_source_url_arg(args: dict[str, Any]) -> str | None:
+    """Extract and validate an explicit ``template_source_url`` argument, failing closed on invalid/blank overrides."""
+    if "template_source_url" not in args or args["template_source_url"] is None:
+        return None
+    raw = args["template_source_url"]
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(
+            f"UNTRUSTED_TEMPLATE_SOURCE_URL: Invalid template_source_url {raw!r}: "
+            "must be a non-empty https:// URL string (or omit to use defaults)."
+        )
+    return _validate_template_source_url(raw)
+
+
 CRITICAL_OASE_TEMPLATES: tuple[str, ...] = (
     "research-operations-controller",
     "science-program-lead",
@@ -421,6 +580,10 @@ def _ensure_project_oase_templates(
     pid = (project_id or "").strip()
     if not pid:
         raise ValueError("`project_id` is required to ensure OASE project templates.")
+    _allowed_template_source_prefixes()
+    validated_source_urls = tuple(
+        _validate_template_source_url(src_url) for src_url in source_urls
+    )
     hub_url = _hub_url()
     list_url = f"{hub_url}/api/v1/templates?scope=project&scopeId={pid}"
     raw = _sso_http(list_url, method="GET")
@@ -443,10 +606,7 @@ def _ensure_project_oase_templates(
 
     if missing:
         import_url = f"{hub_url}/api/v1/projects/{pid}/import-templates"
-        for src_url in source_urls:
-            u = str(src_url or "").strip()
-            if not u:
-                continue
+        for u in validated_source_urls:
             imp_raw = _sso_http(
                 import_url,
                 method="POST",
@@ -764,6 +924,10 @@ def _tool_create_project(args: dict[str, Any]) -> str:
     ).strip()
     default_model = str(args.get("default_model") or DEFAULT_SCION_AGENT_MODEL).strip()
     configure_sa = bool(args.get("configure_service_account", True))
+    import_templates = bool(args.get("import_templates", True))
+    template_source_url = _resolve_template_source_url_arg(args)
+    if import_templates:
+        _allowed_template_source_prefixes()
     raw_members = _normalize_members_arg(args.get("members"))
 
     missing_fields: list[dict[str, Any]] = []
@@ -815,8 +979,6 @@ def _tool_create_project(args: dict[str, Any]) -> str:
 
     label_map = _dde_client_module().labels_to_map(args.get("labels"))
     ensure_shared_dirs = bool(args.get("ensure_shared_dirs", True))
-    import_templates = bool(args.get("import_templates", True))
-    template_source_url = str(args.get("template_source_url") or "").strip()
     source_urls = (
         (template_source_url, *DEFAULT_OASE_TEMPLATE_SOURCE_URLS)
         if template_source_url
@@ -1196,6 +1358,9 @@ def _tool_bootstrap_campaign(args: dict[str, Any]) -> str:
         [str(x) for x in args["labels"]] if isinstance(args.get("labels"), list) else []
     )
     raw_members = _normalize_members_arg(args.get("members"))
+    template_source_url_arg = _resolve_template_source_url_arg(args)
+    if bool(args.get("import_templates", True)):
+        _allowed_template_source_prefixes()
     dry_run = bool(args.get("dry_run", False))
     create_new_project = bool(
         args.get("create_project") or args.get("create_project_if_missing") or False
@@ -1488,7 +1653,7 @@ def _tool_bootstrap_campaign(args: dict[str, Any]) -> str:
                 "default_model": default_model,
                 "ensure_shared_dirs": args.get("ensure_shared_dirs", True),
                 "import_templates": args.get("import_templates", True),
-                "template_source_url": args.get("template_source_url"),
+                "template_source_url": template_source_url_arg,
                 "session_id": sid,
             }
         )
@@ -1527,10 +1692,9 @@ def _tool_bootstrap_campaign(args: dict[str, Any]) -> str:
         if bool(args.get("ensure_shared_dirs", True)):
             shared_dirs_info = _ensure_project_shared_dirs(project_id)
         if bool(args.get("import_templates", True)):
-            template_source_url = str(args.get("template_source_url") or "").strip()
             source_urls = (
-                (template_source_url, *DEFAULT_OASE_TEMPLATE_SOURCE_URLS)
-                if template_source_url
+                (template_source_url_arg, *DEFAULT_OASE_TEMPLATE_SOURCE_URLS)
+                if template_source_url_arg
                 else DEFAULT_OASE_TEMPLATE_SOURCE_URLS
             )
             templates_info = _ensure_project_oase_templates(

@@ -276,41 +276,73 @@ class TestHttpPaceFileSymlink:
 
 
 # ---------------------------------------------------------------------------
-# Fix 5: site.py — shutil.copytree follows symlinks (#207)
+# Fix 5: site.py — raw/ bundling and export exclude symlinks & active HTML
 # ---------------------------------------------------------------------------
 
 
 class TestSiteCopytreeSymlinks:
-    """Verify that site build copies symlinks as symlinks, not dereferencing."""
+    """Verify that site raw/ bundling skips symlinks instead of dereferencing or preserving them."""
 
-    def test_copytree_preserves_symlinks(self, tmp_path: Path) -> None:
-        """shutil.copytree with symlinks=True should preserve symlinks."""
+    @staticmethod
+    def _symlink_or_skip(link: Path, target: Path, *, is_dir: bool = False) -> None:
+        import os
+
+        import pytest
+
+        try:
+            link.symlink_to(target, target_is_directory=is_dir)
+        except OSError as exc:
+            if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+                pytest.skip("Windows host lacks symlink creation privilege")
+            raise
+
+    def test_bundle_raw_dir_skips_symlinks_and_active_html(
+        self, tmp_path: Path
+    ) -> None:
+        """_bundle_raw_dir must skip file/dir symlinks and active HTML/XML/SVG/JS files."""
+        from oase.commands.site import _bundle_raw_dir
+
         src = tmp_path / "raw"
         src.mkdir()
         (src / "real.txt").write_text("content")
+        (src / "capture.disignatlas.html.txt").write_text("<html>safe txt</html>")
+        (src / "evil.html").write_text("<script>alert(1)</script>")
+        (src / "evil.xht").write_text("<html xmlns='http://www.w3.org/1999/xhtml'/>")
+        (src / "efetch.xml").write_text("<root/>")
+        (src / "chart.svg").write_text("<svg onload=alert(1)/>")
 
         outside = tmp_path / "outside"
         outside.mkdir()
         secret = outside / "secret.txt"
         secret.write_text("sensitive data")
-        (src / "link.txt").symlink_to(secret)
+        self._symlink_or_skip(src / "link.txt", secret)
+        self._symlink_or_skip(src / "linked_dir", outside, is_dir=True)
+        self._symlink_or_skip(src / "dangling.txt", outside / "missing.txt")
 
         dst = tmp_path / "output" / "raw"
-        shutil.copytree(
-            src,
-            dst,
-            symlinks=True,
-            ignore=shutil.ignore_patterns(".*", "__pycache__", "*.pyc", ".DS_Store"),
+        _bundle_raw_dir(src, dst)
+
+        # Symlinks must be excluded completely (neither dereferenced nor preserved).
+        assert not (dst / "link.txt").exists() and not (dst / "link.txt").is_symlink()
+        assert (
+            not (dst / "linked_dir").exists() and not (dst / "linked_dir").is_symlink()
+        )
+        assert (
+            not (dst / "dangling.txt").exists()
+            and not (dst / "dangling.txt").is_symlink()
+        )
+        # Active HTML/XML/SVG must be excluded while safe .txt/.html.txt files are preserved.
+        assert not (dst / "evil.html").exists()
+        assert not (dst / "evil.xht").exists()
+        assert not (dst / "efetch.xml").exists()
+        assert not (dst / "chart.svg").exists()
+        assert (dst / "real.txt").read_text() == "content"
+        assert (dst / "capture.disignatlas.html.txt").read_text() == (
+            "<html>safe txt</html>"
         )
 
-        # The symlink should be preserved as a symlink, not dereferenced.
-        copied_link = dst / "link.txt"
-        assert copied_link.is_symlink()
-        # The real file should be copied normally.
-        assert (dst / "real.txt").read_text() == "content"
-
     def test_copytree_without_symlinks_flag_dereferences(self, tmp_path: Path) -> None:
-        """Without symlinks=True, copytree dereferences symlinks (the bug)."""
+        """Without a symlink filter, plain copytree dereferences symlinks (the original bug)."""
         src = tmp_path / "raw"
         src.mkdir()
 
@@ -318,27 +350,21 @@ class TestSiteCopytreeSymlinks:
         outside.mkdir()
         secret = outside / "secret.txt"
         secret.write_text("sensitive data")
-        (src / "link.txt").symlink_to(secret)
+        self._symlink_or_skip(src / "link.txt", secret)
 
         dst = tmp_path / "output" / "raw"
         shutil.copytree(src, dst, symlinks=False)
 
-        # Without the fix, the symlink would be a regular file with the
-        # target's content — the vulnerability we fixed.
         copied = dst / "link.txt"
         assert not copied.is_symlink()
         assert copied.read_text() == "sensitive data"
 
-    def test_site_copytree_call_uses_symlinks_true(self) -> None:
-        """Verify the site module's copytree call passes symlinks=True.
-
-        This is a source-level check: we inspect the function's source
-        to confirm the fix is in place.
-        """
+    def test_site_module_does_not_preserve_symlinks_in_bundle(self) -> None:
+        """Verify site.py uses _bundle_raw_dir rather than shutil.copytree(..., symlinks=True)."""
         import inspect
 
         from oase.commands import site as site_mod
 
         source = inspect.getsource(site_mod)
-        # Verify the copytree call includes symlinks=True.
-        assert "symlinks=True" in source
+        assert "symlinks=True" not in source
+        assert "_bundle_raw_dir(" in source

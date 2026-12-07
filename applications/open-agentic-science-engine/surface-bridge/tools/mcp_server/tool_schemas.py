@@ -515,6 +515,14 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                         "type": "boolean",
                         "description": "Whether to register and assign the default GCP service account (default: true).",
                     },
+                    "template_source_url": {
+                        "type": "string",
+                        "description": (
+                            "Optional HTTPS URL of a trusted OASE templates directory to import before falling back "
+                            "to the default repository (must match https://github.com/GoogleCloudPlatform/LifeSciences/ "
+                            "or an HTTPS prefix listed in OASE_ALLOWED_TEMPLATE_SOURCE_PREFIXES)."
+                        ),
+                    },
                     "members": {
                         "type": "array",
                         "items": {"type": "string"},
@@ -651,6 +659,14 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                     "default_model": {
                         "type": "string",
                         "description": "Default model tier or explicit model ID for agents in the project (default: 'large').",
+                    },
+                    "template_source_url": {
+                        "type": "string",
+                        "description": (
+                            "Optional HTTPS URL of a trusted OASE templates directory to import before falling back "
+                            "to the default repository (must match https://github.com/GoogleCloudPlatform/LifeSciences/ "
+                            "or an HTTPS prefix listed in OASE_ALLOWED_TEMPLATE_SOURCE_PREFIXES)."
+                        ),
                     },
                     "dry_run": {
                         "type": "boolean",
