@@ -69,6 +69,7 @@ science = [
 
 [project.scripts]
 oase = "oase.cli:main"
+oase-hillclimb = "oase.hillclimb.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["oase*"]

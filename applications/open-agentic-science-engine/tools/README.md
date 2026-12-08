@@ -24,6 +24,7 @@ lifecycle?"
 | `program` | Cross-phase program management for the control plane. |
 | `env` | Environment identity: the value stamped into every sidecar. |
 | `doctor` | Assert tools, credentials and environment version. Exits non-zero if broken. |
+| `hillclimb` | Fail-closed Tiers 0–4 installation verification, stateful hill-climbing loop, and seed bundle checks. |
 | `site` | Deterministic site build from accepted work-order deliverables. |
 | `relays` | List mandatory-relay codes and their emission sites. |
 | `init` | Create a program directory with a .oase/ marker and raw/ tree. |

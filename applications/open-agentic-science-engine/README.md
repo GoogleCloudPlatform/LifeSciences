@@ -138,6 +138,7 @@ Specialist roles are stage-agnostic. Each definition describes *who the speciali
 |---|---|---|
 | **Research Operations Controller** | `research-operations-controller` | Persistent operational controller: bootstraps programs, manages agent lifecycle, validates artifacts, and builds publication outputs. Entry point for starting a program. |
 | **Bootstrapper** | `bootstrapper` | Single-run agent invoked by `controller` to provision the `oase` CLI environment, run `oase doctor`, and initialize the program directory. |
+| **Hillclimb Verifier** | `hillclimb-verifier` | Post-installation verification and iterative hill-climbing agent that certifies Tiers 0–4 and emits `INSTALLATION_CERTIFIED.json` before discovery campaigns start. |
 | **Science Program Lead** | `science-program-lead` | Sole scientific authority: owns work planning, evidence acceptance, Layer 2 program state, and stage-gate decisions. |
 | **Head of Discovery** | `head-of-discovery` | Strategic scientific advisor started alongside the Science Program Lead to challenge assumptions and propose high-leverage directions. |
 | **Finding Validator** | `finding-validator` | Automated verification agent checking specialist findings against Layer 0 provenance, checksums, and mandatory relay obligations. |
@@ -210,6 +211,25 @@ Two rules shape every command:
 - **Layer 0 isolation.** Tool outputs land under `raw/` relative to `$OASE_PROJECT` (or `.oase/`), never the working directory.
 
 For the full command index, see [`tools/README.md`](tools/README.md) (or run `oase --help`). For manual or container provisioning (`bootstrap-preflight.sh`, `install.sh`, `env.sh`, `oase doctor`, and `oase env`), see [`tools/BOOTSTRAP.md`](tools/BOOTSTRAP.md).
+
+### Installation verification (`oase hillclimb`)
+
+After provisioning the tools environment, run the fail-closed hill-climbing
+verification gate before launching discovery campaigns:
+
+```bash
+./tools/post-install-hillclimb.sh                 # runs `oase hillclimb climb` and emits INSTALLATION_CERTIFIED.json
+oase hillclimb run --json                         # one-shot Tiers 0-3 certification report (add --live / --hub-url)
+oase hillclimb history                            # inspect prior hill-climbing rounds in the ledger
+oase hillclimb scenarios --export scenarios.json  # export Tier 4 live-agent behavioral checks
+```
+
+The hill-climbing engine (`tools/oase/hillclimb/`) uses the Python standard
+library only, so `PYTHONPATH=tools python3 -P -m oase.hillclimb.cli climb` can
+still diagnose broken virtualenvs. See
+[`skills/oase-hillclimb/SKILL.md`](skills/oase-hillclimb/SKILL.md) and
+[`templates/hillclimb-verifier/`](templates/hillclimb-verifier/) for autonomous
+post-install verification.
 
 ---
 

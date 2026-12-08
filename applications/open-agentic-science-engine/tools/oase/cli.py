@@ -55,6 +55,7 @@ from .commands.genetics import genetics
 from .commands.geo import geo
 from .commands.gtex import gtex
 from .commands.gwas import gwas
+from .commands.hillclimb import hillclimb
 from .commands.homology import homology
 from .commands.hypex import hypex
 from .commands.hypothesis import hypothesis
@@ -381,6 +382,7 @@ cli.add_command(compreg)
 cli.add_command(conservation)
 cli.add_command(doctor)
 cli.add_command(env)
+cli.add_command(hillclimb)
 cli.add_command(coscientist)
 cli.add_command(hypex)
 cli.add_command(hypothesis)
