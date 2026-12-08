@@ -23,6 +23,7 @@ resource "google_service_account" "agent_sa" {
 
 resource "google_project_iam_member" "agent_roles" {
   for_each = toset([
+    "roles/aiplatform.sessionUser",
     "roles/aiplatform.user",
     "roles/artifactregistry.reader",
     "roles/batch.jobsEditor",

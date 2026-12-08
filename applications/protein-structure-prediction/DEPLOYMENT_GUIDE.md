@@ -60,7 +60,7 @@ You do **not** need to configure these manually — `deploy-all.sh` handles ever
 
 | Service Account | ID | Purpose | Key Roles |
 |---|---|---|---|
-| **Agent SA** | `foldrun-agent-sa` | Agent Runtime identity | `aiplatform.user`, `batch.jobsEditor`, `run.developer`, `storage.bucketViewer`, `compute.viewer` |
+| **Agent SA** | `foldrun-agent-sa` | Agent Runtime identity | `aiplatform.user`, `aiplatform.sessionUser`, `batch.jobsEditor`, `run.developer`, `storage.bucketViewer`, `compute.viewer` |
 | **Pipelines SA** | `pipelines-sa` | Agent Platform Pipeline jobs | `aiplatform.user`, `logging.viewer`, `artifactregistry.reader`, `storage.objectUser` (data bucket), `run.jobsExecutorWithOverrides` (analysis job) |
 | **Batch Compute SA** | `batch-compute-sa` | Cloud Batch download/convert jobs | `batch.agentReporter`, `logging.logWriter`, `storage.bucketViewer` |
 | **Build SA** | `foldrun-build-sa` | Cloud Build CI/CD | `aiplatform.user`, `artifactregistry.writer`, `run.developer`, `compute.viewer` |
