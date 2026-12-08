@@ -102,7 +102,12 @@ class TestAF2GetResultsPathTraversal:
         }
         tool = self._make_tool()
         downloaded_paths = []
-        tool._download_from_gcs = lambda uri, dest: downloaded_paths.append(dest)
+
+        def _fake_download(gcs_path: str, local_path: str) -> str:
+            downloaded_paths.append(local_path)
+            return local_path
+
+        tool._download_from_gcs = _fake_download
 
         out_dir = str(tmp_path / "results")
         result = tool.run({"job_id": "job-123", "output_dir": out_dir})

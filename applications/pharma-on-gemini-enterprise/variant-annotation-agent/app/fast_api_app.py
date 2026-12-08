@@ -19,7 +19,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 
 # Disable gcsfs ExtendedGcsFileSystem bucket-type probe (storagecontrol API)
 # which logs a 401 fallback warning under Vertex AI AGENT_IDENTITY credentials.
@@ -68,7 +68,7 @@ AGENT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 @contextlib.asynccontextmanager
-async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     from app.agent import app as adk_app
     from app.agent import root_agent
 

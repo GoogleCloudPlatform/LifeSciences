@@ -21,7 +21,7 @@ import re
 import sys
 import tempfile
 import threading
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from typing import NamedTuple
 
@@ -48,7 +48,7 @@ def model_pipeline_load_context(
     pkg_prefix: str,
     vertex_pipeline_dir: str,
     pipeline_module_name: str,
-) -> Iterator[object]:
+) -> Generator[object]:
     """Thread-safely reload a model's pipeline config, components, and pipeline module in-place.
 
     Keeps ``sys.modules[f"{pkg_prefix}.config"]`` and package attributes consistent

@@ -774,7 +774,7 @@ def decide_refinement_loop(ctx: Context, node_input: Any) -> Event:
     """
     state = ctx.state
     if not state.get(_S_IMAGE_NAME):
-        return Event(output=node_input, route="finalize_direct")
+        return Event(output=node_input, actions=EventActions(route="finalize_direct"))
 
     round_idx = int(state.get(_S_ROUND, 0))
     raw_verdict = state.get(_S_VERDICT_RAW, "")
@@ -782,14 +782,14 @@ def decide_refinement_loop(ctx: Context, node_input: Any) -> Event:
 
     if not parsed_ok:
         if round_idx >= _MAX_CRITIC_ROUNDS:
-            return Event(output=node_input, route="finalize")
-        return Event(output=node_input, route="refine")
+            return Event(output=node_input, actions=EventActions(route="finalize"))
+        return Event(output=node_input, actions=EventActions(route="refine"))
 
     if _is_no_changes(suggestions, revised) or round_idx >= _MAX_CRITIC_ROUNDS:
-        return Event(output=node_input, route="finalize")
+        return Event(output=node_input, actions=EventActions(route="finalize"))
 
     state[_S_STYLED] = revised
-    return Event(output=node_input, route="refine")
+    return Event(output=node_input, actions=EventActions(route="refine"))
 
 
 # ---------------------------------------------------------------------------

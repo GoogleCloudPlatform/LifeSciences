@@ -16,7 +16,7 @@
 
 import concurrent.futures
 import logging
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from foldrun_app.core.base_tool import BaseTool
@@ -248,7 +248,7 @@ class ListJobsTool(BaseTool):
             duration_seconds = status.get("duration_seconds")
             if not duration_seconds and status.get("start_time"):
                 start_time = datetime.fromisoformat(status["start_time"].replace("Z", "+00:00"))
-                duration_seconds = (datetime.now(start_time.tzinfo) - start_time).total_seconds()
+                duration_seconds = (datetime.now(UTC) - start_time.astimezone(UTC)).total_seconds()
 
             # Extract labels
             labels = status["labels"]

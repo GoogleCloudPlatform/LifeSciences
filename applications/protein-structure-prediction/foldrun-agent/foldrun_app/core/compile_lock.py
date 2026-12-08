@@ -16,7 +16,7 @@
 
 import os
 import threading
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 
 from foldrun_app.core.pipeline_utils import PIPELINE_COMPILE_LOCK
@@ -115,7 +115,7 @@ def setup_compile_env_vars(
 def compile_env_context(
     env_overrides: dict[str, str | None] | None = None,
     keys_to_clear: tuple[str, ...] = (),
-) -> Iterator[dict[str, str]]:
+) -> Generator[dict[str, str]]:
     """Acquire GLOBAL_COMPILE_LOCK, apply env_overrides, and restore os.environ on exit."""
     overrides = env_overrides or {}
     with GLOBAL_COMPILE_LOCK:

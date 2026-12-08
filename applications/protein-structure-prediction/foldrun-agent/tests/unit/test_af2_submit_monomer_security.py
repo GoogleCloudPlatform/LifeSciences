@@ -43,8 +43,8 @@ def _make_mock_tool(databases_bucket_name: str = "my-db-bucket") -> AF2SubmitMon
     tool.config = config
     tool.storage_client = MagicMock()
     tool._upload_to_gcs = MagicMock()
-    tool._clean_label = lambda s: s
-    tool.gcs_console_url = lambda u: f"https://console.cloud.google.com/storage/{u}"
+    tool._clean_label = lambda value: value
+    tool.gcs_console_url = lambda gs_uri: f"https://console.cloud.google.com/storage/{gs_uri}"
     return tool
 
 

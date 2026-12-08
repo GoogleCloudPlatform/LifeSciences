@@ -78,7 +78,7 @@ class CoreConfig:
 
     @property
     def project_id(self) -> str:
-        return os.getenv("GCP_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT")
+        return os.getenv("GCP_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT") or ""
 
     @property
     def region(self) -> str:
@@ -95,12 +95,12 @@ class CoreConfig:
 
     @property
     def bucket_name(self) -> str:
-        return os.getenv("GCS_BUCKET_NAME")
+        return os.getenv("GCS_BUCKET_NAME") or ""
 
     @property
     def databases_bucket_name(self) -> str:
         """GCS bucket for genetic database backups (separate from pipeline bucket)."""
-        return os.getenv("GCS_DATABASES_BUCKET", os.getenv("GCS_BUCKET_NAME"))
+        return os.getenv("GCS_DATABASES_BUCKET") or self.bucket_name
 
     @property
     def pipelines_sa_email(self) -> str:
@@ -110,7 +110,7 @@ class CoreConfig:
 
     @property
     def filestore_id(self) -> str:
-        return os.getenv("FILESTORE_ID")
+        return os.getenv("FILESTORE_ID") or ""
 
     @property
     def filestore_location(self) -> str:

@@ -75,8 +75,6 @@ RETRY_DELAY = float(os.getenv("AF2_RETRY_DELAY", "2.0"))
 
 async def run_with_retry(runner, user_id, session_id, message, max_retries=MAX_RETRIES):
     """Run agent query with automatic retry on 500 errors and rate limits."""
-    last_error = None
-
     for attempt in range(max_retries):
         events_emitted = False
         try:
@@ -88,8 +86,7 @@ async def run_with_retry(runner, user_id, session_id, message, max_retries=MAX_R
             return
 
         except ClientError as e:
-            last_error = e
-            if e.status_code == 429:
+            if e.code == 429:
                 retry_delay = 60
                 if hasattr(e, "retry_after"):
                     retry_delay = e.retry_after
@@ -100,10 +97,9 @@ async def run_with_retry(runner, user_id, session_id, message, max_retries=MAX_R
             raise
 
         except ServerError as e:
-            last_error = e
             if events_emitted:
                 raise
-            if e.status == 500:
+            if e.code == 500:
                 if attempt < max_retries - 1:
                     wait_time = RETRY_DELAY * (2**attempt)
                     console.print(
@@ -112,9 +108,6 @@ async def run_with_retry(runner, user_id, session_id, message, max_retries=MAX_R
                     await asyncio.sleep(wait_time)
                     continue
             raise
-
-    if last_error:
-        raise last_error
 
 
 async def create_pretty_agent():
@@ -243,18 +236,18 @@ async def run_interactive_session(agent: LlmAgent):
 
             except ClientError as e:
                 # Handle rate limits cleanly
-                if e.status_code == 429:
+                if e.code == 429:
                     console.print(
                         "\n[yellow]⚠ Rate limit exceeded. Please wait a minute before trying again.[/yellow]\n"
                     )
                 else:
                     console.print(
-                        f"\n[red]API Error ({e.status_code}):[/red] {e.message if hasattr(e, 'message') else str(e)}\n"
+                        f"\n[red]API Error ({e.code}):[/red] {e.message if hasattr(e, 'message') else str(e)}\n"
                     )
             except ServerError as e:
                 # Handle 500 errors cleanly
                 console.print(
-                    f"\n[yellow]⚠ The AI service is temporarily unavailable (error {e.status}).[/yellow]"
+                    f"\n[yellow]⚠ The AI service is temporarily unavailable (error {e.code}).[/yellow]"
                 )
                 console.print("[dim]Please try your request again in a moment.[/dim]\n")
             except Exception as e:
@@ -308,8 +301,8 @@ async def run_single_query(agent: LlmAgent, query: str):
         console.print("\n")
 
     except ServerError as e:
-        console.print(f"\n[red]Error:[/red] Server error ({e.status}): {e}\n")
-        if e.status == 500:
+        console.print(f"\n[red]Error:[/red] Server error ({e.code}): {e}\n")
+        if e.code == 500:
             console.print(
                 "[yellow]Tip:[/yellow] The Gemini API is experiencing issues. Please try again later.\n"
             )

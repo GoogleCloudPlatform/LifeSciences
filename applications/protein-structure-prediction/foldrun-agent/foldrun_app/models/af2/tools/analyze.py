@@ -208,13 +208,14 @@ class AF2AnalysisTool(AF2Tool):
 
         return blob.size
 
-    def _format_file_size(self, size_bytes: int) -> str:
+    def _format_file_size(self, size_bytes: int | float) -> str:
         """Format file size in human-readable format."""
+        size = float(size_bytes)
         for unit in ["B", "KB", "MB", "GB"]:
-            if size_bytes < 1024.0:
-                return f"{size_bytes:.2f} {unit}"
-            size_bytes /= 1024.0
-        return f"{size_bytes:.2f} TB"
+            if size < 1024.0:
+                return f"{size:.2f} {unit}"
+            size /= 1024.0
+        return f"{size:.2f} TB"
 
     def run(self, arguments: dict[str, Any]) -> dict[str, Any]:
         """

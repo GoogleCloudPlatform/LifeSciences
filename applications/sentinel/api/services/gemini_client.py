@@ -265,7 +265,7 @@ class GeminiClient:
             analysis_text = response.text
 
             logger.info(f"Successfully analyzed video: {video_url}")
-            return analysis_text
+            return analysis_text or ""
 
         except Exception as e:
             logger.error(f"Error analyzing video {video_url}: {e!s}")
@@ -523,7 +523,7 @@ class GeminiClient:
             analysis_text = response.text
 
             logger.info("Successfully analyzed image")
-            return analysis_text
+            return analysis_text or ""
 
         except Exception as e:
             logger.error(f"Error analyzing image: {e!s}")

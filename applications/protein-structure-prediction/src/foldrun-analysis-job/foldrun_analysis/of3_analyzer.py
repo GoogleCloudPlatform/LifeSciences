@@ -75,7 +75,7 @@ class OF3StructureAnalyzer(BaseStructureAnalyzer):
         pred: dict[str, Any],
         aggregated: dict[str, Any],
         chain_info: list[dict[str, Any]],
-        cif_plddt_scores: list[float],
+        cif_plddt_scores: list[float | None],
     ) -> SampleMetrics:
         confidences_uri = pred.get("confidences_uri", "")
         confidences = (

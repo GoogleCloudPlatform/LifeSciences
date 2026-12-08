@@ -43,7 +43,7 @@ class BOLTZ2Config(CoreConfig):
 
     @property
     def base_image(self) -> str:
-        return os.getenv("BOLTZ2_COMPONENTS_IMAGE")
+        return os.getenv("BOLTZ2_COMPONENTS_IMAGE") or ""
 
     @property
     def cache_path(self) -> str:

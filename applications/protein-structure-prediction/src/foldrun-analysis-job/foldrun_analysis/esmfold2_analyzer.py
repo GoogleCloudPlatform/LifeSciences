@@ -61,7 +61,7 @@ class ESMFold2StructureAnalyzer(BaseStructureAnalyzer):
         pred: dict[str, Any],
         aggregated: dict[str, Any],
         chain_info: list[dict[str, Any]],
-        cif_plddt_scores: list[float],
+        cif_plddt_scores: list[float | None],
     ) -> SampleMetrics:
         ptm = aggregated.get("ptm")
         iptm = aggregated.get("iptm")
@@ -69,15 +69,17 @@ class ESMFold2StructureAnalyzer(BaseStructureAnalyzer):
         if avg_plddt is not None and float(avg_plddt) <= 1.0001:
             avg_plddt = float(avg_plddt) * 100.0
 
-        plddt_scores = list(cif_plddt_scores)
+        plddt_scores: list[float | None] = list(cif_plddt_scores)
         if not plddt_scores and isinstance(aggregated.get("plddt"), list):
             raw_plddt = [float(v) for v in aggregated["plddt"]]
             if raw_plddt and max(raw_plddt) <= 1.0001:
                 raw_plddt = [v * 100.0 for v in raw_plddt]
-            plddt_scores = raw_plddt
+            plddt_scores = list(raw_plddt)
 
         if avg_plddt is None and plddt_scores:
-            avg_plddt = float(np.mean(plddt_scores))
+            valid_plddt = [s for s in plddt_scores if s is not None]
+            if valid_plddt:
+                avg_plddt = float(np.mean(valid_plddt))
 
         ranking_score = aggregated.get("ranking_score")
         if ranking_score is None:

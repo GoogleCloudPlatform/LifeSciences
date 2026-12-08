@@ -16,6 +16,7 @@
 
 import os
 from datetime import UTC, datetime
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -462,7 +463,7 @@ class TestListJobsParallelAnalysisChecks:
 
         warm_client = _ColdStorageClient()
         saw_warm: list[bool] = []
-        tool.storage_client = warm_client
+        tool.storage_client = cast(Any, warm_client)
         with (
             patch(
                 "foldrun_app.core.tools.list_jobs.list_pipeline_jobs",
@@ -510,7 +511,7 @@ class TestListJobsParallelAnalysisChecks:
                 raise AssertionError("bucket() must not be called when mTLS init fails")
 
         broken_client = _BrokenMtlsClient()
-        tool.storage_client = broken_client
+        tool.storage_client = cast(Any, broken_client)
         with (
             patch(
                 "foldrun_app.core.tools.list_jobs.list_pipeline_jobs",

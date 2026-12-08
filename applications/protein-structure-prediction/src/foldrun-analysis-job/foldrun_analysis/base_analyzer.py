@@ -67,7 +67,7 @@ class SampleMetrics:
     disorder: int | float = 0
     chain_ptm: dict[str, Any] = field(default_factory=dict)
     chain_pair_iptm: dict[str, Any] = field(default_factory=dict)
-    plddt_scores: list[float] = field(default_factory=list)
+    plddt_scores: list[float | None] = field(default_factory=list)
     pde_matrix: list[Any] | None = None
     pae_matrix: list[Any] | None = None
 
@@ -97,7 +97,7 @@ class BaseStructureAnalyzer(ABC):
         pred: dict[str, Any],
         aggregated: dict[str, Any],
         chain_info: list[dict[str, Any]],
-        cif_plddt_scores: list[float],
+        cif_plddt_scores: list[float | None],
     ) -> SampleMetrics:
         """Extract model-specific confidence metrics, pLDDT array, and PDE matrix."""
 
@@ -332,7 +332,7 @@ class BaseStructureAnalyzer(ABC):
 
         aggregated = shared_utils.download_json_from_gcs(aggregated_uri)
         chain_info: list[dict[str, Any]] = []
-        cif_plddt_scores: list[float] = []
+        cif_plddt_scores: list[float | None] = []
         try:
             cif_text = shared_utils.download_text_from_gcs(cif_uri)
             chain_info, cif_plddt_scores = shared_utils.parse_cif_chains(

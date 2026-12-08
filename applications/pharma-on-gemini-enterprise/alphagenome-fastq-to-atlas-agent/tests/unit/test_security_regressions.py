@@ -1035,6 +1035,7 @@ async def test_c4_upload_artifact_traversal_blocked_and_text_capped() -> None:
     ]
     await _inject_uploaded_artifacts(cb_ctx, req)
     cb_ctx.load_artifact.assert_called_once_with("sample.vcf")
+    assert req.contents[0].parts is not None
     injected = req.contents[0].parts[-1].text or ""
     assert "Truncated at" in injected
     assert len(injected) < MAX_INJECTED_UPLOAD_CHARS + 300

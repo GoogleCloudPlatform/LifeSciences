@@ -21,6 +21,7 @@ live from the Cloud Billing Catalog API or fall back to verified defaults.
 Verified against Cloud Billing Catalog API on 2026-04-15.
 """
 
+import importlib
 import logging
 import os
 import re
@@ -573,7 +574,7 @@ def fetch_live_prices(region: str = "us-central1") -> dict | None:
     Returns a price dict in the same format as DEFAULT_PRICES, or None on failure.
     """
     try:
-        from google.cloud import billing_v1
+        billing_v1 = importlib.import_module("google.cloud.billing_v1")
 
         client = billing_v1.CloudCatalogClient()
 

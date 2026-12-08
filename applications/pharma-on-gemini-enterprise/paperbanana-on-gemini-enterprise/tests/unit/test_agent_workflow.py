@@ -737,6 +737,7 @@ async def test_strip_tool_preamble() -> None:
     res = await _strip_tool_preamble(cb_ctx, resp_with_tool)  # type: ignore[arg-type]
     assert res is not None
     assert res.content is not None
+    assert res.content.parts is not None
     # Preamble text stripped, function_call preserved
     assert len(res.content.parts) == 1
     assert res.content.parts[0].function_call is not None
@@ -886,6 +887,7 @@ async def test_strip_tool_preamble_preserves_thoughts_and_tools() -> None:
     res = await _strip_tool_preamble(cb_ctx, resp)  # type: ignore[arg-type]
     assert res is not None
     assert res.content is not None
+    assert res.content.parts is not None
     # Preamble text stripped, thought and function_call preserved
     assert len(res.content.parts) == 2
     assert res.content.parts[0].thought is True
@@ -1874,5 +1876,6 @@ async def test_inject_uploaded_artifacts_handles_pdf_with_mime_params() -> None:
     await _inject_uploaded_artifacts(cb_ctx, llm_req)  # type: ignore[arg-type]
 
     assert cb_ctx.state.get("paper_artifact_name") == "my_paper.pdf"
+    assert llm_req.contents[0].parts is not None
     assert len(llm_req.contents[0].parts) == 2
     assert llm_req.contents[0].parts[1].inline_data is not None

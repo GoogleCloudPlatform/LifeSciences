@@ -116,7 +116,7 @@ class Boltz2StructureAnalyzer(BaseStructureAnalyzer):
         pred: dict[str, Any],
         aggregated: dict[str, Any],
         chain_info: list[dict[str, Any]],
-        cif_plddt_scores: list[float],
+        cif_plddt_scores: list[float | None],
     ) -> SampleMetrics:
         ranking_score = (
             aggregated.get("confidence_score")

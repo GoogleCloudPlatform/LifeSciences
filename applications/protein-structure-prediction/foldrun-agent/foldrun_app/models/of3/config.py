@@ -49,7 +49,7 @@ class OF3Config(CoreConfig):
 
     @property
     def base_image(self) -> str:
-        return os.getenv("OPENFOLD3_COMPONENTS_IMAGE")
+        return os.getenv("OPENFOLD3_COMPONENTS_IMAGE") or ""
 
     @property
     def params_path(self) -> str:

@@ -43,7 +43,7 @@ class Config(CoreConfig):
 
     @property
     def base_image(self) -> str:
-        return os.getenv("ALPHAFOLD_COMPONENTS_IMAGE")
+        return os.getenv("ALPHAFOLD_COMPONENTS_IMAGE") or ""
 
     @property
     def parallelism(self) -> int:

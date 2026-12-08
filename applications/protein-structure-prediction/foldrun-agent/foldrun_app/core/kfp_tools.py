@@ -844,7 +844,7 @@ class KFPGetAnalysisResultsTool(KFPModelTool):
                 if created_at:
                     try:
                         created_time = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
-                        elapsed = (datetime.now(created_time.tzinfo) - created_time).total_seconds()
+                        elapsed = (datetime.now(UTC) - created_time.astimezone(UTC)).total_seconds()
                         if elapsed > 300:
                             return {
                                 "status": "likely_failed",

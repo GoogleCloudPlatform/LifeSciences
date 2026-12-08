@@ -452,7 +452,7 @@ def _infer_headerless_cif_columns(
 
 def parse_cif_chains(
     cif_text: str, extract_plddt: bool = False
-) -> tuple[list[dict[str, Any]], list[float]]:
+) -> tuple[list[dict[str, Any]], list[float | None]]:
     """Parse CIF or PDB atom_site records to extract per-chain info and optionally per-atom pLDDT.
 
     Supports dynamic index lookup based on mmCIF loop headers, standard PDB fixed-width
@@ -541,19 +541,13 @@ def parse_cif_chains(
         chains[chain_id]["comp_ids"].add(comp_id)
 
     valid_only = [s for s in raw_plddt_scores if s is not None]
-    if not valid_only:
-        plddt_scores: list[Any] = []
-    else:
+    plddt_scores: list[float | None] = []
+    if valid_only:
         scale = 100.0 if 0.0 < max(valid_only) <= 1.0 else 1.0
-        if len(valid_only) == len(raw_plddt_scores):
-            plddt_scores = [
-                round(s * scale, 2) if scale != 1.0 else s for s in valid_only
-            ]
-        else:
-            plddt_scores = [
-                (round(s * scale, 2) if scale != 1.0 else s) if s is not None else None
-                for s in raw_plddt_scores
-            ]
+        plddt_scores = [
+            (round(s * scale, 2) if scale != 1.0 else s) if s is not None else None
+            for s in raw_plddt_scores
+        ]
 
     standard_aa = {
         "ALA",

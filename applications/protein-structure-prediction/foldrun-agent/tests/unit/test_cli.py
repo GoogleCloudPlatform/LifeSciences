@@ -18,18 +18,17 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from google.genai import types
-from google.genai.errors import ServerError
+from google.genai.errors import ClientError, ServerError
 
 from foldrun_app.cli import run_with_retry
 
 
-def _make_server_error(status: int = 500) -> ServerError:
-    """Create a ServerError instance compatible with google.genai.errors."""
-    err = ServerError.__new__(ServerError)
-    err.status = status
-    err.status_code = status
-    err.message = "Internal Server Error"
-    return err
+def _make_server_error(code: int = 500) -> ServerError:
+    """Create a ServerError instance matching google.genai.errors.APIError."""
+    return ServerError(
+        code,
+        {"error": {"code": code, "message": "Internal Server Error", "status": "INTERNAL"}},
+    )
 
 
 @pytest.mark.asyncio
@@ -105,3 +104,40 @@ async def test_retry_allowed_when_failure_occurs_before_any_events():
 
     assert attempts == 2
     assert len(events) == 1
+
+
+@pytest.mark.asyncio
+async def test_client_error_429_uses_code_attribute():
+    """Verify run_with_retry checks APIError.code on real ClientError instances."""
+
+    class FakeRunner:
+        async def run_async(self, user_id, session_id, new_message):
+            if False:
+                yield None
+            raise ClientError(
+                429,
+                {
+                    "error": {
+                        "code": 429,
+                        "message": "Rate limit exceeded",
+                        "status": "RESOURCE_EXHAUSTED",
+                    }
+                },
+            )
+
+    runner = FakeRunner()
+    message = types.Content(parts=[types.Part(text="hello")], role="user")
+
+    with patch("foldrun_app.cli.console.print") as mock_print:
+        with pytest.raises(ClientError):
+            async for _ in run_with_retry(
+                runner=runner,
+                user_id="test_user",
+                session_id="test_session",
+                message=message,
+                max_retries=3,
+            ):
+                pass
+
+    assert mock_print.called
+    assert "429" in mock_print.call_args.args[0]

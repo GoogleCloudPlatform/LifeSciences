@@ -178,5 +178,6 @@ async def test_inject_uploaded_alphagenome_json_artifact() -> None:
 
     res = await _inject_uploaded_artifacts(ctx, llm_req)
     assert res is None
+    assert user_content.parts is not None
     assert len(user_content.parts) == 2
     assert "chr11:5227002:T>A" in (user_content.parts[1].text or "")

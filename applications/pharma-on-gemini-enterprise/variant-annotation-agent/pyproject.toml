@@ -55,7 +55,7 @@ eval = [
 ]
 lint = [
     "ruff>=0.4.6,<1.0.0",
-    "ty>=0.0.106",
+    "ty>=1.3.0,<2.0.0",
 ]
 
 [tool.ruff]
@@ -91,13 +91,8 @@ exclude = [".venv/**"]
 [tool.ty.rules]
 # Ignore common issues with third-party libraries and dynamic code patterns
 import-not-found = "ignore"
-missing-module-member = "ignore"
 missing-attribute = "ignore"
 invalid-argument-type = "ignore"
-invalid-assignment = "ignore"
-invalid-explicit-return = "ignore"
-possibly-missing-attribute = "ignore"
-not-subscriptable = "ignore"
 deprecated = "warn"
 
 [build-system]
