@@ -48,7 +48,7 @@ variable "subnet_cidr" {
 }
 
 variable "peering_cidr" {
-  description = "CIDR block for VPC Peering (Private Services Access)"
+  description = "CIDR block for Private Services Access (VPC peering) used by Filestore. Defaults to 10.1.0.0/16 for backwards compatibility with existing Terraform states; because Protein Structure Prediction pipelines run peering-free on Cloud Batch and GCS by default (no /18 Gemini Platform PSA range required), a /29-/26 Filestore-only PSA allocation is sufficient for new Shared VPC or standalone setups."
   type        = string
   default     = "10.1.0.0/16"
 }

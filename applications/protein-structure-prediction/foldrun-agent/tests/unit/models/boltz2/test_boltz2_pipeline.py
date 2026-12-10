@@ -16,6 +16,57 @@
 
 import os
 
+import pytest
+import yaml
+
+
+class _InMemoryBlob:
+    def __init__(self, store: dict[str, bytes], key: str):
+        self._store = store
+        self.name = key
+
+    @property
+    def size(self) -> int:
+        data = self._store.get(self.name)
+        return len(data) if data is not None else 0
+
+    def exists(self) -> bool:
+        return self.name in self._store
+
+    def download_to_filename(self, path: str) -> None:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(self._store[self.name])
+
+    def upload_from_filename(self, path: str, content_type=None, if_generation_match=None) -> None:
+        if if_generation_match == 0 and self.name in self._store:
+            from google.api_core import exceptions as gexc
+
+            raise gexc.PreconditionFailed("already exists")
+        with open(path, "rb") as f:
+            self._store[self.name] = f.read()
+
+
+class _InMemoryBucket:
+    def __init__(self, store: dict[str, bytes], name: str):
+        self._store = store
+        self.name = name
+
+    def blob(self, blob_name: str) -> _InMemoryBlob:
+        return _InMemoryBlob(self._store, f"{self.name}/{blob_name}")
+
+    def get_blob(self, blob_name: str):
+        key = f"{self.name}/{blob_name}"
+        return _InMemoryBlob(self._store, key) if key in self._store else None
+
+
+class _InMemoryStorageClient:
+    def __init__(self):
+        self.store: dict[str, bytes] = {}
+
+    def bucket(self, name: str) -> _InMemoryBucket:
+        return _InMemoryBucket(self.store, name)
+
 
 class TestBOLTZ2PipelineSource:
     """Inspect BOLTZ2 pipeline source for correctness."""
@@ -39,10 +90,10 @@ class TestBOLTZ2PipelineSource:
             return f.read()
 
     def test_pipeline_has_three_steps(self):
-        """Pipeline has configure_seeds, MSA, and predict steps."""
+        """Pipeline has configure_seeds, Cloud Batch MSA launcher, and predict steps."""
         source = self._read_pipeline_source()
         assert "ConfigureSeedsBOLTZ2" in source
-        assert "MSAPipelineBOLTZ2" in source
+        assert "BatchMSALauncherBOLTZ2" in source
         assert "PredictBOLTZ2" in source
 
     def test_no_relax_step(self):
@@ -64,15 +115,15 @@ class TestBOLTZ2PipelineSource:
         retry_count = source.count(".set_retry(")
         assert retry_count == 2, f"Expected 2 set_retry() calls (MSA, predict), found {retry_count}"
 
-    def test_nfs_mounts_on_msa_and_predict(self):
-        """Both MSA and predict steps should have NFS mounts."""
+    def test_peering_free_zero_nfs_mounts_on_kfp_tasks(self):
+        """KFP pipeline tasks have zero VPC peering network= and zero nfs_mounts=."""
         source = self._read_pipeline_source()
-        assert source.count("nfs_mounts=") >= 2
+        assert "nfs_mounts=" not in source
+        assert "network=" not in source
 
-    def test_flex_start_on_predict_only(self):
-        """MSA uses STANDARD, predict uses configurable strategy."""
+    def test_flex_start_on_predict(self):
+        """Predict step uses configurable strategy (STANDARD or FLEX_START)."""
         source = self._read_pipeline_source()
-        assert 'strategy="STANDARD"' in source
         assert "strategy=strategy" in source
 
     def test_passes_num_diffusion_samples(self):
@@ -85,14 +136,14 @@ class TestBOLTZ2PipelineSource:
         source = self._read_pipeline_source()
         assert "seed_value=seed_config.seed_value" in source
 
-    def test_passes_nfs_cache_path(self):
-        """Pipeline passes nfs_cache_path (unified weights+CCD dir) to predict step."""
+    def test_passes_cache_gcs_path(self):
+        """Pipeline passes cache_gcs_path (GCS weights+CCD URI) to predict step."""
         source = self._read_pipeline_source()
-        assert "nfs_cache_path=nfs_cache_path" in source
+        assert "cache_gcs_path=cache_gcs_path" in source
 
 
-class TestBOLTZ2MSAPipelineSource:
-    """Inspect BOLTZ2 MSA pipeline source for correctness."""
+class TestBOLTZ2MSARunnerSource:
+    """Inspect Cloud Batch MSA runner source for Boltz-2 invariants."""
 
     @staticmethod
     def _read_msa_source():
@@ -102,67 +153,53 @@ class TestBOLTZ2MSAPipelineSource:
             "..",
             "..",
             "..",
-            "foldrun_app",
-            "core",
-            "msa_pipeline.py",
+            "packages",
+            "batch-runner",
+            "batch_runner",
+            "msa_runner.py",
         )
         with open(path) as f:
             return f.read()
 
-    def test_msa_writes_to_nfs_cache(self):
-        """MSA pipeline writes to shared NFS cache directory, not local temp."""
+    def test_msa_writes_to_gcs_cache(self):
+        """MSA runner uses content-addressed GCS cache URIs and atomic uploads."""
         source = self._read_msa_source()
-        assert "nfs_msa_cache_base" in source
-        assert "shared_msas_cache" in source
-        assert "shared_msas_tmp" in source
+        assert "protein_msa_cache_uri" in source
+        assert "upload_file_atomic" in source
 
     def test_msa_uses_sequence_hash_for_cache_key(self):
-        """MSA pipeline uses SHA256 of sequence as cache key."""
+        """MSA runner uses SHA256 sequence hash as cache key."""
         source = self._read_msa_source()
-        assert "hashlib" in source
-        assert "sha256" in source
+        assert "chain_sequence_hash" in source
         assert "seq_hash" in source
 
     def test_msa_cache_hit_skips_jackhmmer(self):
         """Cache hit path reuses combined.a3m without running jackhmmer."""
         source = self._read_msa_source()
-        assert "Cache hit" in source
+        assert "GCS cache hit (combined.a3m)" in source
         assert 'combined.a3m"' in source
 
-    def test_msa_atomic_cache_promotion(self):
-        """MSA is written to tmp dir and atomically renamed to cache dir."""
-        source = self._read_msa_source()
-        assert "os.rename(seq_dir, seq_cache_dir)" in source
-        assert "uuid" in source
-
     def test_msa_runs_jackhmmer_uniref90_and_mgnify(self):
-        """MSA pipeline runs jackhmmer against uniref90 and mgnify."""
+        """MSA runner runs jackhmmer against uniref90 and mgnify."""
         source = self._read_msa_source()
         assert "uniref90_path" in source
         assert "mgnify_path" in source
         assert "jackhmmer" in source
 
     def test_msa_injects_combined_a3m_as_msa_field(self):
-        """MSA pipeline injects combined.a3m path as msa: field in protein chain."""
+        """MSA runner injects combined.a3m GCS URI as msa: field in protein chain."""
         source = self._read_msa_source()
         assert 'prot_data["msa"]' in source
         assert "combined.a3m" in source
 
     def test_msa_skips_non_protein_chains(self):
-        """MSA pipeline skips RNA, DNA, and ligand chains (Boltz-2 schema)."""
+        """MSA runner skips RNA, DNA, and ligand chains (Boltz-2 schema)."""
         source = self._read_msa_source()
         assert '"protein" not in seq_entry' in source
 
-    def test_msa_concurrent_cache_race_handled(self):
-        """Concurrent runs that race on cache promotion are handled gracefully."""
+    def test_msa_retains_canonical_sto_for_cross_model_reuse(self):
+        """Canonical .sto + combined.a3m filenames are retained for cross-model reuse."""
         source = self._read_msa_source()
-        assert "FileExistsError" in source
-        assert "shutil.rmtree" in source
-
-    def test_msa_retains_canonical_sto_and_strips_query_fasta(self):
-        """Query FASTA is removed while canonical .sto + combined.a3m stay for cross-model reuse."""
-        source = self._read_msa_source()
-        assert "os.remove(tmp_fasta)" in source
         assert "uniref90_hits.sto" in source
         assert "mgnify_hits.sto" in source
         assert "uniref90.a3m" not in source
@@ -170,162 +207,155 @@ class TestBOLTZ2MSAPipelineSource:
 
 
 class TestBOLTZ2MSAPipelineCoreAndCustomMSA:
-    """Validate Boltz-2 core-mode single-sequence fallback and custom MSA preservation."""
-
-    @staticmethod
-    def _get_msa_func(monkeypatch):
-        import functools
-        import sys
-
-        from foldrun_app.models.boltz2.pipeline import config as boltz2_config
-
-        monkeypatch.setitem(sys.modules, "config", boltz2_config)
-        from foldrun_app.models.boltz2.pipeline.components.msa_pipeline import (
-            msa_pipeline_boltz2,
-        )
-
-        return functools.partial(
-            msa_pipeline_boltz2.python_func, model_format="boltz2", use_templates=False
-        )
-
-    @staticmethod
-    def _make_artifact(path: str, uri: str = "", metadata: dict | None = None):
-        from types import SimpleNamespace
-
-        return SimpleNamespace(
-            path=path, uri=uri, metadata=metadata if metadata is not None else {}
-        )
+    """Validate Boltz-2 core-mode single-sequence fallback and gs://-only custom MSA handling."""
 
     def test_core_mode_missing_databases_emits_msa_empty_without_polluting_cache(
         self, tmp_path, monkeypatch
     ):
-        """When uniref90/mgnify are absent on NFS, msa_pipeline_boltz2 sets msa: empty and skips jackhmmer."""
+        """When uniref90/mgnify are absent on DB mount, msa_runner emits msa: empty and skips jackhmmer."""
         import subprocess
 
-        import yaml
+        from batch_runner.msa_runner import run_msa_request
 
-        msa_func = self._get_msa_func(monkeypatch)
-
-        nfs_mount = tmp_path / "nfs"
-        nfs_mount.mkdir()
-        # Do NOT create uniref90.fasta or mgnify.fasta on NFS (simulates DOWNLOAD_MODE=core)
-        ref_db = self._make_artifact(
-            path=str(nfs_mount),
-            uri=str(nfs_mount),
-            metadata={
-                "uniref90": "uniref90/uniref90.fasta",
-                "mgnify": "mgnify/mgy_clusters_2022_05.fa",
-            },
-        )
-
-        query_yaml = tmp_path / "query.yaml"
-        query_yaml.write_text(
-            yaml.safe_dump(
-                {
-                    "version": 1,
-                    "sequences": [
-                        {"protein": {"id": "A", "sequence": "ACDEFGHIKLMNPQRSTVWY"}},
-                        {"ligand": {"id": "L", "smiles": "CC(=O)O"}},
-                    ],
-                }
-            )
-        )
-        out_yaml = tmp_path / "updated_query.yaml"
-        out_artifact = self._make_artifact(path=str(out_yaml), uri=str(out_yaml))
+        db_mount = tmp_path / "db"
+        db_mount.mkdir()
+        client = _InMemoryStorageClient()
+        query_uri = "gs://data-bkt/pipeline_runs/r1/query.yaml"
+        out_uri = "gs://data-bkt/pipeline_runs/r1/updated_query.yaml"
+        resp_uri = "gs://data-bkt/pipeline_runs/r1/response.json"
+        client.store["data-bkt/pipeline_runs/r1/query.yaml"] = yaml.safe_dump(
+            {
+                "version": 1,
+                "sequences": [
+                    {"protein": {"id": "A", "sequence": "ACDEFGHIKLMNPQRSTVWY"}},
+                    {"ligand": {"id": "L", "smiles": "CC(=O)O"}},
+                ],
+            }
+        ).encode("utf-8")
 
         invoked = []
         monkeypatch.setattr(subprocess, "run", lambda *a, **kw: invoked.append((a, kw)))
 
-        msa_func(
-            query_json=self._make_artifact(path=str(query_yaml), uri=str(query_yaml)),
-            ref_databases=ref_db,
-            updated_query_json=out_artifact,
+        resp = run_msa_request(
+            {
+                "model_format": "boltz2",
+                "query_gcs_uri": query_uri,
+                "output_query_gcs_uri": out_uri,
+                "response_gcs_uri": resp_uri,
+                "cache_bucket": "data-bkt",
+                "db_mount_path": str(db_mount),
+                "db_paths": {
+                    "uniref90": "uniref90/uniref90.fasta",
+                    "mgnify": "mgnify/mgy_clusters_2022_05.fa",
+                },
+                "use_templates": False,
+                "work_dir": str(tmp_path / "work"),
+            },
+            storage_client=client,
         )
 
         assert invoked == [], "jackhmmer must not be called when reference DBs are absent"
-        updated = yaml.safe_load(out_yaml.read_text())
+        updated = yaml.safe_load(
+            client.store["data-bkt/pipeline_runs/r1/updated_query.yaml"].decode("utf-8")
+        )
         assert updated["sequences"][0]["protein"]["msa"] == "empty"
         assert "msa" not in updated["sequences"][1]["ligand"]
-        assert out_artifact.metadata["msa_sequences"] == 0
-        # Temp dir should be cleaned up and cache should remain empty
-        assert list((nfs_mount / "shared_msas_tmp").iterdir()) == []
-        assert list((nfs_mount / "shared_msas_cache").iterdir()) == []
+        assert resp["query_metadata"]["msa_sequences"] == 0
+        assert not any(k.startswith("data-bkt/caches/") for k in client.store)
 
-    def test_preserves_custom_a3m_and_explicit_empty_msa_without_running_jackhmmer(
-        self, tmp_path, monkeypatch
-    ):
-        """User-supplied existing .a3m paths (inside mount_path) and msa: empty are preserved without running jackhmmer."""
+    def test_preserves_custom_gcs_a3m_and_empty_and_rejects_local_path(self, tmp_path, monkeypatch):
+        """Authorized gs:// custom .a3m and msa: empty are preserved; local paths raise ValueError."""
         import subprocess
 
-        import yaml
+        from batch_runner.msa_runner import run_msa_request
 
-        msa_func = self._get_msa_func(monkeypatch)
+        db_mount = tmp_path / "db"
+        db_mount.mkdir()
+        client = _InMemoryStorageClient()
+        custom_gcs_uri = "gs://data-bkt/custom/alignment.a3m"
+        client.store["data-bkt/custom/alignment.a3m"] = b">A\nACDEFGHIKL\n>homolog_1\nACDEFGHIKM\n"
 
-        nfs_mount = tmp_path / "nfs"
-        nfs_mount.mkdir()
-        custom_a3m = nfs_mount / "custom_alignment.a3m"
-        custom_a3m.write_text(">A\nACDEFGHIKL\n>homolog_1\nACDEFGHIKM\n")
-        outside_a3m = tmp_path / "outside.a3m"
-        outside_a3m.write_text(">C\nACDEFGHIKL\n")
-
-        ref_db = self._make_artifact(
-            path=str(nfs_mount),
-            uri=str(nfs_mount),
-            metadata={
-                "uniref90": "uniref90/uniref90.fasta",
-                "mgnify": "mgnify/mgy_clusters_2022_05.fa",
-            },
-        )
-
-        query_yaml = tmp_path / "query_custom.yaml"
-        query_yaml.write_text(
-            yaml.safe_dump(
-                {
-                    "version": 1,
-                    "sequences": [
-                        {
-                            "protein": {
-                                "id": "A",
-                                "sequence": "ACDEFGHIKL",
-                                "msa": str(custom_a3m),
-                            }
-                        },
-                        {
-                            "protein": {
-                                "id": "B",
-                                "sequence": "MNPQRSTVWY",
-                                "msa": " EMPTY ",
-                            }
-                        },
-                        {
-                            "protein": {
-                                "id": "C",
-                                "sequence": "ACDEFGHIKL",
-                                "msa": str(outside_a3m),
-                            }
-                        },
-                    ],
-                }
-            )
-        )
-        out_yaml = tmp_path / "updated_custom.yaml"
-        out_artifact = self._make_artifact(path=str(out_yaml), uri=str(out_yaml))
+        query_uri = "gs://data-bkt/pipeline_runs/r2/query.yaml"
+        out_uri = "gs://data-bkt/pipeline_runs/r2/updated_query.yaml"
+        resp_uri = "gs://data-bkt/pipeline_runs/r2/response.json"
+        client.store["data-bkt/pipeline_runs/r2/query.yaml"] = yaml.safe_dump(
+            {
+                "version": 1,
+                "sequences": [
+                    {
+                        "protein": {
+                            "id": "A",
+                            "sequence": "ACDEFGHIKL",
+                            "msa": f"  {custom_gcs_uri}  ",
+                        }
+                    },
+                    {
+                        "protein": {
+                            "id": "B",
+                            "sequence": "MNPQRSTVWY",
+                            "msa": " EMPTY ",
+                        }
+                    },
+                ],
+            }
+        ).encode("utf-8")
 
         invoked = []
         monkeypatch.setattr(subprocess, "run", lambda *a, **kw: invoked.append((a, kw)))
 
-        msa_func(
-            query_json=self._make_artifact(path=str(query_yaml), uri=str(query_yaml)),
-            ref_databases=ref_db,
-            updated_query_json=out_artifact,
+        resp = run_msa_request(
+            {
+                "model_format": "boltz2",
+                "query_gcs_uri": query_uri,
+                "output_query_gcs_uri": out_uri,
+                "response_gcs_uri": resp_uri,
+                "cache_bucket": "data-bkt",
+                "db_mount_path": str(db_mount),
+                "db_paths": {
+                    "uniref90": "uniref90/uniref90.fasta",
+                    "mgnify": "mgnify/mgy_clusters_2022_05.fa",
+                },
+                "use_templates": False,
+                "work_dir": str(tmp_path / "work"),
+            },
+            storage_client=client,
         )
 
-        assert invoked == [], (
-            "jackhmmer must not run when chains specify valid msa or fall back in core mode"
+        assert invoked == []
+        updated = yaml.safe_load(
+            client.store["data-bkt/pipeline_runs/r2/updated_query.yaml"].decode("utf-8")
         )
-        updated = yaml.safe_load(out_yaml.read_text())
-        assert updated["sequences"][0]["protein"]["msa"] == str(custom_a3m)
+        assert updated["sequences"][0]["protein"]["msa"] == custom_gcs_uri
         assert updated["sequences"][1]["protein"]["msa"] == "empty"
-        # Chain C had an MSA path outside mount_path -> ignored and fell back to core mode ("empty")
-        assert updated["sequences"][2]["protein"]["msa"] == "empty"
-        assert out_artifact.metadata["msa_sequences"] == 2
+        assert resp["query_metadata"]["msa_sequences"] == 2
+
+        # Local filesystem MSA path must be rejected fail-closed
+        client.store["data-bkt/pipeline_runs/r3/query.yaml"] = yaml.safe_dump(
+            {
+                "version": 1,
+                "sequences": [
+                    {
+                        "protein": {
+                            "id": "C",
+                            "sequence": "ACDEFGHIKL",
+                            "msa": "/mnt/nfs/foldrun/custom_msas/local.a3m",
+                        }
+                    }
+                ],
+            }
+        ).encode("utf-8")
+        with pytest.raises(ValueError, match=r"Local MSA path .* is not permitted"):
+            run_msa_request(
+                {
+                    "model_format": "boltz2",
+                    "query_gcs_uri": "gs://data-bkt/pipeline_runs/r3/query.yaml",
+                    "output_query_gcs_uri": "gs://data-bkt/pipeline_runs/r3/updated.yaml",
+                    "response_gcs_uri": "gs://data-bkt/pipeline_runs/r3/resp.json",
+                    "cache_bucket": "data-bkt",
+                    "db_mount_path": str(db_mount),
+                    "db_paths": {},
+                    "use_templates": False,
+                    "work_dir": str(tmp_path / "work"),
+                },
+                storage_client=client,
+            )

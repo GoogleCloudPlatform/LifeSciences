@@ -24,7 +24,8 @@ from foldrun_app.core.fasta import (
     validate_sequence_chars as _validate_sequence_chars,
 )
 
-# Valid top-level sequence type keys in a Boltz-2 YAML
+# Valid top-level keys and sequence type keys in a Boltz-2 YAML
+_VALID_TOP_LEVEL_KEYS = {"version", "sequences", "constraints", "properties"}
 _VALID_SEQ_TYPES = {"protein", "rna", "dna", "smiles", "ccd", "ligand"}
 
 
@@ -86,6 +87,13 @@ def validate_boltz2_yaml(content: str) -> tuple[bool, list[str], list[str]]:
 
     if not isinstance(data, dict):
         return False, ["Top-level structure must be a mapping"], []
+
+    unknown_top_keys = sorted(set(data.keys()) - _VALID_TOP_LEVEL_KEYS)
+    if unknown_top_keys:
+        errors.append(
+            f"Unsupported top-level key(s): {unknown_top_keys}. "
+            f"Valid top-level keys: {sorted(_VALID_TOP_LEVEL_KEYS)}"
+        )
 
     # version
     version = data.get("version")

@@ -68,10 +68,80 @@ UNIPROT_MAX_HITS = 50000
 logger = logging.getLogger(__name__)
 
 
+_ALLOWED_FEATURE_PICKLE_GLOBALS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("numpy", "ndarray"),
+        ("numpy", "dtype"),
+        ("numpy.core.multiarray", "_reconstruct"),
+        ("numpy.core.multiarray", "scalar"),
+        ("numpy._core.multiarray", "_reconstruct"),
+        ("numpy._core.multiarray", "scalar"),
+        ("numpy.core.numeric", "_frombuffer"),
+        ("numpy._core.numeric", "_frombuffer"),
+        ("_codecs", "encode"),
+        ("builtins", "bytearray"),
+        ("builtins", "bytes"),
+        ("builtins", "complex"),
+        ("builtins", "frozenset"),
+        ("builtins", "set"),
+        ("builtins", "slice"),
+        ("collections", "OrderedDict"),
+    }
+)
+
+
+class _RestrictedFeaturesUnpickler(pickle.Unpickler):
+    """Restricted unpickler allowing only NumPy array/dtype/scalar and safe builtins."""
+
+    def find_class(self, module: str, name: str):
+        if (module, name) in _ALLOWED_FEATURE_PICKLE_GLOBALS:
+            return super().find_class(module, name)
+        raise pickle.UnpicklingError(
+            f"Global '{module}.{name}' is forbidden when loading AlphaFold features"
+        )
+
+
+def _validate_af2_feature_payload(obj, _depth: int = 0) -> None:
+    """Recursively verify deserialized AF2 feature dicts contain only safe primitives/arrays."""
+    if _depth > 32:
+        raise pickle.UnpicklingError("Feature payload nesting depth exceeds safety limit")
+    if obj is None or isinstance(
+        obj, (bool, int, float, complex, str, bytes, bytearray, np.generic)
+    ):
+        return
+    if isinstance(obj, np.ndarray):
+        if getattr(obj.dtype, "hasobject", False):
+            # DeepMind AF2 stores domain_name / template_domain_names as 1D object arrays of bytes.
+            for elem in obj.flat:
+                if elem is not None and not isinstance(elem, (bool, int, float, str, bytes)):
+                    raise pickle.UnpicklingError(
+                        f"Disallowed element type {type(elem).__name__!r} inside object-dtype ndarray"
+                    )
+        return
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if not isinstance(k, (str, bytes, int)):
+                raise pickle.UnpicklingError(
+                    f"Disallowed feature dict key type {type(k).__name__!r}"
+                )
+            _validate_af2_feature_payload(v, _depth + 1)
+        return
+    if isinstance(obj, (list, tuple, set, frozenset)):
+        for item in obj:
+            _validate_af2_feature_payload(item, _depth + 1)
+        return
+    raise pickle.UnpicklingError(f"Disallowed feature payload value type {type(obj).__name__!r}")
+
+
 def _load_features(features_path: str) -> dict[str, str]:
-    """Loads pickeled features."""
+    """Loads pickled AlphaFold features using restricted deserialization."""
     with open(features_path, "rb") as f:
-        features = pickle.load(f)
+        features = _RestrictedFeaturesUnpickler(f).load()
+    if not isinstance(features, dict):
+        raise pickle.UnpicklingError(
+            f"Expected AlphaFold features payload to be a dict, got {type(features).__name__}"
+        )
+    _validate_af2_feature_payload(features)
     return features
 
 
@@ -100,9 +170,14 @@ def _read_sequence(sequence_path: str) -> tuple[str, str, int]:
 
 
 def _read_template_features(template_features_path) -> dict[str, str]:
-    """Reads and unpickles a pdb structure."""
+    """Reads and unpickles template features using restricted deserialization."""
     with open(template_features_path, "rb") as f:
-        template_features = pickle.load(f)
+        template_features = _RestrictedFeaturesUnpickler(f).load()
+    if not isinstance(template_features, dict):
+        raise pickle.UnpicklingError(
+            f"Expected template features payload to be a dict, got {type(template_features).__name__}"
+        )
+    _validate_af2_feature_payload(template_features)
     return template_features
 
 

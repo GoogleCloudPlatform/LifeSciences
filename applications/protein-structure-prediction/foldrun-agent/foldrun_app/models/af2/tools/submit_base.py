@@ -143,6 +143,7 @@ class AF2SubmitBaseTool(AF2Tool):
                 seq_length=seq_length,
                 is_multimer=self.is_multimer,
             )
+            hardware_config["enable_flex_start"] = enable_flex_start
 
             resolved_gpu = hardware_config["predict_accel"]
             resolved_msa = hardware_config["msa_method"]

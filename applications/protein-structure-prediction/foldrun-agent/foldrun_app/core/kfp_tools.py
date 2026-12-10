@@ -33,6 +33,7 @@ from google.cloud import aiplatform as vertex_ai
 from google.cloud import run_v2, storage
 
 from foldrun_app.core.base_tool import BaseTool
+from foldrun_app.core.batch import DEFAULT_NFS_MOUNT_OPTIONS, DEFAULT_NFS_READ_AHEAD_KB
 from foldrun_app.core.compile_lock import (
     GLOBAL_COMPILE_LOCK,
     CompileEnvContext,
@@ -130,6 +131,61 @@ class KFPModelTool(BaseTool):
 
         return real_path
 
+    def _cfg_str(self, attr: str, default: str = "") -> str:
+        """Safely extract a string attribute from ``self.config`` (MagicMock-safe)."""
+        val = getattr(self.config, attr, None)
+        return val if isinstance(val, str) else default
+
+    def _cfg_int(self, attr: str, default: int = 0) -> int:
+        """Safely extract an integer attribute from ``self.config`` (MagicMock-safe)."""
+        val = getattr(self.config, attr, None)
+        return val if isinstance(val, int) and not isinstance(val, bool) else default
+
+    def _prepare_batch_msa_template(
+        self,
+        *,
+        machine_type: str,
+        filestore_network: str,
+        is_gpu: bool = False,
+        accelerator_type: str | None = None,
+        accelerator_count: int = 0,
+        enable_flex_start: bool = False,
+    ) -> str:
+        """Resolve or create the GCE InstanceTemplate for a Cloud Batch MSA/Data Pipeline job."""
+        from foldrun_app.core import batch
+
+        project_id = self._cfg_str("project_id", "")
+        region = self._cfg_str("region", "us-central1")
+        subnet_id = self._cfg_str("subnet_id", "") or None
+        batch_network, batch_subnet = batch.resolve_batch_network_and_subnet(
+            project_id=project_id,
+            region=region,
+            filestore_network=filestore_network,
+            subnet_name=subnet_id,
+        )
+        custom_img = self._cfg_str("batch_container_image", "")
+        sa_project_id = (
+            (batch._resolve_gcp_project_id(project_id) or project_id)
+            if project_id.isdigit()
+            else project_id
+        )
+        batch_msa_sa = (
+            self._cfg_str("batch_msa_sa_email", "")
+            or f"batch-msa-sa@{sa_project_id}.iam.gserviceaccount.com"
+        )
+        return batch.get_or_create_instance_template(
+            project_id=project_id,
+            machine_type=machine_type,
+            network=batch_network,
+            subnet=batch_subnet,
+            boot_disk_size_gb=200 if is_gpu else 150,
+            source_image=custom_img or batch.DEFAULT_BATCH_CONTAINER_IMAGE,
+            accelerator_type=accelerator_type if is_gpu else None,
+            accelerator_count=accelerator_count if is_gpu else 0,
+            enable_flex_start=enable_flex_start if is_gpu else False,
+            service_account_email=batch_msa_sa,
+        )
+
     def _ensure_filestore_config(self) -> tuple[str, str]:
         """Return ``(filestore_ip, filestore_network)``, looking up Filestore if not yet cached."""
         filestore_ip = self.config.filestore_ip
@@ -154,9 +210,50 @@ class KFPModelTool(BaseTool):
         from kfp import compiler
 
         try:
+            # Snapshot rest-state environment values under GLOBAL_COMPILE_LOCK so concurrent
+            # callers never observe another thread's transient CompileEnvContext overrides,
+            # then release the lock before executing GCE InstanceTemplate RPCs.
+            effective_hw = hardware_config
+            with GLOBAL_COMPILE_LOCK:
+                env_template_url = os.getenv("BATCH_INSTANCE_TEMPLATE_URL", "")
+                eff_network = filestore_network or self._cfg_str("filestore_network", "")
+
+            if (
+                hardware_config.get("use_msa", True) is not False
+                and not hardware_config.get("batch_instance_template_url")
+                and not env_template_url
+                and eff_network
+            ):
+                is_gpu = hardware_config.get("msa_method") == "mmseqs2"
+                if is_gpu:
+                    msa_machine = str(hardware_config.get("dp_machine") or "g2-standard-12")
+                    template_url = self._prepare_batch_msa_template(
+                        machine_type=msa_machine,
+                        filestore_network=eff_network,
+                        is_gpu=True,
+                        accelerator_type=str(hardware_config.get("dp_accel") or "NVIDIA_L4"),
+                        accelerator_count=int(hardware_config.get("dp_accel_count", 1)),
+                        enable_flex_start=bool(hardware_config.get("enable_flex_start", True)),
+                    )
+                else:
+                    msa_machine = str(
+                        hardware_config.get("msa_machine")
+                        or hardware_config.get("data_pipeline")
+                        or self.DEFAULT_MSA_MACHINE
+                    )
+                    template_url = self._prepare_batch_msa_template(
+                        machine_type=msa_machine,
+                        filestore_network=eff_network,
+                        is_gpu=False,
+                    )
+                effective_hw = {
+                    **hardware_config,
+                    "batch_instance_template_url": template_url,
+                }
+
             with (
                 GLOBAL_COMPILE_LOCK,
-                self._setup_compile_env(hardware_config, filestore_ip, filestore_network)  # type: ignore[attr-defined]
+                self._setup_compile_env(effective_hw, filestore_ip, filestore_network)  # type: ignore[attr-defined]
                 or contextlib.nullcontext(),
             ):
                 pipeline = pipeline_loader()
@@ -164,12 +261,9 @@ class KFPModelTool(BaseTool):
 
             vertex_ai_mod = self._resolve_module_attr("vertex_ai", vertex_ai)
             pipeline_job = vertex_ai_mod.PipelineJob(**job_kwargs)
-            # Omit network= at the PipelineJob level: each NFS-mounted
-            # CustomTrainingJobOp already specifies its VPC peering network URI
-            # from NETWORK at compile time. Setting network= here also attaches
-            # lightweight @dsl.component steps (e.g. configure_run / configure_seeds)
-            # to the peered VPC, causing concurrent subnet-provisioning contention
-            # with the MSA job during cold starts.
+            # Omit network= at the PipelineJob level: all KFP v2 inference
+            # pipelines run peering-free (MSA runs via Cloud Batch inside the
+            # customer VPC subnet; GPU Predict stages inputs directly from GCS).
             pipeline_job.submit(
                 service_account=service_account or self.config.pipelines_sa_email,
             )
@@ -283,22 +377,93 @@ class KFPModelTool(BaseTool):
         default_machine: str = "a2-highgpu-1g",
         default_accel: str = "NVIDIA_TESLA_A100",
     ) -> dict[str, str]:
-        """Build common KFP compilation environment variables."""
-        nfs_server = filestore_ip or self.config.filestore_ip or ""
-        network = filestore_network or self.config.filestore_network or ""
+        """Build common KFP compilation environment variables (pure, side-effect-free)."""
+        nfs_server = filestore_ip or self._cfg_str("filestore_ip", "")
+        bucket_name = self._cfg_str("bucket_name", "")
+        databases_bucket = self._cfg_str("databases_bucket_name", "") or bucket_name
         env = {
             "NFS_SERVER": nfs_server,
-            "NFS_PATH": self.config.nfs_share,
-            "NFS_MOUNT_POINT": self.config.nfs_mount_point,
-            "NETWORK": network,
+            "NFS_PATH": self._cfg_str("nfs_share", "/datasets"),
+            "NFS_MOUNT_POINT": self._cfg_str("nfs_mount_point", "/mnt/nfs/foldrun"),
             "PREDICT_MACHINE_TYPE": hardware_config.get("predict_machine", default_machine),
             "PREDICT_ACCELERATOR_TYPE": hardware_config.get("predict_accel", default_accel),
             "PREDICT_ACCELERATOR_COUNT": str(hardware_config.get("predict_count", 1)),
             "DWS_MAX_WAIT_HOURS": str(hardware_config.get("dws_max_wait_hours", 168)),
+            "STORAGE_BACKEND": self._cfg_str("storage_backend", "nfs"),
+            "GCS_BUCKET_NAME": bucket_name,
+            "GCS_DATABASES_BUCKET": databases_bucket,
+            "GCP_PROJECT_ID": self._cfg_str("project_id", ""),
+            "GCP_REGION": self._cfg_str("region", "us-central1"),
+            "GCP_ZONE": self._cfg_str("zone", "us-central1-a"),
+            "NFS_MOUNT_OPTIONS": self._cfg_str(
+                "nfs_mount_options", ",".join(DEFAULT_NFS_MOUNT_OPTIONS)
+            ),
+            "NFS_READ_AHEAD_KB": str(self._cfg_int("nfs_read_ahead_kb", DEFAULT_NFS_READ_AHEAD_KB)),
+            "BATCH_LAUNCHER_IMAGE": self._cfg_str("batch_launcher_image", "")
+            or os.getenv("BATCH_LAUNCHER_IMAGE", ""),
+            "BATCH_MSA_SA_EMAIL": self._cfg_str("batch_msa_sa_email", "")
+            or os.getenv("BATCH_MSA_SA_EMAIL", ""),
+            "BATCH_INSTANCE_TEMPLATE_URL": str(
+                hardware_config.get("batch_instance_template_url")
+                or os.getenv("BATCH_INSTANCE_TEMPLATE_URL", "")
+            ),
         }
         if "msa_machine" in hardware_config:
             env["MSA_MACHINE_TYPE"] = str(hardware_config["msa_machine"])
         return env
+
+    def _validate_embedded_alignment_path(
+        self,
+        raw_path: Any,
+        *,
+        field_name: str,
+        allow_empty_literal: bool = False,
+    ) -> None:
+        """Validate an embedded MSA or template alignment path in a user query payload.
+
+        - Requires ``str`` (blocks type-confusion bypasses).
+        - Requires an authorized ``gs://`` URI in the deployment's pipeline data bucket
+          (``self.config.bucket_name``), matching downstream ``batch-msa-sa`` IAM and
+          ``predict_*`` allowlists (or ``"empty"`` when ``allow_empty_literal=True``).
+        - Rejects all local filesystem paths.
+        """
+        if not isinstance(raw_path, str):
+            raise ValueError(
+                f"Invalid {field_name}: expected string path, got {type(raw_path).__name__}."
+            )
+        cleaned = raw_path.strip()
+        if not cleaned:
+            return
+        if allow_empty_literal and cleaned.lower() == "empty":
+            return
+
+        pipeline_bucket = (
+            self._cfg_str("bucket_name", "") or (os.getenv("GCS_BUCKET_NAME") or "").strip()
+        )
+        if cleaned.startswith("gs://"):
+            if any(ch.isspace() for ch in cleaned):
+                raise ValueError(
+                    f"Invalid {field_name}: GCS URI must not contain whitespace ({cleaned!r})."
+                )
+            if not pipeline_bucket:
+                raise ValueError(
+                    f"Cannot validate {field_name} ({cleaned!r}): "
+                    "pipeline data bucket (GCS_BUCKET_NAME) is not configured."
+                )
+            bkt_name, _ = self._validate_gcs_uri(cleaned)
+            if bkt_name != pipeline_bucket:
+                raise ValueError(
+                    f"Unauthorized GCS bucket '{bkt_name}' in {field_name} ({cleaned!r}). "
+                    f"Embedded alignment URIs must reside in the pipeline data bucket "
+                    f"'{pipeline_bucket}'."
+                )
+            return
+
+        raise ValueError(
+            f"Local {field_name} path {cleaned!r} is not permitted; "
+            f"supply {'"empty" or ' if allow_empty_literal else ''}"
+            f"an authorized gs://{pipeline_bucket or '<pipeline-bucket>'}/... URI."
+        )
 
     def _scoped_compile_env(
         self,

@@ -102,6 +102,23 @@ class BOLTZ2SubmitPredictionTool(BOLTZ2Tool):
             # Treat as FASTA and convert (fasta_to_boltz2_yaml raises on invalid input)
             query_yaml = fasta_to_boltz2_yaml(content, job_name)
 
+        # Validate Boltz-2 YAML schema allowlist (rejects top-level templates/unknown keys)
+        # and validate embedded protein.msa fields against pipeline bucket allowlist (gs:// or "empty").
+        from batch_runner._validation import validate_boltz2_query_schema
+
+        _parsed_check = yaml.safe_load(query_yaml) if isinstance(query_yaml, str) else {}
+        validate_boltz2_query_schema(_parsed_check)
+        if isinstance(_parsed_check, dict):
+            for _seq_entry in _parsed_check.get("sequences", []) or []:
+                if isinstance(_seq_entry, dict) and isinstance(_seq_entry.get("protein"), dict):
+                    _msa_val = _seq_entry["protein"].get("msa")
+                    if _msa_val is not None:
+                        self._validate_embedded_alignment_path(
+                            _msa_val,
+                            field_name="protein.msa",
+                            allow_empty_literal=True,
+                        )
+
         # Count tokens for GPU auto-selection
         num_tokens = count_tokens(query_yaml)
 
@@ -159,6 +176,10 @@ class BOLTZ2SubmitPredictionTool(BOLTZ2Tool):
 
             # Submit pipeline job
             pipeline_root = f"gs://{self.config.bucket_name}/pipeline_runs/{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+            db_bucket = self._cfg_str("databases_bucket_name", "") or self._cfg_str(
+                "bucket_name", ""
+            )
+            cache_uri = f"gs://{db_bucket}/{self.config.cache_path.lstrip('/')}"
 
             job_kwargs = {
                 "display_name": job_name,
@@ -168,7 +189,7 @@ class BOLTZ2SubmitPredictionTool(BOLTZ2Tool):
                     "query_json_path": gcs_query_path,
                     "project": self.config.project_id,
                     "region": self.config.region,
-                    "nfs_cache_path": f"{self.config.nfs_mount_point}/{self.config.cache_path}",
+                    "cache_gcs_path": cache_uri,
                     "num_model_seeds": num_model_seeds,
                     "num_diffusion_samples": num_diffusion_samples,
                     "base_seed": base_seed,

@@ -14,11 +14,11 @@
 """OF3 pipeline components."""
 
 from .configure_run import configure_seeds_of3
-from .msa_pipeline import msa_pipeline_of3
+from .msa_pipeline import batch_msa_launcher_of3
 from .predict import predict_of3
 
 __all__ = [
+    "batch_msa_launcher_of3",
     "configure_seeds_of3",
-    "msa_pipeline_of3",
     "predict_of3",
 ]

@@ -101,7 +101,7 @@ RUN if [ -f /usr/lib/x86_64-linux-gnu/libffi.so.8 ]; then ln -sf /usr/lib/x86_64
 ENV LD_LIBRARY_PATH="/opt/conda/lib:$LD_LIBRARY_PATH"
 
 # Upgrade pip to >=26.2.2 with hashes (vendors patched certifi 2026.10.19)
-COPY requirements-pip.txt .
+COPY src/alphafold-components/requirements-pip.txt .
 RUN pip3 install --no-cache-dir --require-hashes -r requirements-pip.txt
 
 RUN git clone https://github.com/deepmind/alphafold.git /app/alphafold \
@@ -123,17 +123,10 @@ RUN ( \
     ) \
     && echo "${STEREO_CHEMICAL_PROPS_SHA256}  /app/alphafold/alphafold/common/stereo_chemical_props.txt" | sha256sum -c -
 
-COPY requirements.lock /app/alphafold/requirements_resolved.txt
+COPY src/alphafold-components/requirements.lock /app/alphafold/requirements_resolved.txt
 RUN pip3 install --no-cache-dir --require-hashes \
     -f https://storage.googleapis.com/jax-releases/jax_cuda_releases.html \
     -r /app/alphafold/requirements_resolved.txt
-
-# Pre-warm matplotlib's font cache at image build time to eliminate the ~20-30s
-# "generated new fontManager" startup stall on every pipeline container launch.
-ENV MPLCONFIGDIR=/opt/matplotlib-cache
-RUN mkdir -p /opt/matplotlib-cache \
-    && python3 -c "import matplotlib.font_manager" \
-    && chmod -R a+rX /opt/matplotlib-cache
 
 # Copy compiled HH-suite AFTER pip3 install so stateless builder recompilations
 # never invalidate the heavy Miniforge and Python package cache layers.
@@ -143,18 +136,35 @@ RUN ln -s /opt/hhsuite/bin/* /usr/bin
 # Patch: skip unparseable template descriptions instead of crashing.
 # Some PDB entries (e.g. 5apu) have formats AF2's parser can't handle.
 # Placed after pip install to preserve Docker layer cache.
-ADD patches/fix_hmmsearch_parser.py /tmp/fix_hmmsearch_parser.py
+ADD src/alphafold-components/patches/fix_hmmsearch_parser.py /tmp/fix_hmmsearch_parser.py
 RUN python3 /tmp/fix_hmmsearch_parser.py && rm /tmp/fix_hmmsearch_parser.py
 
-WORKDIR /modules
-ADD src/components/alphafold_utils.py .
+COPY src/alphafold-components/src/components/alphafold_utils.py /modules/alphafold_utils.py
+COPY foldrun-agent/packages/batch-runner/batch_runner /opt/batch_runner/batch_runner
 
-ENV PYTHONPATH=/app/alphafold:/modules
-RUN ldconfig
+ENV MPLCONFIGDIR=/opt/matplotlib-cache
+ENV PYTHONPATH=/app/alphafold:/modules:/opt/batch_runner \
+    HOME=/home/appuser \
+    XDG_CACHE_HOME=/tmp/cache \
+    CUDA_CACHE_PATH=/tmp/cuda_cache
 
-# Build-time contract check: verify HH-suite OpenMP/shared library linkage,
-# MSA/template binaries, baked KFP executor, pre-warmed matplotlib cache, and
-# core Python dependencies.
+RUN ldconfig \
+    && groupadd --gid 10001 appuser \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin appuser \
+    && mkdir -p /opt/matplotlib-cache \
+    && chown appuser:appuser /opt/matplotlib-cache
+
+WORKDIR /home/appuser
+USER appuser
+
+# Pre-warm matplotlib's font cache at image build time as appuser to eliminate
+# the ~20-30s "generated new fontManager" stall and non-writable cache warnings.
+RUN python3 -c "import matplotlib.font_manager" \
+    && test -n "$(ls -A /opt/matplotlib-cache)"
+
+# Build-time contract check (executed as non-root appuser): verify HH-suite
+# OpenMP/shared library linkage, MSA/template binaries, baked KFP executor,
+# pre-warmed matplotlib cache, Cloud Batch runner, and core Python dependencies.
 RUN ldd_out="$(ldd /opt/hhsuite/bin/hhblits /opt/hhsuite/bin/hhsearch)" \
     && ! grep -q "not found" <<< "$ldd_out" \
     && hhblits -h >/dev/null \
@@ -162,4 +172,4 @@ RUN ldd_out="$(ldd /opt/hhsuite/bin/hhblits /opt/hhsuite/bin/hhsearch)" \
     && command -v jackhmmer hmmsearch hmmbuild kalign mmseqs >/dev/null \
     && python3 -m kfp.dsl.executor_main --help >/dev/null \
     && test -n "$(ls -A /opt/matplotlib-cache)" \
-    && JAX_PLATFORMS=cpu python3 -c "import alphafold, alphafold.model.tf.input_pipeline, alphafold_utils, certifi, jax, jax.numpy as jnp, kfp, openmm, pdbfixer, tensorflow as tf; assert int(jnp.ones(1)[0]) == 1; assert tuple(int(x) for x in certifi.__version__.split('.')) >= (2026, 10, 19)"
+    && JAX_PLATFORMS=cpu python3 -c "import os, alphafold, alphafold.model.tf.input_pipeline, alphafold_utils, certifi, batch_runner.cli, google.cloud.storage, jax, jax.numpy as jnp, kfp, openmm, pdbfixer, tensorflow as tf; assert os.geteuid() == 10001; assert os.access(os.environ['MPLCONFIGDIR'], os.W_OK); assert os.access(os.getcwd(), os.W_OK); assert int(jnp.ones(1)[0]) == 1; assert tuple(int(x) for x in certifi.__version__.split('.')) >= (2026, 10, 19)"

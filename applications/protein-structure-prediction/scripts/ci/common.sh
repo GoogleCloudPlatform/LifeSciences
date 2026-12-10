@@ -57,7 +57,7 @@ agent_selected() {
             exit 1
             ;;
     esac
-    for _agent_tok in all agent viewer af2 of3 boltz2 esmfold2; do
+    for _agent_tok in all agent viewer launcher af2 of3 boltz2 esmfold2; do
         if target_selected "$_agent_tok" "$_agent_list"; then
             return 0
         fi

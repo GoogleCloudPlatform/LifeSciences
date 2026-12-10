@@ -12,45 +12,141 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared Cloud Batch job submission utilities.
+"""Shared Cloud Batch job submission, Filestore/network resolution, and template helpers.
 
-Provides NFS-mounted Batch job submission for any model's download tools.
+Provides NFS-mounted Batch job submission for database downloads and re-exports the
+canonical container job helpers from ``batch_runner.batch_launcher`` as well as
+Shielded VM template management from ``foldrun_app.core.batch_templates``.
 """
 
-import hashlib
 import logging
 import os
 from typing import Any
 
 from google.cloud import batch_v1alpha as batch_v1
 
+from batch_runner.batch_launcher import (
+    BATCH_INSTANCE_SELECTIONS,
+    CONTAINER_HARDENING_OPTIONS,
+    DEFAULT_NFS_MOUNT_OPTIONS,
+    DEFAULT_NFS_READ_AHEAD_KB,
+    READONLY_NFS_HARDENING_OPTIONS,
+    build_batch_console_url,
+    build_batch_logs_explorer_url,
+    build_instance_flexibility_policy,
+    build_nfs_tune_script,
+    cancel_batch_job,
+    ensure_readonly_nfs_mount_options,
+    parse_nfs_mount_options,
+    poll_batch_job,
+    submit_container_batch_job,
+)
+from batch_runner.batch_launcher import (
+    extract_job_state_name as _extract_job_state_name,
+)
+from batch_runner.batch_launcher import (
+    sanitize_gcp_labels as _sanitize_gcp_labels,
+)
+from batch_runner.batch_launcher import (
+    tail_batch_task_logs as _tail_batch_task_logs,
+)
+from batch_runner.batch_launcher import (
+    validate_mount_path as _validate_mount_path,
+)
+from foldrun_app.core.batch_templates import (
+    _DEFAULT_LEGACY_SOURCE_IMAGE,
+    _PROJECT_NUMBER_CACHE,
+    DEFAULT_BATCH_CONTAINER_IMAGE,
+    _host_projects_match,
+    _instance_template_matches,
+    _is_lssd_machine_type,
+    _resolve_gcp_project_id,
+    _template_boot_disk_matches,
+    _template_machine_and_accelerator_matches,
+    _template_metadata_matches,
+    _template_nic_matches,
+    _template_scheduling_matches,
+    _template_service_account_matches,
+    _truncate_template_name,
+    get_or_create_instance_template,
+)
 from foldrun_app.core.hardware import resolve_boot_disk_type
 
 logger = logging.getLogger(__name__)
 
-# Ranked Gen 3/4 InstanceFlexibilityPolicy selections for Cloud Batch jobs.
-# Keeping all candidate machine types in Gen 3 (C3, C3D) and Gen 4 (C4, C4D, N4, N4D)
-# ensures every selection shares a single hyperdisk-balanced boot disk InstanceTemplate
-# with zero extra template disks.
-BATCH_INSTANCE_SELECTIONS: dict[str, tuple[tuple[str, ...], ...]] = {
-    "c4-standard-4-lssd": (
-        ("c4-standard-4-lssd", "c4d-standard-4-lssd"),
-        ("c3-standard-4-lssd", "c3d-standard-4-lssd"),
-    ),
-    "c4-highmem-32-lssd": (
-        ("c4-highmem-32-lssd", "c4d-highmem-32-lssd"),
-        ("c3d-highmem-30-lssd",),
-    ),
-    "n4-standard-4": (
-        ("n4-standard-4", "n4d-standard-4"),
-        ("c4-standard-4", "c4d-standard-4", "c3-standard-4", "c3d-standard-4"),
-    ),
-    "n4-standard-2": (
-        ("n4-standard-2", "n4d-standard-2"),
-        ("c4-standard-2", "c4d-standard-2"),
-        ("c3-standard-4", "c3d-standard-4"),
-    ),
-}
+__all__ = [
+    "BATCH_INSTANCE_SELECTIONS",
+    "CONTAINER_HARDENING_OPTIONS",
+    "DEFAULT_BATCH_CONTAINER_IMAGE",
+    "DEFAULT_NFS_MOUNT_OPTIONS",
+    "DEFAULT_NFS_READ_AHEAD_KB",
+    "READONLY_NFS_HARDENING_OPTIONS",
+    "_DEFAULT_LEGACY_SOURCE_IMAGE",
+    "_PROJECT_NUMBER_CACHE",
+    "_extract_job_state_name",
+    "_host_projects_match",
+    "_instance_template_matches",
+    "_is_lssd_machine_type",
+    "_resolve_gcp_project_id",
+    "_sanitize_gcp_labels",
+    "_tail_batch_task_logs",
+    "_template_boot_disk_matches",
+    "_template_machine_and_accelerator_matches",
+    "_template_metadata_matches",
+    "_template_nic_matches",
+    "_template_scheduling_matches",
+    "_template_service_account_matches",
+    "_truncate_template_name",
+    "_validate_mount_path",
+    "build_batch_console_url",
+    "build_batch_logs_explorer_url",
+    "build_instance_flexibility_policy",
+    "build_nfs_tune_script",
+    "cancel_batch_job",
+    "ensure_readonly_nfs_mount_options",
+    "filestore_location_candidates",
+    "get_filestore_info",
+    "get_filestore_instance",
+    "get_or_create_instance_template",
+    "get_project_number",
+    "parse_nfs_mount_options",
+    "poll_batch_job",
+    "resolve_batch_network_and_subnet",
+    "resolve_subnet",
+    "submit_batch_job",
+    "submit_container_batch_job",
+]
+
+
+def resolve_batch_network_and_subnet(
+    project_id: str,
+    region: str,
+    filestore_network: str,
+    subnet_name: str | None = None,
+) -> tuple[str, str]:
+    """Resolve canonical Cloud Batch ``(network, subnetwork)`` resource paths."""
+    if not subnet_name:
+        subnet_name = os.getenv("SUBNET_ID") or resolve_subnet(
+            project_id, region, filestore_network
+        )
+
+    _compute_v1_prefix = "https://www.googleapis.com/compute/v1/"
+    norm_network = filestore_network.strip().removeprefix(_compute_v1_prefix)
+    norm_subnet = subnet_name.strip().removeprefix(_compute_v1_prefix)
+
+    host_project = _extract_network_project(norm_network, project_id)
+    if "global/networks/" in norm_network:
+        batch_network = norm_network
+    else:
+        net_name = norm_network.split("/")[-1] if "/" in norm_network else norm_network
+        batch_network = f"projects/{host_project}/global/networks/{net_name}"
+
+    if norm_subnet.startswith("projects/") or "/subnetworks/" in norm_subnet:
+        batch_subnet = norm_subnet
+    else:
+        batch_subnet = f"projects/{host_project}/regions/{region}/subnetworks/{norm_subnet}"
+
+    return batch_network, batch_subnet
 
 
 def filestore_location_candidates(
@@ -207,44 +303,6 @@ def resolve_subnet(project_id: str, region: str, network: str) -> str:
     return matching[0].name
 
 
-def _template_nic_matches(existing: Any, network: str, subnet: str) -> bool:
-    """Return True if an existing InstanceTemplate's primary NIC matches network and subnet."""
-    nics = getattr(getattr(existing, "properties", None), "network_interfaces", None)
-    if not nics:
-        return False
-    nic = nics[0]
-    existing_net = getattr(nic, "network", "") or ""
-    existing_sub = getattr(nic, "subnetwork", "") or ""
-    net_suffix = (
-        f"/global/networks/{network.split('/global/networks/')[-1]}"
-        if "/global/networks/" in network
-        else f"/networks/{network.lstrip('/')}"
-    )
-    sub_suffix = (
-        f"/regions/{subnet.split('/regions/')[-1]}"
-        if "/regions/" in subnet
-        else f"/subnetworks/{subnet.lstrip('/')}"
-    )
-    return existing_net.endswith(net_suffix) and existing_sub.endswith(sub_suffix)
-
-
-def _template_boot_disk_matches(existing: Any, expected_boot_disk_type: str) -> bool:
-    """Return True if an existing InstanceTemplate's boot disk type matches ``expected_boot_disk_type``."""
-    disks = getattr(getattr(existing, "properties", None), "disks", None)
-    if not isinstance(disks, (list, tuple)) or not disks:
-        return True
-    init_params = getattr(disks[0], "initialize_params", None)
-    disk_type = getattr(init_params, "disk_type", None)
-    if not isinstance(disk_type, str) or not disk_type.strip():
-        return True
-    return disk_type.strip().lower().endswith(expected_boot_disk_type.lower())
-
-
-def _is_lssd_machine_type(machine_type: str) -> bool:
-    """Return True if ``machine_type`` bundles Titanium Local SSDs natively (``*-lssd``)."""
-    return (machine_type or "").strip().lower().endswith("-lssd")
-
-
 def _build_lssd_mount_preamble(local_ssd_count: int) -> str:
     """Build an idempotent bash preamble that formats and mounts bundled ``-lssd`` NVMe disks.
 
@@ -276,114 +334,6 @@ def _build_lssd_mount_preamble(local_ssd_count: int) -> str:
     return "\n".join(lines) + "\n"
 
 
-def build_instance_flexibility_policy(
-    machine_type: str,
-) -> batch_v1.AllocationPolicy.InstanceFlexibilityPolicy:
-    """Build a ranked Gen 3/4 Cloud Batch ``InstanceFlexibilityPolicy`` for ``machine_type``."""
-    req = (machine_type or "n4-standard-2").strip().lower()
-    ranks = BATCH_INSTANCE_SELECTIONS.get(req, ((req,),))
-    policy = batch_v1.AllocationPolicy.InstanceFlexibilityPolicy()
-    for idx, candidates in enumerate(ranks, start=1):
-        selection = batch_v1.AllocationPolicy.InstanceSelection()
-        selection.machine_types = list(candidates)
-        selection.rank = idx
-        policy.instance_selections[f"rank-{idx}"] = selection
-    return policy
-
-
-def get_or_create_instance_template(
-    project_id: str,
-    machine_type: str,
-    network: str,
-    subnet: str,
-    local_ssd_count: int = 0,
-) -> str:
-    """Create/reuse a Shielded VM instance template. Returns self_link."""
-    from google.cloud import compute_v1
-
-    boot_disk_type = resolve_boot_disk_type(machine_type, legacy_default="pd-balanced")
-    uses_hyperdisk = boot_disk_type == "hyperdisk-balanced"
-    effective_ssd_count = (
-        0 if (_is_lssd_machine_type(machine_type) or uses_hyperdisk) else local_ssd_count
-    )
-
-    net_hash = hashlib.sha256(f"{network}:{subnet}:{boot_disk_type}".encode()).hexdigest()[:8]
-    safe_name = f"foldrun-batch-{machine_type.replace('_', '-')}"
-    if effective_ssd_count > 0:
-        safe_name += f"-{effective_ssd_count}ssd"
-    safe_name += f"-{net_hash}"
-
-    client = compute_v1.InstanceTemplatesClient()
-
-    try:
-        existing = client.get(project=project_id, instance_template=safe_name)
-        if _template_nic_matches(existing, network, subnet) and _template_boot_disk_matches(
-            existing, boot_disk_type
-        ):
-            logger.info(f"Reusing instance template: {safe_name}")
-            return existing.self_link
-        replacement_suffix = hashlib.sha256(
-            f"{safe_name}:{network}:{subnet}:{boot_disk_type}".encode()
-        ).hexdigest()[:6]
-        safe_name = f"{safe_name}-{replacement_suffix}"
-        logger.warning(
-            f"Existing instance template has mismatched network/subnet or boot disk; "
-            f"creating isolated replacement template {safe_name}."
-        )
-    except Exception:
-        pass
-
-    template = compute_v1.InstanceTemplate()
-    template.name = safe_name
-    props = compute_v1.InstanceProperties()
-    props.machine_type = machine_type
-
-    disk = compute_v1.AttachedDisk()
-    disk.auto_delete = True
-    disk.boot = True
-    init = compute_v1.AttachedDiskInitializeParams()
-    init.source_image = "projects/debian-cloud/global/images/family/debian-12"
-    init.disk_type = boot_disk_type
-    init.disk_size_gb = 50
-    disk.initialize_params = init
-    props.disks = [disk]
-
-    for i in range(effective_ssd_count):
-        scratch_disk = compute_v1.AttachedDisk()
-        scratch_disk.type_ = "SCRATCH"
-        scratch_disk.interface = "NVME"
-        scratch_disk.auto_delete = True
-        scratch_disk.device_name = f"local-ssd-{i}"
-        init_ssd = compute_v1.AttachedDiskInitializeParams()
-        init_ssd.disk_type = "local-ssd"
-        scratch_disk.initialize_params = init_ssd
-        props.disks.append(scratch_disk)
-
-    nic = compute_v1.NetworkInterface()
-    nic.network = network
-    nic.subnetwork = subnet
-    props.network_interfaces = [nic]
-
-    shielded = compute_v1.ShieldedInstanceConfig()
-    shielded.enable_secure_boot = True
-    shielded.enable_vtpm = True
-    shielded.enable_integrity_monitoring = True
-    props.shielded_instance_config = shielded
-
-    sa = compute_v1.ServiceAccount()
-    sa.email = f"batch-compute-sa@{project_id}.iam.gserviceaccount.com"
-    sa.scopes = ["https://www.googleapis.com/auth/cloud-platform"]
-    props.service_accounts = [sa]
-
-    template.properties = props
-
-    logger.info(f"Creating instance template: {safe_name}")
-    op = client.insert(project=project_id, instance_template_resource=template)
-    op.result()
-    created = client.get(project=project_id, instance_template=safe_name)
-    return created.self_link
-
-
 def submit_batch_job(
     project_id: str,
     region: str,
@@ -398,6 +348,7 @@ def submit_batch_job(
     labels: dict[str, str] | None = None,
     subnet_name: str | None = None,
     local_ssd_count: int = 0,
+    nfs_mount_options: str | list[str] | None = None,
 ) -> dict[str, Any]:
     """Submit a Cloud Batch job with NFS volume mount and Gen 3/4 InstanceFlexibilityPolicy.
 
@@ -438,12 +389,12 @@ def submit_batch_job(
     nfs_volume.nfs.server = filestore_ip
     nfs_volume.nfs.remote_path = nfs_share
     nfs_volume.mount_path = nfs_mount
+    nfs_volume.mount_options = parse_nfs_mount_options(nfs_mount_options)
 
     volumes = [nfs_volume]
     for i in range(template_ssd_count):
         ssd_volume = batch_v1.Volume()
         ssd_volume.device_name = f"local-ssd-{i}"
-        # Mount to /mnt/scratch for the first SSD, /mnt/scratch1 etc. for others
         mount_suffix = str(i) if i > 0 else ""
         ssd_volume.mount_path = f"/mnt/scratch{mount_suffix}"
         volumes.append(ssd_volume)
@@ -454,24 +405,12 @@ def submit_batch_job(
     task_group.task_count = 1
     task_group.parallelism = 1
 
-    if not subnet_name:
-        subnet_name = os.getenv("SUBNET_ID") or resolve_subnet(
-            project_id, region, filestore_network
-        )
-
-    host_project = _extract_network_project(filestore_network, project_id)
-    if "global/networks/" in filestore_network:
-        batch_network = filestore_network
-    else:
-        net_name = (
-            filestore_network.split("/")[-1] if "/" in filestore_network else filestore_network
-        )
-        batch_network = f"projects/{host_project}/global/networks/{net_name}"
-
-    if subnet_name.startswith("projects/"):
-        batch_subnet = subnet_name
-    else:
-        batch_subnet = f"projects/{host_project}/regions/{region}/subnetworks/{subnet_name}"
+    batch_network, batch_subnet = resolve_batch_network_and_subnet(
+        project_id=project_id,
+        region=region,
+        filestore_network=filestore_network,
+        subnet_name=subnet_name,
+    )
 
     instance_template_url = get_or_create_instance_template(
         project_id=project_id,
@@ -493,8 +432,11 @@ def submit_batch_job(
     allocation_policy.location.allowed_locations = [f"zones/{zone}"]
 
     # Match the service account from the instance template to avoid mismatch error
+    sa_project_id = (
+        (_resolve_gcp_project_id(project_id) or project_id) if project_id.isdigit() else project_id
+    )
     sa = batch_v1.ServiceAccount()
-    sa.email = f"batch-compute-sa@{project_id}.iam.gserviceaccount.com"
+    sa.email = f"batch-compute-sa@{sa_project_id}.iam.gserviceaccount.com"
     allocation_policy.service_account = sa
 
     logs_policy = batch_v1.LogsPolicy()

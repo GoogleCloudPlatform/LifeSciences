@@ -25,6 +25,7 @@ and production access for the Protein Structure Prediction Agent. For a quick-st
 | **AlphaFold 2** | 1x NVIDIA L4 | 1x NVIDIA A100 40GB | A100_80GB for >1,500 residues |
 | **OpenFold 3** | 1x NVIDIA A100 40GB | 1x NVIDIA A100 80GB | Minimum 40 GB VRAM |
 | **Boltz-2** | 1x NVIDIA L4 (explicit `gpu_type="L4"`, ≤1,000 tokens) | 1x NVIDIA A100 40GB / 80GB | `auto` selects A100 40GB (≤2,000 tokens) or A100 80GB (>2,000 tokens) |
+| **ESMFold 2 / Fast** | 1x NVIDIA L4 (≤1,000 residues) | 1x NVIDIA A100 40GB / 80GB | `esmfold2_fast` skips MSA completely; `esmfold2` reuses cross-model GCS MSAs |
 
 Check your quota on the [GPU quota page](https://console.cloud.google.com/iam-admin/quotas?filter=gpu).
 Request increases early — approvals can take hours.
@@ -55,17 +56,21 @@ AlphaFold 3 on Gemini platform Model Garden is gated behind a project-level allo
 
 ### Service Accounts and IAM
 
-Terraform creates five dedicated service accounts with least-privilege roles.
+Terraform creates seven dedicated service accounts with least-privilege roles.
 You do **not** need to configure these manually — `deploy-all.sh` handles everything.
 
 | Service Account | ID | Purpose | Key Roles |
 |---|---|---|---|
-| **Agent SA** | `foldrun-agent-sa` | Agent Runtime identity | `aiplatform.user`, `aiplatform.sessionUser`, `batch.jobsEditor`, `run.developer`, `storage.bucketViewer`, `compute.viewer` |
-| **Pipelines SA** | `pipelines-sa` | Agent Platform Pipeline jobs | `aiplatform.user`, `logging.viewer`, `artifactregistry.reader`, `storage.objectUser` (data bucket), `run.jobsExecutorWithOverrides` (analysis job) |
-| **Batch Compute SA** | `batch-compute-sa` | Cloud Batch download/convert jobs | `batch.agentReporter`, `logging.logWriter`, `storage.bucketViewer` |
+| **Agent SA** | `foldrun-agent-sa` | Agent Runtime identity & GCE `InstanceTemplate` creation | `aiplatform.user`, `aiplatform.sessionUser`, `batch.jobsEditor`, `compute.instanceAdmin.v1`, `compute.viewer`, `run.developer`, `storage.bucketViewer`, `file.viewer`, `iam.serviceAccountUser` on `pipelines-sa`, `batch-compute-sa`, `batch-msa-sa` |
+| **Pipelines SA** | `pipelines-sa` | Gemini Platform Pipelines (KFP v2) & Cloud Batch MSA launcher | `aiplatform.user`, `batch.jobsEditor`, `compute.viewer` (read-only), `logging.viewer`, `artifactregistry.reader`, `storage.objectUser` (data bucket), `storage.objectViewer` (databases bucket), `iam.serviceAccountUser` on `batch-msa-sa`, `run.jobsExecutorWithOverrides` (analysis job) |
+| **Batch MSA SA** | `batch-msa-sa` | Cloud Batch MSA & AF2 data-pipeline worker VMs | `batch.agentReporter`, `logging.logWriter`, `artifactregistry.reader` (`foldrun-repo`), `storage.objectViewer` (data bucket), `storage.objectUser` (`batch_msa_jobs/` only), `storage.objectCreator` (`caches/shared_msas_cache/` and `caches/of3_msas_cache/` write-once only; **zero** access to `pipeline_runs/` writes, `caches/af2_features_cache/` writes, or databases bucket) |
+| **Batch Compute SA** | `batch-compute-sa` | Cloud Batch database download/convert VMs | `batch.agentReporter`, `logging.logWriter`, `storage.bucketViewer`, `storage.objectUser` (databases bucket only; **zero** access to data bucket) |
 | **Build SA** | `foldrun-build-sa` | Cloud Build CI/CD | `aiplatform.user`, `artifactregistry.writer`, `run.developer`, `compute.viewer` |
 | **Viewer SA** | `foldrun-viewer-sa` | Cloud Run viewer service | `storage.objectViewer` (bucket-scoped) |
 | **Analysis SA** | `foldrun-analysis-sa` | Cloud Run analysis jobs | `aiplatform.user`, `storage.objectAdmin` (bucket-scoped) |
+
+> [!NOTE]
+> **Least-Privilege Template & Worker Isolation:** `foldrun-agent-sa` creates or reuses the Shielded VM `InstanceTemplate` at pipeline submission time and passes its URL (`BATCH_INSTANCE_TEMPLATE_URL`) to the KFP launcher pod. Consequently, `pipelines-sa` needs **zero Compute Engine write permissions** — only `roles/batch.jobsEditor`, read-only `roles/compute.viewer`, and `roles/iam.serviceAccountUser` on the dedicated `batch-msa-sa` (which has zero access to `{project}-foldrun-gdbs` and prefix-conditioned writes strictly to `batch_msa_jobs/` and text MSA caches under `caches/shared_msas_cache/` and `caches/of3_msas_cache/`).
 
 Additionally, Terraform grants:
 - **Agent Platform Custom Code SA** (`gcp-sa-aiplatform-cc`): `artifactregistry.reader` on the container repo, plus `storage.objectAdmin` and `storage.legacyBucketWriter` on `{project}-foldrun-data` (so Dedicated Endpoints such as AlphaFold 3 can write multi-sample prediction outputs directly to `output_dir`)
@@ -73,31 +78,56 @@ Additionally, Terraform grants:
 
 ### Organization Policies
 
-- **External IP access**: The architecture uses **Cloud NAT** for outbound internet
+- **External IP access (`constraints/compute.vmExternalIpAccess`)**: The architecture uses **Cloud NAT** for outbound internet
   access from private VMs. No external IPs are assigned to Batch or Pipeline VMs.
-- **IAM domain restriction**: If your org enforces `constraints/iam.allowedPolicyMemberDomains`,
+- **Trusted Image Projects (`constraints/compute.trustedImageProjects`)**: Both Cloud Batch container MSA VMs and database download VMs default to standard **`projects/debian-cloud/global/images/family/debian-12`**, which is compliant out of the box with typical enterprise `constraints/compute.trustedImageProjects` policies (**zero exception needed for `projects/batch-custom-image`**; Cloud Batch automatically installs `nfs-common`, `docker-ce`, and `docker-credential-gcr` on boot in ~30s). Organizations that explicitly allow `projects/batch-custom-image` (or maintain a custom pre-baked image) can optionally set `BATCH_CONTAINER_IMAGE=projects/batch-custom-image/global/images/family/batch-debian-12-official` (or their custom image URI) to skip the ~30s bootstrap.
+- **Shielded VM & GPU Secure Boot (`constraints/compute.requireShieldedVm`)**: All CPU Cloud Batch `InstanceTemplate`s enable full Shielded VM protections (`enable_vtpm=True`, `enable_integrity_monitoring=True`, `enable_secure_boot=True`). For optional **AlphaFold 2 `mmseqs2` GPU MSA** (`g2-standard-12` + NVIDIA L4 with `install_gpu_drivers=True`), the pipeline sets **`enable_secure_boot=False`** (while keeping vTPM and Integrity Monitoring enabled) because Debian's automated NVIDIA driver installation loads unsigned kernel modules that UEFI Secure Boot rejects (`Key was rejected by service`).
+- **IAM domain restriction (`constraints/iam.allowedPolicyMemberDomains`)**: If your org enforces this policy,
   ensure your corporate domain is allowed — needed for IAP-secured viewer access.
-- **Filestore**: Uses Private Service Access (VPC peering), so
-  `constraints/compute.restrictVpcPeering` must allow the agent's VPC (`foldrun-network`).
+- **VPC Peering & Shared VPC PSA Sizing (`constraints/compute.restrictVpcPeering`)**: All four KFP v2 inference pipelines (AF2, OF3, Boltz-2, ESMFold 2) run **100% peering-free** (zero `network` and zero `nfs_mounts` on every KFP task). Pipelines **no longer require a `/18` (16,384 IP) Gemini Platform Private Services Access allocation**. Only Filestore uses Private Services Access, so new Shared VPC deployments need only a **`/29`–`/26` Filestore-only PSA range** (Terraform keeps `peering_cidr = "10.1.0.0/16"` as its default so existing standalone VPC states do not recreate peering ranges).
 
 ### Network Architecture
 
 ```
-┌─────────────────────────────────────────────────────────┐
-│  VPC: foldrun-network (10.0.0.0/24)                     │
-│                                                         │
-│  ┌──────────┐  ┌──────────────┐  ┌───────────────────┐  │
-│  │ Cloud    │  │ Agent Platform    │  │ Cloud Batch VMs   │  │
-│  │ NAT      │  │ Pipeline VMs │  │ (DB downloads)    │  │
-│  │ (egress) │  │ (GPU)        │  │                   │  │
-│  └──────────┘  └──────────────┘  └───────────────────┘  │
-│                                                         │
-│  ┌──────────────────────────────────────────┐            │
-│  │ Filestore NFS (10.1.0.0/16 peering)     │            │
-│  │ 2.5TB SSD — genetic databases           │            │
-│  └──────────────────────────────────────────┘            │
-└─────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────────────┐
+│  Air-Gapped KFP v2 Control Plane (Zero VPC Peering / Zero NFS Mounts)     │
+│  ┌──────────────────────────┐    ┌──────────────────────────────────────┐  │
+│  │ KFP Batch MSA Launcher   │    │ Gemini Platform GPU Predict          │  │
+│  │ (batch-launcher)         │    │ (GCS-backed, DWS FLEX_START)         │  │
+│  └────────────┬─────────────┘    └──────────────────┬───────────────────┘  │
+└───────────────┼─────────────────────────────────────┼──────────────────────┘
+                │ Batch API (create/poll/cancel)      │ GCS parallel transfer
+                ▼                                     ▼
+┌───────────────────────────────────────────┐  ┌─────────────────────────────┐
+│  Customer VPC / Shared VPC Subnet         │  │ Cloud Storage (GCS)         │
+│  (Private-Only via Cloud NAT)             │  │ • {project}-foldrun-data    │
+│  ┌─────────────────────────────────────┐  │  │   (outputs, GCS MSA/feature │
+│  │ Cloud Batch MSA VM (Shielded VM)    │  │  │    caches, templates.tar)   │
+│  │ • CPU: n4-standard-8 Gen 3/4 ladder │  │  │ • {project}-foldrun-gdbs    │
+│  │ • AF2 mmseqs2: g2-standard-12 + L4  │  │  │   (weights, mols.tar, DBs)  │
+│  │ • Tuned NFSv3 (:ro in Runnable[1])  │  │  └─────────────────────────────┘
+│  └──────────────────┬──────────────────┘  │
+│                     │ nconnect=7, ra=15360│
+│  ┌──────────────────▼──────────────────┐  │
+│  │ Filestore BASIC_SSD (/29-/26 PSA)   │  │
+│  │ 2.5 TiB SSD — genetic databases     │  │
+│  └─────────────────────────────────────┘  │
+└───────────────────────────────────────────┘
 ```
+
+For the complete architecture rationale, empirical benchmarks, GCS cache schema, and Phase 2 Hyperdisk ML roadmap, see [`docs/cloud-batch-execution-design.md`](docs/cloud-batch-execution-design.md).
+
+### Peering-Free Execution & Upgrades
+
+- **Phase 1 Architecture (`STORAGE_BACKEND=nfs`):** All four KFP v2 pipelines execute CPU/GPU MSA via Cloud Batch inside the customer VPC subnet (with tuned read-only NFSv3 mounts and GCS caches) and stage GPU Predict weights, MSAs, and matched templates directly from GCS. The dedicated air-gapped `batch-launcher` image runs KFP control-plane steps (`BatchMSALauncherOp`, `BatchDataPipelineOp`, `configure_run`, `configure_seeds`) with `install_kfp_package=False`, and provides **two-layer cancellation safety** combining PID-1 `exec python3` `SIGTERM` handling with poll-loop parent Gemini Platform `PipelineJob` cancellation detection (`PIPELINE_STATE_CANCELLING` / `PIPELINE_STATE_CANCELLED` → `batch.cancel_job()` within ~15s) while preserving KFP `enable_caching=True`.
+- **Upgrading an existing deployment:** Apply Terraform IAM updates **before** deploying the updated containers and agent so `pipelines-sa`, `foldrun-agent-sa`, and the dedicated `batch-msa-sa` have the required Cloud Batch, Artifact Registry, and GCS permissions:
+  ```bash
+  ./deploy-all.sh YOUR_PROJECT_ID us-central1 --steps infra
+  ./deploy-all.sh YOUR_PROJECT_ID us-central1 --steps build
+  ```
+  *(Optional for faster Boltz-2 GPU Predict startup on existing deployments: refresh `boltz2_cache` via `./deploy-all.sh YOUR_PROJECT_ID --steps data --db boltz2_cache --force` to retain `mols.tar` in `{project}-foldrun-gdbs`; otherwise `predict_boltz2` automatically falls back to parallel GCS download of `mols/`.)*
+- **Custom MSAs & Templates:** All custom pre-computed MSA and template alignment paths supplied in query JSON/YAML must be authorized `gs://` URIs residing in `{project}-foldrun-data` (or `"empty"` for Boltz-2 / ESMFold 2).
+- **Rolling Back a Deployment:** Pin `--image-tag` to a prior container image release tag (or revert the Git revision) and re-run `./deploy-all.sh YOUR_PROJECT_ID us-central1 --steps build --image-tag <prior-tag>`.
 
 ## 2. Deployment Steps
 
@@ -133,7 +163,7 @@ This runs three stages sequentially:
 | Stage | What it does | Time |
 |-------|-------------|------|
 | **infra** | Enables the required GCP APIs, creates Terraform state bucket, provisions VPC, Cloud NAT, Filestore, GCS buckets, Artifact Registry, service accounts, Cloud Run services, and (when `--enable-af3` is set) deploys the AlphaFold 3 Model Garden Dedicated Endpoint with 3,600s timeout | ~15 min |
-| **build** | Cloud Build: builds 4 container images (AF2 components, OF3 components, viewer, analysis jobs), deploys to Cloud Run, deploys agent to Agent Runtime | ~15 min |
+| **build** | Cloud Build: builds container images (`batch-launcher`, AF2/OF3/Boltz-2/ESMFold 2 components, viewer, analysis jobs), deploys to Cloud Run, deploys agent to Agent Runtime | ~15 min |
 | **data** | Interactive prompt for database setup (see below) | 15 min – 4 hrs |
 
 ### Step C: Database Setup
@@ -215,9 +245,9 @@ GCS_SOURCE_BUCKET=SOURCE_PROJECT-foldrun-gdbs ./deploy-all.sh YOUR_PROJECT_ID
 |----------|------|---------|
 | VPC + Subnet + Cloud NAT | `foldrun-network` | Private network with outbound internet |
 | Filestore | `foldrun-nfs` | 2.5TB NFS for genetic databases (Basic SSD default; `ZONAL` / `REGIONAL` opt-in) |
-| GCS Bucket | `{project}-foldrun-data` | Pipeline outputs, AF3 results, analysis bundles |
-| GCS Bucket | `{project}-foldrun-gdbs` | Genomic database backups + AF3 630 GB MSA bundle |
-| Artifact Registry | `foldrun-repo` | Container images |
+| GCS Bucket | `{project}-foldrun-data` | Pipeline outputs, AF3 results, cross-model GCS MSA/feature caches, analysis bundles |
+| GCS Bucket | `{project}-foldrun-gdbs` | Model weights, Boltz-2 `mols.tar`, genomic database backups + AF3 630 GB MSA bundle |
+| Artifact Registry | `foldrun-repo` | Container images (`batch-launcher`, model components, viewer, analysis) |
 | Vertex AI Endpoint | `alphafold3-endpoint` | Managed AlphaFold 3 endpoint (`a3-highgpu-1g` H100 80GB, scales to `$0.00/hr` when idle) |
 | Cloud Run Service | `foldrun-viewer` | 3D structure viewer (IAP-secured, AF2 + AF3 + OF3 + Boltz-2) |
 | Cloud Run Job | `foldrun-analysis-job` | Parallel prediction analysis (AF2 + OF3 + Boltz-2) |
@@ -490,6 +520,10 @@ This triggers the `register-agent` step in the Cloud Build pipeline, which runs 
 | Viewer shows 403 | IAP not configured for your domain | Set `iap_access_domain` in Terraform and re-apply |
 | A2A endpoint returns 403 | Caller lacks `aiplatform.user` role or invalid token | Ensure caller has `roles/aiplatform.user` on the project, and is passing a GCP Access Token (`gcloud auth print-access-token`), NOT an Identity Token |
 | A2A endpoint returns 404 | Agent Runtime URL or app name is incorrect | Verify that the path suffix matches your configured app name (default: `/api/a2a/foldrun_app`) and the reasoning engine ID is correct |
+| Cloud Batch MSA fails with `PERMISSION_DENIED` after upgrade | Existing deployment missing `batch-msa-sa` or updated `pipelines-sa` / `foldrun-agent-sa` IAM bindings | Re-run `./deploy-all.sh YOUR_PROJECT_ID --steps infra` to provision `batch-msa-sa` (`artifactregistry.reader`, `storage.objectViewer` on data bucket, conditioned `storage.objectUser` on `batch_msa_jobs/`, conditioned `storage.objectCreator` on `caches/shared_msas_cache/` and `caches/of3_msas_cache/`) and grant `pipelines-sa` (`batch.jobsEditor`, `compute.viewer`, `actAs batch-msa-sa`) and `foldrun-agent-sa` (`actAs batch-msa-sa`) |
+| Cloud Batch VM fails with Trusted Image org policy error | `constraints/compute.trustedImageProjects` blocks the configured `BATCH_CONTAINER_IMAGE` project (or `projects/debian-cloud`) | Leave `BATCH_CONTAINER_IMAGE` unset to use the org-policy-friendly default `projects/debian-cloud/global/images/family/debian-12`, or allowlist the target image project (e.g., `projects/batch-custom-image`) in `constraints/compute.trustedImageProjects` |
+| AF2 `mmseqs2` GPU Batch job fails with `Key was rejected by service` | UEFI Secure Boot rejects unsigned NVIDIA drivers installed by `install_gpu_drivers=True` | Ensure GPU `InstanceTemplate` has `enable_secure_boot=False` (set automatically for `accelerator_count > 0`; verify org policy does not force Secure Boot on GPU VMs) |
+| Custom MSA/template path rejected with `ValueError` | Local filesystem path or unauthorized GCS bucket supplied in query JSON/YAML | Upload custom alignment files to `{project}-foldrun-data` and supply authorized `gs://` URIs (or `"empty"` for Boltz-2 / ESMFold 2) |
 
 ## 7. Local Development
 

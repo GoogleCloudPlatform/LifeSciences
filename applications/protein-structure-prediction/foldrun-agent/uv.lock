@@ -164,6 +164,21 @@ wheels = [
 ]
 
 [[package]]
+name = "batch-runner"
+version = "0.1.0"
+source = { directory = "packages/batch-runner" }
+dependencies = [
+    { name = "google-cloud-storage" },
+    { name = "pyyaml" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "google-cloud-storage", specifier = ">=3.0.0" },
+    { name = "pyyaml", specifier = ">=6.0.2" },
+]
+
+[[package]]
 name = "biopython"
 version = "1.88"
 source = { registry = "https://pypi.org/simple" }
@@ -388,6 +403,7 @@ source = { editable = "." }
 dependencies = [
     { name = "a2a-sdk", extra = ["http-server"] },
     { name = "aiohttp" },
+    { name = "batch-runner" },
     { name = "biopython" },
     { name = "foldrun-common" },
     { name = "gcsfs" },
@@ -436,6 +452,7 @@ dev = [
 requires-dist = [
     { name = "a2a-sdk", extras = ["http-server"], specifier = ">=1.0,<2" },
     { name = "aiohttp", specifier = ">=3.13.4" },
+    { name = "batch-runner", directory = "packages/batch-runner" },
     { name = "biopython", specifier = ">=1.81" },
     { name = "foldrun-common", directory = "packages/foldrun-common" },
     { name = "gcsfs", specifier = ">=2026.10.0" },

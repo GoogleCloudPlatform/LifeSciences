@@ -35,7 +35,6 @@ def mock_env():
         "NFS_SERVER": "10.1.0.2",
         "NFS_PATH": "/datasets",
         "NFS_MOUNT_POINT": "/mnt/nfs/foldrun",
-        "NETWORK": "projects/123/global/networks/test-net",
     }
     with patch.dict(os.environ, env, clear=False):
         yield
@@ -54,6 +53,9 @@ def _make_tool():
     with patch("foldrun_app.core.base_tool._ensure_clients"):
         tool = OF3SubmitPredictionTool(tool_config={"name": "of3_submit_prediction"})
     tool.storage_client = mock_storage
+    tool._prepare_batch_msa_template = MagicMock(
+        return_value="projects/test-project/global/instanceTemplates/tmpl-1"
+    )
     return tool
 
 
@@ -205,3 +207,38 @@ class TestCompileEnvRaceConditionRemediation:
             == "NVIDIA_A100_80GB"
         )
         assert observed_envs_at_compile["job_a100_80gb"]["PREDICT_MACHINE_TYPE"] == "a2-ultragpu-1g"
+
+    def test_of3_submit_rejects_unauthorized_embedded_gcs_msa_and_template_uris(
+        self, mock_env_vars
+    ):
+        """OF3SubmitPredictionTool rejects unauthorized gs:// MSA and template alignment URIs."""
+        import json
+
+        from foldrun_app.models.of3.config import OF3Config
+        from foldrun_app.models.of3.tools.submit_prediction import OF3SubmitPredictionTool
+
+        cfg = OF3Config()
+        tool = OF3SubmitPredictionTool({"name": "of3_submit_prediction"}, cfg)
+
+        for field, val in (
+            ("main_msa_file_paths", ["gs://unauthorized-bucket/secret.sto"]),
+            ("template_alignment_file_path", "gs://unauthorized-bucket/tpl.sto"),
+        ):
+            payload = json.dumps(
+                {
+                    "queries": {
+                        "q1": {
+                            "chains": [
+                                {
+                                    "molecule_type": "protein",
+                                    "chain_ids": ["A"],
+                                    "sequence": "MQIFVKTLTG",
+                                    field: val,
+                                }
+                            ]
+                        }
+                    }
+                }
+            )
+            with pytest.raises(ValueError, match="authorized"):
+                tool.run({"input": payload, "job_name": "bad_of3_gcs"})

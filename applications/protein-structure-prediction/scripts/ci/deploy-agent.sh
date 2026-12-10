@@ -65,6 +65,7 @@ fi
 ENV_VARS_ARR=(
     "GOOGLE_GENAI_USE_ENTERPRISE=1"
     "GOOGLE_CLOUD_LOCATION=${MODEL_ENDPOINT_LOCATION:-global}"
+    "GCP_PROJECT_ID=${PROJECT_ID}"
     "GCP_REGION=${REGION}"
     "GCP_ZONE=${_eff_zone}"
     "GCS_BUCKET_NAME=${BUCKET_NAME}"
@@ -73,6 +74,7 @@ ENV_VARS_ARR=(
     "FOLDRUN_VIEWER_URL=${FOLDRUN_VIEWER_URL:-}"
     "ANALYSIS_JOB_NAME=${ANALYSIS_JOB_NAME:-foldrun-analysis-job}"
     "PIPELINES_SA_EMAIL=${PIPELINES_SA_EMAIL}"
+    "BATCH_MSA_SA_EMAIL=${BATCH_MSA_SA_EMAIL:-batch-msa-sa@${PROJECT_ID}.iam.gserviceaccount.com}"
     "AF3_ENDPOINT=${AF3_ENDPOINT:-auto}"
     "AF3_MODEL_ID=${AF3_MODEL_ID:-auto}"
     "AF3_ENDPOINT_LOCATION=${_af3_loc}"
@@ -80,6 +82,9 @@ ENV_VARS_ARR=(
 
 # For custom/immutable IMAGE_TAG values, only update component images included
 # in BUILD_TARGET so --update-env-vars preserves existing tags for unbuilt models.
+if [[ "${IMAGE_TAG}" == "latest" ]] || target_selected launcher "$_build_target"; then
+    ENV_VARS_ARR+=("BATCH_LAUNCHER_IMAGE=${_registry}/batch-launcher:${IMAGE_TAG}")
+fi
 if [[ "${IMAGE_TAG}" == "latest" ]] || target_selected af2 "$_build_target"; then
     ENV_VARS_ARR+=("ALPHAFOLD_COMPONENTS_IMAGE=${_registry}/alphafold-components:${IMAGE_TAG}")
 fi
@@ -93,11 +98,20 @@ if [[ "${IMAGE_TAG}" == "latest" ]] || target_selected esmfold2 "$_build_target"
     ENV_VARS_ARR+=("ESMFOLD2_COMPONENTS_IMAGE=${_registry}/esmfold2-components:${IMAGE_TAG}")
 fi
 
+case "${STORAGE_BACKEND:-}" in
+    ""|nfs) ;;
+    *)
+        echo "ERROR: Invalid STORAGE_BACKEND value: '${STORAGE_BACKEND}' (expected 'nfs')." >&2
+        exit 1
+        ;;
+esac
+
 ENV_VARS="$(IFS=,; echo "${ENV_VARS_ARR[*]}")"
 [[ -n "${FILESTORE_LOCATION:-}" ]] && ENV_VARS="${ENV_VARS},FILESTORE_LOCATION=${FILESTORE_LOCATION}"
-[[ -n "${NETWORK_ID:-}" ]] && ENV_VARS="${ENV_VARS},NETWORK=${NETWORK_ID},FILESTORE_NETWORK=${NETWORK_ID}"
+[[ -n "${NETWORK_ID:-}" ]] && ENV_VARS="${ENV_VARS},FILESTORE_NETWORK=${NETWORK_ID}"
 [[ -n "${SUBNET_ID:-}" ]] && ENV_VARS="${ENV_VARS},SUBNET_ID=${SUBNET_ID}"
 [[ -n "${NETWORK_PROJECT_NUMBER:-}" ]] && ENV_VARS="${ENV_VARS},NETWORK_PROJECT_NUMBER=${NETWORK_PROJECT_NUMBER}"
+[[ -n "${STORAGE_BACKEND:-}" ]] && ENV_VARS="${ENV_VARS},STORAGE_BACKEND=${STORAGE_BACKEND}"
 
 uvx "google-agents-cli@${AGENTS_CLI_VERSION}" deploy \
     --project="${PROJECT_ID}" \

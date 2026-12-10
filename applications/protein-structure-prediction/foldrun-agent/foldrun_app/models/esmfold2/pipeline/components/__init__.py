@@ -14,11 +14,11 @@
 """ESMFold2 pipeline components."""
 
 from .configure_run import configure_seeds_esmfold2
-from .msa_pipeline import msa_pipeline_esmfold2
+from .msa_pipeline import batch_msa_launcher_esmfold2
 from .predict import predict_esmfold2
 
 __all__ = [
+    "batch_msa_launcher_esmfold2",
     "configure_seeds_esmfold2",
-    "msa_pipeline_esmfold2",
     "predict_esmfold2",
 ]

@@ -50,29 +50,40 @@ ENV PATH="/opt/venv/bin:$PATH"
 WORKDIR /app
 
 # Upgrade pip with hash verification
-COPY requirements-pip.txt .
+COPY src/esmfold2-components/requirements-pip.txt .
 RUN pip3 install --no-cache-dir --require-hashes -r requirements-pip.txt
 
 # Install ESMFold2 / ESMFold2-Fast and all dependencies from hash-pinned lock file.
 # Note: --extra-index-url is required so pip can fetch the +cu126 PyTorch
 # wheels pinned in requirements.lock (CUDA 12.6 compatible with GCP GPU node
 # drivers, while remediating PyTorch CVEs).
-COPY requirements.lock .
+COPY src/esmfold2-components/requirements.lock .
 RUN pip3 install --no-cache-dir --require-hashes --no-deps \
     --extra-index-url https://download.pytorch.org/whl/cu126 \
     -r requirements.lock
 
-# Build-time contract check: verify KFP executor, ESMFold2/PyTorch imports,
-# patched CA bundle, HMMER, and Triton runtime C-extension compilation (gcc + Python.h).
+COPY foldrun-agent/packages/batch-runner/batch_runner /opt/batch_runner/batch_runner
+ENV PYTHONPATH=/opt/batch_runner \
+    HOME=/home/appuser \
+    HF_HOME=/tmp/hf_cache \
+    HF_HUB_DISABLE_XET=1 \
+    XDG_CACHE_HOME=/tmp/cache \
+    TRITON_CACHE_DIR=/tmp/triton_cache \
+    TORCH_EXTENSIONS_DIR=/tmp/torch_extensions \
+    CUDA_CACHE_PATH=/tmp/cuda_cache
+
+# Use UID/GID 10001 (Ubuntu 24.04 reserves UID 1000 for the built-in ubuntu user).
+RUN groupadd --gid 10001 appuser \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin appuser
+
+WORKDIR /home/appuser
+USER appuser
+
+# Build-time contract check (executed as non-root appuser): verify KFP executor,
+# ESMFold2/PyTorch/GCS/batch-runner imports, patched CA bundle, HMMER, writable cwd,
+# and Triton runtime C-extension compilation (gcc + Python.h).
 RUN python3 -m kfp.dsl.executor_main --help >/dev/null \
-    && python3 -c "import certifi, esm, kfp, torch; from esm.models.esmfold2 import EsmFold2Model, ESMFold2InputBuilder; assert tuple(int(x) for x in certifi.__version__.split('.')) >= (2026, 10, 19)" \
+    && python3 -c "import os, certifi, esm, batch_runner.cli, google.cloud.storage, kfp, torch; from esm.models.esmfold2 import EsmFold2Model, ESMFold2InputBuilder; assert os.geteuid() == 10001; assert os.access(os.getcwd(), os.W_OK); assert tuple(int(x) for x in certifi.__version__.split('.')) >= (2026, 10, 19)" \
     && command -v jackhmmer >/dev/null \
     && printf '#include <Python.h>\nint triton_cc_ok(void){return 0;}\n' | gcc -x c -shared -fPIC -I"$(python3 -c 'import sysconfig; print(sysconfig.get_path("include"))')" -o /tmp/triton_cc_check.so - \
     && rm -f /tmp/triton_cc_check.so
-
-# Default cache directory (overridden at runtime via HF_HOME / ESMCFOLD_CCD_PATH)
-# Disable Xet storage backend — crashes with "Cas service error: Request
-# Cancelled" when writing to NFS (Filestore) mounts due to unsupported file
-# locking / chunked writes in the Rust xet-core client.
-ENV HF_HOME=/mnt/nfs/foldrun/esmfold2/cache \
-    HF_HUB_DISABLE_XET=1

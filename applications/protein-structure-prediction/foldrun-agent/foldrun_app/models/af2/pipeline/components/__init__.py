@@ -14,8 +14,8 @@
 """Init file."""
 
 from .aggregate_features import aggregate_features
+from .batch_data_pipeline import batch_data_pipeline
 from .configure_run import configure_run
-from .data_pipeline import data_pipeline
 from .hhblits import hhblits
 from .hhsearch import hhsearch
 from .jackhmmer import jackhmmer
@@ -25,8 +25,8 @@ from .relax_protein import relax
 
 __all__ = [
     "aggregate_features",
+    "batch_data_pipeline",
     "configure_run",
-    "data_pipeline",
     "hhblits",
     "hhsearch",
     "jackhmmer",

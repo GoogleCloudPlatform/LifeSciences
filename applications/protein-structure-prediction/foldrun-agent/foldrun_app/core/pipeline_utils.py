@@ -23,7 +23,7 @@ import tempfile
 import threading
 from collections.abc import Generator
 from contextlib import contextmanager
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from foldrun_app.core.hardware import resolve_boot_disk_type
 
@@ -151,37 +151,81 @@ def load_kfp_inference_pipeline(
         return factory(strategy=strategy)
 
 
-_CONFIGURE_SEEDS_COMPONENT = None
+_PINNED_FALLBACK_PYTHON_IMAGE = (
+    "python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7"
+)
+_CONFIGURE_SEEDS_COMPONENTS: dict[tuple[str, bool], Any] = {}
 
 
-def get_configure_seeds_component():
-    """Return the shared KFP ``configure_seeds`` component used by OF3 and Boltz-2."""
-    global _CONFIGURE_SEEDS_COMPONENT
-    if _CONFIGURE_SEEDS_COMPONENT is not None:
-        return _CONFIGURE_SEEDS_COMPONENT
+def get_configure_seeds_component(
+    base_image: str | None = None,
+    install_kfp_package: bool | None = None,
+    *,
+    allow_unpinned_fallback: bool = False,
+):
+    """Return the shared KFP ``configure_seeds`` component used by OF3, Boltz-2, and ESMFold 2.
 
-    from kfp import dsl
+    Fails closed when ``BATCH_LAUNCHER_IMAGE`` / ``base_image`` is empty unless
+    ``allow_unpinned_fallback=True`` is passed explicitly.
+    """
+    with PIPELINE_COMPILE_LOCK:
+        raw_img = (
+            base_image if base_image is not None else os.getenv("BATCH_LAUNCHER_IMAGE", "")
+        ).strip()
+        if raw_img == "python:3.13-slim":
+            raise ValueError(
+                "Unpinned 'python:3.13-slim' image is not permitted; use a pre-baked Artifact "
+                "Registry batch-launcher image URI (or _PINNED_FALLBACK_PYTHON_IMAGE with "
+                "allow_unpinned_fallback=True for offline unit tests only)."
+            )
+        if not raw_img:
+            if not allow_unpinned_fallback:
+                raise ValueError(
+                    "BATCH_LAUNCHER_IMAGE must be set to a pre-baked Artifact Registry "
+                    "batch-launcher image URI (pass allow_unpinned_fallback=True "
+                    "only for local unit tests)."
+                )
+            img = _PINNED_FALLBACK_PYTHON_IMAGE
+            is_fallback = True
+        elif raw_img == _PINNED_FALLBACK_PYTHON_IMAGE:
+            if not allow_unpinned_fallback:
+                raise ValueError(
+                    "Fallback base image _PINNED_FALLBACK_PYTHON_IMAGE is not permitted when "
+                    "allow_unpinned_fallback=False; configure a pre-baked Artifact Registry "
+                    "batch-launcher image URI."
+                )
+            img = raw_img
+            is_fallback = True
+        else:
+            img = raw_img
+            is_fallback = False
+        install_kfp = is_fallback if install_kfp_package is None else bool(install_kfp_package)
+        cache_key = (img, install_kfp)
+        if cache_key in _CONFIGURE_SEEDS_COMPONENTS:
+            return _CONFIGURE_SEEDS_COMPONENTS[cache_key]
 
-    @dsl.component(base_image="python:3.13-slim")
-    def configure_seeds(
-        num_model_seeds: int,
-        base_seed: int,
-    ) -> NamedTuple(  # ty: ignore[invalid-type-form]
-        "ConfigureSeedsOutputs",
-        [
-            ("seed_configs", list),
-        ],
-    ):
-        """Generate seed configs for ParallelFor from ``base_seed``."""
-        import random
-        from collections import namedtuple
+        from kfp import dsl
 
-        random.seed(base_seed)
-        seeds = [random.randint(0, 2**32 - 1) for _ in range(num_model_seeds)]
-        seed_configs = [{"seed_value": s} for s in seeds]
+        @dsl.component(base_image=img, install_kfp_package=install_kfp)
+        def configure_seeds(
+            num_model_seeds: int,
+            base_seed: int,
+        ) -> NamedTuple(  # ty: ignore[invalid-type-form]
+            "ConfigureSeedsOutputs",
+            [
+                ("seed_configs", list),
+            ],
+        ):
+            """Generate seed configs for ParallelFor from ``base_seed``."""
+            import random
+            from collections import namedtuple
 
-        output = namedtuple("ConfigureSeedsOutputs", ["seed_configs"])
-        return output(seed_configs)
+            random.seed(base_seed)
+            seeds = [random.randint(0, 2**32 - 1) for _ in range(num_model_seeds)]
+            seed_configs = [{"seed_value": s} for s in seeds]
 
-    _CONFIGURE_SEEDS_COMPONENT = configure_seeds
-    return _CONFIGURE_SEEDS_COMPONENT
+            output = namedtuple("ConfigureSeedsOutputs", ["seed_configs"])
+            return output(seed_configs)
+
+        _CONFIGURE_SEEDS_COMPONENTS[cache_key] = configure_seeds
+        return configure_seeds

@@ -75,9 +75,8 @@ databases:
       39e076d96dbec6b4e86982bbda16f3a53a2a60c9bdc17828d88f6f9a0c7d1fd7  {dest}/mols.tar
       EOF
 
-      echo "Extracting mols.tar..."
-      tar -xf {dest}/mols.tar -C {dest}
-      rm {dest}/mols.tar
+      echo "Extracting mols.tar (retaining archive for fast GCS-to-GPU staging)..."
+      tar -xf {dest}/mols.tar --no-same-owner --no-same-permissions -C {dest}
 
   esmfold2_fast_cache:
     models: [esmfold2, esmfold2_fast]
@@ -317,8 +316,9 @@ databases:
       aria2c --continue=true --max-connection-per-server=16 --split=16 \
         'https://wwwuser.gwdg.de/~compbiol/data/hhsuite/databases/hhsuite_dbs/old-releases/pdb70_from_mmcif_200401.tar.gz' --dir=/mnt/scratch --out=pdb70.tar.gz
       echo "Extracting on SSD with pigz..."
-      (command -v pigz >/dev/null 2>&1 && tar --use-compress-program=pigz -xf /mnt/scratch/pdb70.tar.gz -C /mnt/scratch || tar -xf /mnt/scratch/pdb70.tar.gz -C /mnt/scratch)
+      (command -v pigz >/dev/null 2>&1 && tar --use-compress-program=pigz -xf /mnt/scratch/pdb70.tar.gz --no-same-owner --no-same-permissions -C /mnt/scratch || tar -xf /mnt/scratch/pdb70.tar.gz --no-same-owner --no-same-permissions -C /mnt/scratch)
       rm /mnt/scratch/pdb70.tar.gz
+      chmod -R a+rX /mnt/scratch
       echo "Moving to NFS..."
       mv /mnt/scratch/* {dest}/
 
@@ -336,8 +336,9 @@ databases:
       aria2c --continue=true --max-connection-per-server=16 --split=16 \
         'https://storage.googleapis.com/alphafold-databases/v2.3/UniRef30_2021_03.tar.gz' --dir=/mnt/scratch --out=uniref30.tar.gz
       echo "Extracting on SSD with pigz..."
-      (command -v pigz >/dev/null 2>&1 && tar --use-compress-program=pigz -xf /mnt/scratch/uniref30.tar.gz -C /mnt/scratch || tar -xf /mnt/scratch/uniref30.tar.gz -C /mnt/scratch)
+      (command -v pigz >/dev/null 2>&1 && tar --use-compress-program=pigz -xf /mnt/scratch/uniref30.tar.gz --no-same-owner --no-same-permissions -C /mnt/scratch || tar -xf /mnt/scratch/uniref30.tar.gz --no-same-owner --no-same-permissions -C /mnt/scratch)
       rm /mnt/scratch/uniref30.tar.gz
+      chmod -R a+rX /mnt/scratch
       echo "Moving to NFS..."
       mv /mnt/scratch/* {dest}/
 

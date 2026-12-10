@@ -78,10 +78,10 @@ class TestPipelineRetryPolicies:
         """ConfigureRunOp has retry policy."""
         source = self._read_pipeline_source()
         config_idx = source.index("AF2 Configure Run")
-        data_idx = source.index("DataPipelineOp")
+        data_idx = source.index("data_pipeline_task = batch_data_pipeline")
         retry_after_config = source.index("set_retry", config_idx)
         assert retry_after_config < data_idx, (
-            "ConfigureRunOp must have set_retry before DataPipelineOp"
+            "ConfigureRunOp must have set_retry before batch_data_pipeline"
         )
 
     def test_retry_on_fused_predict_relax(self):

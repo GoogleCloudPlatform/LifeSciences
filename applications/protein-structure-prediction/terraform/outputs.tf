@@ -72,6 +72,11 @@ output "pipelines_sa_email" {
   value       = google_service_account.pipelines.email
 }
 
+output "batch_msa_sa_email" {
+  description = "The email of the dedicated Cloud Batch MSA Worker Service Account"
+  value       = google_service_account.batch_msa.email
+}
+
 output "subnet_id" {
   description = "The resolved subnetwork ID (full path)"
   value       = local.subnet_id

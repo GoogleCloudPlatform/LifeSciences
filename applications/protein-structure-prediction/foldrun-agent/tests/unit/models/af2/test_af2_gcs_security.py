@@ -52,6 +52,9 @@ def submit_monomer_tool(mock_config):
         )
         tool.storage_client = MagicMock()
         tool._upload_to_gcs = MagicMock()
+        tool._prepare_batch_msa_template = MagicMock(
+            return_value="projects/test-project/global/instanceTemplates/tmpl-1"
+        )
         return tool
 
 
@@ -64,6 +67,9 @@ def submit_multimer_tool(mock_config):
         )
         tool.storage_client = MagicMock()
         tool._upload_to_gcs = MagicMock()
+        tool._prepare_batch_msa_template = MagicMock(
+            return_value="projects/test-project/global/instanceTemplates/tmpl-1"
+        )
         return tool
 
 

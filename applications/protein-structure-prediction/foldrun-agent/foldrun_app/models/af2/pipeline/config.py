@@ -18,7 +18,6 @@ import os
 NFS_SERVER = os.getenv("NFS_SERVER")
 NFS_PATH = os.getenv("NFS_PATH")
 NFS_MOUNT_POINT = os.getenv("NFS_MOUNT_POINT", "/mnt/nfs/foldrun")
-NETWORK = os.getenv("NETWORK")
 
 MODEL_PARAMS_GCS_LOCATION = os.getenv("MODEL_PARAMS_GCS_LOCATION")
 
@@ -66,3 +65,16 @@ DWS_MAX_WAIT_HOURS = int(os.getenv("DWS_MAX_WAIT_HOURS", "168"))  # 7 days defau
 
 XLA_PYTHON_CLIENT_MEM_FRACTION = os.getenv("XLA_PYTHON_CLIENT_MEM_FRACTION", "4.0")
 TF_FORCE_UNIFIED_MEMORY = os.getenv("TF_FORCE_UNIFIED_MEMORY", "1")
+
+# Peering-free Cloud Batch & GCS execution configuration
+STORAGE_BACKEND = ((os.getenv("STORAGE_BACKEND") or "").strip() or "nfs").lower()
+GCS_BUCKET_NAME = (os.getenv("GCS_BUCKET_NAME") or "").strip()
+GCS_DATABASES_BUCKET = (os.getenv("GCS_DATABASES_BUCKET") or "").strip() or GCS_BUCKET_NAME
+GCP_ZONE = (os.getenv("GCP_ZONE") or "").strip() or "us-central1-a"
+NFS_MOUNT_OPTIONS = (
+    os.getenv("NFS_MOUNT_OPTIONS") or ""
+).strip() or "vers=3,nconnect=7,rsize=1048576,wsize=524288,hard,timeo=600,retrans=3"
+NFS_READ_AHEAD_KB = int((os.getenv("NFS_READ_AHEAD_KB") or "").strip() or "15360")
+BATCH_LAUNCHER_IMAGE = (os.getenv("BATCH_LAUNCHER_IMAGE") or "").strip()
+BATCH_MSA_SA_EMAIL = (os.getenv("BATCH_MSA_SA_EMAIL") or "").strip()
+BATCH_INSTANCE_TEMPLATE_URL = (os.getenv("BATCH_INSTANCE_TEMPLATE_URL") or "").strip()

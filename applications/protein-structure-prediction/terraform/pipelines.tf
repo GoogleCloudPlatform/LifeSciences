@@ -27,12 +27,23 @@ resource "google_service_account_iam_member" "agent_sa_actas_pipelines" {
 resource "google_project_iam_member" "pipelines_roles" {
   for_each = toset([
     "roles/aiplatform.user",
+    "roles/batch.jobsEditor",
+    "roles/compute.viewer",
     "roles/logging.viewer",
   ])
 
   project = var.project_id
   role    = each.key
   member  = "serviceAccount:${google_service_account.pipelines.email}"
+}
+
+# Allow KFP Batch MSA launcher pods (pipelines-sa) to launch Cloud Batch workers
+# running as the dedicated least-privilege batch-msa-sa (zero write access to
+# databases_bucket and zero Compute Engine write roles on pipelines-sa).
+resource "google_service_account_iam_member" "pipelines_sa_actas_msa" {
+  service_account_id = google_service_account.batch_msa.name
+  role               = "roles/iam.serviceAccountUser"
+  member             = "serviceAccount:${google_service_account.pipelines.email}"
 }
 
 # Initialize the default Agent Platform metadata store — required for pipeline jobs

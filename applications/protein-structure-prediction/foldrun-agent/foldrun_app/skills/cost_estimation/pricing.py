@@ -22,6 +22,7 @@ Verified against Cloud Billing Catalog API on 2026-04-15.
 """
 
 import importlib
+import itertools
 import logging
 import os
 import re
@@ -34,6 +35,250 @@ from foldrun_app.models.esmfold2.base import ESMFOLD2Tool
 from foldrun_app.models.of3.base import OF3Tool
 
 logger = logging.getLogger(__name__)
+
+_BATCH_MODEL_MAP = {
+    "af2": "alphafold2",
+    "of3": "openfold3",
+    "boltz2": "boltz2",
+    "esmfold2": "esmfold2",
+}
+_BATCH_TMPL_MACHINE_RE = re.compile(
+    r"foldrun-batch-([a-z0-9]+-(?:standard|highcpu|highmem|highgpu|ultragpu)-\d+g?(?:-lssd)?)"
+)
+
+
+def _build_actual_cost_task(
+    *,
+    phase: str,
+    machine_type: str,
+    gpu_enum: str | None,
+    gpu_count: int,
+    is_spot: bool,
+    duration_min: float,
+    prices: dict,
+) -> dict:
+    """Build a normalized actual-cost task entry shared by Gemini Platform CustomJobs and Cloud Batch jobs."""
+    hourly_rate_od = _hourly_rate(machine_type, gpu_enum, gpu_count, False, prices)
+    hourly_rate_spot = _hourly_rate(machine_type, gpu_enum, gpu_count, True, prices)
+    actual_rate = hourly_rate_spot if is_spot else hourly_rate_od
+    return {
+        "phase": phase,
+        "machine_type": machine_type,
+        "gpu": f"{gpu_enum} x{gpu_count}" if gpu_enum else "None (CPU)",
+        "scheduling": "FLEX_START" if is_spot else "ON_DEMAND",
+        "actual_duration_minutes": round(duration_min, 1),
+        "hourly_rate": round(actual_rate, 4),
+        "actual_cost": round((duration_min / 60.0) * actual_rate, 2),
+        "on_demand_cost": round((duration_min / 60.0) * hourly_rate_od, 2),
+        "flex_start_cost": round((duration_min / 60.0) * hourly_rate_spot, 2),
+    }
+
+
+def _collect_cloud_batch_actual_costs(
+    *,
+    parent: str,
+    pipeline_job_id: str | None,
+    limit: int,
+    prices: dict,
+    pipelines: dict,
+    run_id_to_billing_id: dict,
+    pipeline_meta_by_billing_id: dict,
+) -> None:
+    """Fold succeeded Cloud Batch MSA / AF2 data pipeline jobs into ``pipelines`` in place."""
+    sanitized_filter_id = (
+        re.sub(r"[^a-z0-9_-]", "-", pipeline_job_id.strip().lower()).strip("-_")[:63]
+        if pipeline_job_id
+        else ""
+    )
+
+    try:
+        from google.api_core import exceptions as gexc
+        from google.cloud import batch_v1alpha as batch_v1
+
+        batch_client = batch_v1.BatchServiceClient()
+        batch_page_size = min(max(limit, 50), 100)
+        batch_filter = 'labels.submitted-by="foldrun-agent" AND status.state=SUCCEEDED'
+
+        def _iter_batch_jobs():
+            try:
+                pager = batch_client.list_jobs(
+                    request=batch_v1.ListJobsRequest(
+                        parent=parent,
+                        filter=batch_filter,
+                        order_by="create_time desc",
+                        page_size=batch_page_size,
+                    ),
+                    timeout=15.0,
+                )
+                it = iter(pager)
+                first = next(it, None)
+                if first is None:
+                    return iter(())
+                return itertools.chain([first], it)
+            except (gexc.InvalidArgument, ValueError) as filter_exc:
+                logger.debug(
+                    "Cloud Batch list_jobs server-side filter rejected (%s); "
+                    "retrying with order_by only and client-side filtering",
+                    filter_exc,
+                )
+                return iter(
+                    batch_client.list_jobs(
+                        request=batch_v1.ListJobsRequest(
+                            parent=parent,
+                            order_by="create_time desc",
+                            page_size=batch_page_size,
+                        ),
+                        timeout=15.0,
+                    )
+                )
+
+        batch_jobs_added = 0
+        batch_jobs_scanned = 0
+        max_batch_scan = max(limit * 10, 500)
+        for bjob in _iter_batch_jobs():
+            batch_jobs_scanned += 1
+            if batch_jobs_scanned > max_batch_scan:
+                break
+            b_status = getattr(bjob, "status", None)
+            b_state = getattr(b_status, "state", None)
+            state_name = getattr(b_state, "name", None)
+            if not isinstance(state_name, str):
+                state_name = (
+                    "SUCCEEDED"
+                    if b_state == batch_v1.JobStatus.State.SUCCEEDED
+                    else str(b_state).rsplit(".", 1)[-1]
+                )
+            if state_name != "SUCCEEDED":
+                continue
+
+            b_labels = dict(getattr(bjob, "labels", None) or {})
+            if b_labels.get("submitted-by") != "foldrun-agent":
+                continue
+            b_task = b_labels.get("task", "")
+            if b_task not in ("batch-msa", "batch-af2"):
+                continue
+
+            batch_pipeline_id = (b_labels.get("pipeline-job-id") or "").strip()
+            if pipeline_job_id:
+                matches_requested = (
+                    batch_pipeline_id == sanitized_filter_id
+                    or run_id_to_billing_id.get(batch_pipeline_id) == pipeline_job_id
+                )
+                if not matches_requested:
+                    continue
+
+            from batch_runner.batch_launcher import extract_allocated_machine_type
+
+            alloc = getattr(bjob, "allocation_policy", None)
+            b_machine_type = extract_allocated_machine_type(bjob)
+            b_gpu_enum = None
+            b_gpu_count = 0
+            install_gpu = False
+
+            if alloc is not None:
+                if not b_machine_type:
+                    flex = getattr(alloc, "instance_flexibility_policy", None)
+                    selections = getattr(flex, "instance_selections", None) or {}
+                    if selections:
+                        first_sel = selections.get("rank-1") or next(iter(selections.values()))
+                        mtypes = list(getattr(first_sel, "machine_types", None) or [])
+                        if mtypes:
+                            b_machine_type = str(mtypes[0])
+
+                inst_list = list(getattr(alloc, "instances", None) or [])
+                if inst_list:
+                    inst0 = inst_list[0]
+                    install_gpu = bool(getattr(inst0, "install_gpu_drivers", False))
+                    policy_obj = getattr(inst0, "policy", None)
+                    if policy_obj is not None:
+                        if not b_machine_type and getattr(policy_obj, "machine_type", None):
+                            b_machine_type = str(policy_obj.machine_type)
+                        accels = list(getattr(policy_obj, "accelerators", None) or [])
+                        if accels:
+                            b_gpu_enum = str(getattr(accels[0], "type_", "") or "") or None
+                            b_gpu_count = int(getattr(accels[0], "count", 0) or 0)
+                    tmpl_url = str(getattr(inst0, "instance_template", "") or "")
+                    if not b_machine_type and tmpl_url:
+                        m_tmpl = _BATCH_TMPL_MACHINE_RE.search(tmpl_url)
+                        if m_tmpl:
+                            b_machine_type = m_tmpl.group(1)
+
+            msa_method_lbl = b_labels.get("msa-method", "jackhmmer")
+            if not b_machine_type:
+                b_machine_type = (
+                    "g2-standard-12"
+                    if (msa_method_lbl == "mmseqs2" or install_gpu)
+                    else "n4-standard-8"
+                )
+            if b_gpu_enum is None and (
+                install_gpu or msa_method_lbl == "mmseqs2" or b_machine_type.startswith("g2-")
+            ):
+                b_gpu_enum = "NVIDIA_L4"
+                b_gpu_count = 1
+
+            b_duration_min = 0.0
+            run_dur = getattr(b_status, "run_duration", None)
+            if run_dur is not None:
+                if hasattr(run_dur, "total_seconds"):
+                    b_duration_min = max(0.0, run_dur.total_seconds() / 60.0)
+                else:
+                    secs = getattr(run_dur, "seconds", 0) or 0
+                    nanos = getattr(run_dur, "nanos", 0) or 0
+                    b_duration_min = max(0.0, (secs + nanos / 1e9) / 60.0)
+            if b_duration_min <= 0.0:
+                b_start = getattr(bjob, "create_time", None)
+                b_end = getattr(bjob, "update_time", None)
+                if b_start and b_end:
+                    b_duration_min = max(0.0, (b_end - b_start).total_seconds() / 60.0)
+
+            b_model_key = b_labels.get("model", "unknown")
+            b_phase = (
+                f"Cloud Batch AF2 Data Pipeline ({msa_method_lbl})"
+                if b_task == "batch-af2"
+                else f"Cloud Batch MSA ({b_model_key})"
+            )
+
+            if batch_pipeline_id and batch_pipeline_id in pipelines:
+                target_key = batch_pipeline_id
+            elif batch_pipeline_id and batch_pipeline_id in run_id_to_billing_id:
+                target_key = run_id_to_billing_id[batch_pipeline_id]
+            elif pipeline_job_id and pipeline_job_id in pipelines:
+                target_key = pipeline_job_id
+            else:
+                bjob_short_id = str(getattr(bjob, "name", "") or "").rsplit("/", 1)[-1]
+                target_key = batch_pipeline_id or bjob_short_id or "batch-unknown"
+
+            if target_key not in pipelines:
+                pj_meta = pipeline_meta_by_billing_id.get(target_key, {})
+                pipelines[target_key] = {
+                    "model_type": pj_meta.get(
+                        "model_type", _BATCH_MODEL_MAP.get(b_model_key, b_model_key)
+                    ),
+                    "model_variant": pj_meta.get("model_variant", ""),
+                    "job_type": pj_meta.get("job_type", "unknown"),
+                    "seq_name": pj_meta.get("seq_name") or pj_meta.get("query_name", "unknown"),
+                    "seq_len": pj_meta.get("seq_len") or pj_meta.get("num_tokens", "unknown"),
+                    "gpu_type": pj_meta.get("gpu_type", b_gpu_enum or "unknown"),
+                    "tasks": [],
+                }
+
+            pipelines[target_key]["tasks"].append(
+                _build_actual_cost_task(
+                    phase=b_phase,
+                    machine_type=b_machine_type,
+                    gpu_enum=b_gpu_enum,
+                    gpu_count=b_gpu_count,
+                    is_spot=b_labels.get("scheduling") == "flex-start",
+                    duration_min=b_duration_min,
+                    prices=prices,
+                )
+            )
+            batch_jobs_added += 1
+            if batch_jobs_added >= limit:
+                break
+    except Exception as exc:
+        logger.warning("Could not include Cloud Batch MSA jobs in actual cost calculation: %s", exc)
+
 
 _VALID_PIPELINE_JOB_ID_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
 
@@ -208,9 +453,12 @@ GPU_PRICE_KEYS = {
 # Anchors derived from production benchmarks and FoldRun documentation.
 # ---------------------------------------------------------------------------
 _OF3_ANCHORS = {
-    # predict_per_task is per seed (each seed runs num_diffusion_samples)
+    # Cold CPU MSA anchors reflect empirical tuned-NFSv3 Cloud Batch n4-standard-8
+    # timings (nconnect=7, rsize=1M, wsize=512K, read_ahead_kb=15360: ~12.3 min at
+    # 76-100 aa, ~13 min at 300 aa); warm GCS shared_msas_cache hits finish in <2 min.
+    # predict_per_task is per seed (each seed runs num_diffusion_samples).
     "A100": [
-        (100, 10, 1.5, 0),
+        (100, 12, 1.5, 0),
         (300, 13, 2.5, 0),
         (600, 15, 5, 0),
         (1000, 18, 8, 0),
@@ -218,7 +466,7 @@ _OF3_ANCHORS = {
         (2000, 25, 18, 0),
     ],
     "A100_80GB": [
-        (100, 10, 1, 0),
+        (100, 12, 1, 0),
         (300, 13, 2, 0),
         (600, 15, 4, 0),
         (1000, 18, 6, 0),
@@ -227,7 +475,7 @@ _OF3_ANCHORS = {
         (3000, 30, 22, 0),
     ],
     "RTX_PRO_6000": [
-        (100, 10, 0.9, 0),
+        (100, 12, 0.9, 0),
         (300, 13, 1.8, 0),
         (600, 15, 3.5, 0),
         (1000, 18, 5.5, 0),
@@ -240,51 +488,53 @@ _OF3_ANCHORS = {
 DURATION_ANCHORS = {
     "af2_monomer": {
         # Parallelized HMMER MSA (mgnify/uniref90/small_bfd + overlapped template search)
-        # cuts cold MSA wall-clock ~40-45%, and AMBER relaxation runs inline inside the
-        # predict GPU task (relax_per_task_min=0; marginal inline relax time folded into
-        # predict_per_task_min). Warm shared_msas_cache / af2_features_cache hits reduce
-        # MSA further to ~1-7 min.
+        # running on Cloud Batch n4-standard-8 with tuned NFSv3 (nconnect=7,
+        # read_ahead_kb=15360) cuts cold MSA wall-clock to ~12-28 min, and AMBER
+        # relaxation runs inline inside the predict GPU task (relax_per_task_min=0;
+        # marginal inline relax time folded into predict_per_task_min). Warm GCS
+        # shared_msas_cache / af2_features_cache hits reduce MSA further to <10s-5 min.
         "L4": [
             #  residues, msa, predict+relax/task, separate_relax/task
-            (50, 17, 16.5, 0),
-            (100, 19, 17.5, 0),
-            (300, 22, 19.5, 0),
-            (500, 25, 23, 0),
-            (750, 29, 29, 0),
-            (1000, 33, 36.5, 0),
-            (1500, 39, 47, 0),
+            (50, 12, 16.5, 0),
+            (100, 13, 17.5, 0),
+            (300, 16, 19.5, 0),
+            (500, 18, 23, 0),
+            (750, 21, 29, 0),
+            (1000, 24, 36.5, 0),
+            (1500, 28, 47, 0),
         ],
         "A100": [
-            (50, 17, 8.5, 0),
-            (100, 19, 9.5, 0),
-            (300, 22, 11.5, 0),
-            (500, 25, 14.5, 0),
-            (1000, 33, 21, 0),
-            (1500, 39, 29.5, 0),
+            (50, 12, 8.5, 0),
+            (100, 13, 9.5, 0),
+            (300, 16, 11.5, 0),
+            (500, 18, 14.5, 0),
+            (1000, 24, 21, 0),
+            (1500, 28, 29.5, 0),
         ],
         "A100_80GB": [
-            (50, 17, 6.5, 0),
-            (100, 19, 7.5, 0),
-            (300, 22, 9.5, 0),
-            (500, 25, 12.5, 0),
-            (1000, 33, 18, 0),
-            (2000, 42, 26.5, 0),
+            (50, 12, 6.5, 0),
+            (100, 13, 7.5, 0),
+            (300, 16, 9.5, 0),
+            (500, 18, 12.5, 0),
+            (1000, 24, 18, 0),
+            (2000, 32, 26.5, 0),
         ],
     },
     "af2_multimer": {
+        # Parallel Cloud Batch n4-standard-8 tuned-NFS MSA (incl. uniprot & pdb_seqres);
         # predict_per_task is per individual prediction (of 25 total by default),
         # including inline AMBER relaxation on the same GPU (relax_per_task_min=0).
         "A100": [
-            (300, 21, 15.5, 0),
-            (1000, 27, 23, 0),
-            (2000, 33, 36.5, 0),
-            (3000, 42, 52, 0),
+            (300, 16, 15.5, 0),
+            (1000, 21, 23, 0),
+            (2000, 26, 36.5, 0),
+            (3000, 32, 52, 0),
         ],
         "A100_80GB": [
-            (300, 21, 12.5, 0),
-            (1000, 27, 19, 0),
-            (2000, 33, 29.5, 0),
-            (3000, 42, 42, 0),
+            (300, 16, 12.5, 0),
+            (1000, 21, 19, 0),
+            (2000, 26, 29.5, 0),
+            (3000, 32, 42, 0),
         ],
     },
     "of3": _OF3_ANCHORS,
@@ -294,7 +544,7 @@ DURATION_ANCHORS = {
         # --write_full_pde without fused cuEquivariance kernels, scaling ~2x slower
         # than A100; inputs >1000 tokens carry high OOM risk on 24 GB VRAM).
         "L4": [
-            (100, 10, 3.0, 0),
+            (100, 12, 3.0, 0),
             (300, 13, 5.5, 0),
             (600, 15, 11.0, 0),
             (1000, 18, 18.0, 0),
@@ -356,15 +606,16 @@ DURATION_ANCHORS = {
         ],
     },
     "esmfold2": {
-        # Full ESMFold2 (biohub/ESMFold2, 48-block trunk) with Jackhmmer CPU MSA
+        # Full ESMFold2 (biohub/ESMFold2, 48-block trunk) with tuned-NFS Cloud Batch
+        # n4-standard-8 Jackhmmer CPU MSA and cross-model GCS shared_msas_cache
         "L4": [
-            (100, 10, 2.5, 0),
+            (100, 12, 2.5, 0),
             (300, 13, 4.5, 0),
             (600, 15, 8.0, 0),
             (1000, 18, 13.0, 0),
         ],
         "A100": [
-            (100, 10, 1.5, 0),
+            (100, 12, 1.5, 0),
             (300, 13, 2.5, 0),
             (600, 15, 4.5, 0),
             (1000, 18, 7.0, 0),
@@ -372,7 +623,7 @@ DURATION_ANCHORS = {
             (2000, 25, 16.0, 0),
         ],
         "A100_80GB": [
-            (100, 10, 1.0, 0),
+            (100, 12, 1.0, 0),
             (300, 13, 2.0, 0),
             (600, 15, 3.5, 0),
             (1000, 18, 5.5, 0),
@@ -381,7 +632,7 @@ DURATION_ANCHORS = {
             (3000, 30, 20.0, 0),
         ],
         "RTX_PRO_6000": [
-            (100, 10, 0.9, 0),
+            (100, 12, 0.9, 0),
             (300, 13, 1.8, 0),
             (600, 15, 3.2, 0),
             (1000, 18, 5.0, 0),
@@ -1260,18 +1511,81 @@ def get_actual_costs(
         logger.error("Failed to list custom jobs for cost estimation: %s", e)
         return {"error": f"Failed to retrieve custom jobs: {e}"}
 
-    # Group by pipeline billing ID
+    def _normalize_run_id(raw: str) -> str:
+        return re.sub(r"[^a-z0-9_-]", "-", raw.strip().lower()).strip("-_")[:63]
+
+    # Group by pipeline billing ID and map Gemini Platform pipeline run IDs for Cloud Batch correlation
     pipelines: dict = {}
+    run_id_to_billing_id: dict[str, str] = {}
+    pipeline_meta_by_billing_id: dict[str, dict[str, str]] = {}
+
+    # Authoritative mapping: Gemini Platform PipelineJob short resource ID -> numeric billing ID.
+    # Gemini Platform Pipelines attaches `vertex-ai-pipelines-run-billing-id` to PipelineJobs and
+    # child CustomJobs, whereas Cloud Batch launchers attach `pipeline-job-id` (the short
+    # PipelineJob resource ID). Querying PipelineServiceClient correlates them reliably.
+    try:
+        pipeline_client = aiplatform_v1.PipelineServiceClient(
+            client_options={"api_endpoint": f"{region}-aiplatform.googleapis.com"}
+        )
+        pj_filter = 'labels.submitted_by="foldrun-agent"'
+        if pipeline_job_id:
+            pj_filter += f' AND labels.vertex-ai-pipelines-run-billing-id="{pipeline_job_id}"'
+        pj_req = aiplatform_v1.ListPipelineJobsRequest(
+            parent=parent,
+            filter=pj_filter,
+            order_by="create_time desc",
+            page_size=min(max(limit, 50), 100),
+        )
+        pj_seen = 0
+        for pj in pipeline_client.list_pipeline_jobs(request=pj_req, timeout=15.0):
+            pj_name = str(getattr(pj, "name", "") or "")
+            short_run_id = pj_name.rsplit("/", 1)[-1] if "/" in pj_name else pj_name
+            pj_labels = dict(getattr(pj, "labels", None) or {})
+            pj_billing_id = str(
+                pj_labels.get("vertex-ai-pipelines-run-billing-id", "") or ""
+            ).strip()
+            if short_run_id and pj_billing_id:
+                norm_run_id = _normalize_run_id(short_run_id)
+                if norm_run_id:
+                    run_id_to_billing_id[norm_run_id] = pj_billing_id
+                pipeline_meta_by_billing_id.setdefault(pj_billing_id, pj_labels)
+            pj_seen += 1
+            if pj_seen >= max(limit * 2, 100):
+                break
+    except Exception as exc:
+        logger.warning("Could not list PipelineJobs for Cloud Batch cost correlation: %s", exc)
+
     for job in all_jobs:
         labels = dict(job.labels) if job.labels else {}
         billing_id = labels.get("vertex-ai-pipelines-run-billing-id", "unknown")
+        for run_id_key in ("vertex-ai-pipelines-run-id", "pipeline-job-id"):
+            raw_run_id = labels.get(run_id_key, "")
+            if raw_run_id:
+                norm_run_id = _normalize_run_id(raw_run_id)
+                if norm_run_id:
+                    run_id_to_billing_id.setdefault(norm_run_id, billing_id)
+
+        # Fallback correlation from CustomJob base_output_directory.output_uri_prefix:
+        # gs://{bucket}/.../{project_number}/{pipeline_job_id}/{task_name}_{task_id}
+        base_out = getattr(getattr(job, "job_spec", None), "base_output_directory", None)
+        out_prefix = str(getattr(base_out, "output_uri_prefix", "") or "")
+        if billing_id != "unknown" and out_prefix.startswith("gs://"):
+            path_segs = [seg for seg in out_prefix[5:].split("/")[1:] if seg]
+            for idx, seg in enumerate(path_segs[:-1]):
+                if seg.isdigit() and len(seg) >= 6:
+                    cand = path_segs[idx + 1]
+                    if cand and not cand.isdigit():
+                        norm_cand = _normalize_run_id(cand)
+                        if norm_cand:
+                            run_id_to_billing_id.setdefault(norm_cand, billing_id)
+                        break
 
         if billing_id not in pipelines:
             pipelines[billing_id] = {
                 "model_type": labels.get("model_type", "unknown"),
                 "model_variant": labels.get("model_variant", ""),
                 "job_type": labels.get("job_type", "unknown"),
-                "seq_name": labels.get("seq_name", "unknown"),
+                "seq_name": labels.get("seq_name") or labels.get("query_name", "unknown"),
                 "seq_len": labels.get("seq_len") or labels.get("num_tokens", "unknown"),
                 "gpu_type": labels.get("gpu_type", "unknown"),
                 "tasks": [],
@@ -1304,26 +1618,27 @@ def get_actual_costs(
         if start_time and end_time:
             duration_min = (end_time - start_time).total_seconds() / 60
 
-        hourly_rate_od = _hourly_rate(machine_type, gpu_enum, gpu_count, False, prices)
-        hourly_rate_spot = _hourly_rate(machine_type, gpu_enum, gpu_count, True, prices)
-        actual_rate = hourly_rate_spot if is_spot else hourly_rate_od
-        actual_cost = (duration_min / 60) * actual_rate
-
-        gpu_str = f"{gpu_enum} x{gpu_count}" if gpu_enum else "None (CPU)"
-
         pipelines[billing_id]["tasks"].append(
-            {
-                "phase": job.display_name,
-                "machine_type": machine_type,
-                "gpu": gpu_str,
-                "scheduling": "FLEX_START" if is_spot else "ON_DEMAND",
-                "actual_duration_minutes": round(duration_min, 1),
-                "hourly_rate": round(actual_rate, 4),
-                "actual_cost": round(actual_cost, 2),
-                "on_demand_cost": round((duration_min / 60) * hourly_rate_od, 2),
-                "flex_start_cost": round((duration_min / 60) * hourly_rate_spot, 2),
-            }
+            _build_actual_cost_task(
+                phase=job.display_name,
+                machine_type=machine_type,
+                gpu_enum=gpu_enum,
+                gpu_count=gpu_count,
+                is_spot=is_spot,
+                duration_min=duration_min,
+                prices=prices,
+            )
         )
+
+    _collect_cloud_batch_actual_costs(
+        parent=parent,
+        pipeline_job_id=pipeline_job_id,
+        limit=limit,
+        prices=prices,
+        pipelines=pipelines,
+        run_id_to_billing_id=run_id_to_billing_id,
+        pipeline_meta_by_billing_id=pipeline_meta_by_billing_id,
+    )
 
     # Build pipeline run summaries
     runs = []

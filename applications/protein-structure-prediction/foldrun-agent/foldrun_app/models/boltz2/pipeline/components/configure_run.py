@@ -15,4 +15,4 @@
 
 from foldrun_app.core.pipeline_utils import get_configure_seeds_component
 
-configure_seeds_boltz2 = get_configure_seeds_component()
+configure_seeds_boltz2 = get_configure_seeds_component(allow_unpinned_fallback=True)

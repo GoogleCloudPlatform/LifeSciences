@@ -12,9 +12,63 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for OF3 pipeline: source inspection, ParallelFor over seeds, no relax."""
+"""Tests for OF3 pipeline: source inspection, ParallelFor over seeds, templates, and GCS MSA cache."""
 
+import json
 import os
+import subprocess
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+
+class _InMemoryBlob:
+    def __init__(self, store: dict[str, bytes], key: str):
+        self._store = store
+        self.name = key
+
+    @property
+    def size(self) -> int:
+        data = self._store.get(self.name)
+        return len(data) if data is not None else 0
+
+    def exists(self) -> bool:
+        return self.name in self._store
+
+    def download_to_filename(self, path: str) -> None:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(self._store[self.name])
+
+    def upload_from_filename(self, path: str, content_type=None, if_generation_match=None) -> None:
+        if if_generation_match == 0 and self.name in self._store:
+            from google.api_core import exceptions as gexc
+
+            raise gexc.PreconditionFailed("already exists")
+        with open(path, "rb") as f:
+            self._store[self.name] = f.read()
+
+
+class _InMemoryBucket:
+    def __init__(self, store: dict[str, bytes], name: str):
+        self._store = store
+        self.name = name
+
+    def blob(self, blob_name: str) -> _InMemoryBlob:
+        return _InMemoryBlob(self._store, f"{self.name}/{blob_name}")
+
+    def get_blob(self, blob_name: str):
+        key = f"{self.name}/{blob_name}"
+        return _InMemoryBlob(self._store, key) if key in self._store else None
+
+
+class _InMemoryStorageClient:
+    def __init__(self):
+        self.store: dict[str, bytes] = {}
+
+    def bucket(self, name: str) -> _InMemoryBucket:
+        return _InMemoryBucket(self.store, name)
 
 
 class TestOF3PipelineSource:
@@ -39,10 +93,10 @@ class TestOF3PipelineSource:
             return f.read()
 
     def test_pipeline_has_three_steps(self):
-        """Pipeline has configure_seeds, MSA, and predict steps."""
+        """Pipeline has configure_seeds, Cloud Batch MSA launcher, and predict steps."""
         source = self._read_pipeline_source()
         assert "ConfigureSeedsOF3" in source
-        assert "MSAPipelineOF3" in source
+        assert "BatchMSALauncherOF3" in source
         assert "PredictOF3" in source
 
     def test_no_relax_step(self):
@@ -64,15 +118,15 @@ class TestOF3PipelineSource:
         retry_count = source.count(".set_retry(")
         assert retry_count == 2, f"Expected 2 set_retry() calls (MSA, predict), found {retry_count}"
 
-    def test_nfs_mounts_on_msa_and_predict(self):
-        """Both MSA and predict steps should have NFS mounts."""
+    def test_peering_free_zero_nfs_mounts(self):
+        """KFP pipeline tasks have zero VPC peering network= and zero nfs_mounts=."""
         source = self._read_pipeline_source()
-        assert source.count("nfs_mounts=") >= 2
+        assert "nfs_mounts=" not in source
+        assert "network=" not in source
 
-    def test_flex_start_on_predict_only(self):
-        """MSA uses STANDARD, predict uses configurable strategy."""
+    def test_flex_start_on_predict(self):
+        """Predict step uses configurable strategy (STANDARD or FLEX_START)."""
         source = self._read_pipeline_source()
-        assert 'strategy="STANDARD"' in source
         assert "strategy=strategy" in source
 
     def test_passes_num_diffusion_samples(self):
@@ -85,10 +139,10 @@ class TestOF3PipelineSource:
         source = self._read_pipeline_source()
         assert "seed_value=seed_config.seed_value" in source
 
-    def test_passes_nfs_params_path(self):
-        """Pipeline passes nfs_params_path to predict step."""
+    def test_passes_params_gcs_path(self):
+        """Pipeline passes params_gcs_path to predict step."""
         source = self._read_pipeline_source()
-        assert "nfs_params_path=nfs_params_path" in source
+        assert "params_gcs_path=params_gcs_path" in source
 
     def test_pipeline_has_use_templates_parameter(self):
         """Pipeline has use_templates parameter (default True)."""
@@ -100,10 +154,10 @@ class TestOF3PipelineSource:
         source = self._read_pipeline_source()
         assert "use_templates=use_templates" in source
 
-    def test_pipeline_passes_nfs_mmcif_dir_to_predict(self):
-        """Pipeline passes nfs_mmcif_dir to predict step for template structures."""
+    def test_pipeline_passes_template_bundle_to_predict(self):
+        """Pipeline passes matched GCS template bundle and PDB_MMCIF_PATH metadata."""
         source = self._read_pipeline_source()
-        assert "nfs_mmcif_dir" in source
+        assert "template_bundle_gcs_uri" in source
         assert "PDB_MMCIF_PATH" in source
 
     def test_pipeline_passes_use_cueq_triangle_kernels(self):
@@ -113,8 +167,8 @@ class TestOF3PipelineSource:
         assert "use_cueq_triangle_kernels=use_cueq_triangle_kernels" in source
 
 
-class TestOF3MSAPipelineSource:
-    """Inspect MSA pipeline source for correctness."""
+class TestOF3MSARunnerSource:
+    """Inspect Cloud Batch MSA runner source for OF3 invariants."""
 
     @staticmethod
     def _read_msa_source():
@@ -124,75 +178,76 @@ class TestOF3MSAPipelineSource:
             "..",
             "..",
             "..",
-            "foldrun_app",
-            "core",
-            "msa_pipeline.py",
+            "packages",
+            "batch-runner",
+            "batch_runner",
+            "msa_runner.py",
         )
         with open(path) as f:
             return f.read()
 
     def test_msa_iterates_queries_chains_format(self):
-        """OF3 branch of shared MSA pipeline iterates over queries.*.chains."""
-        source = self._read_msa_source()
-        of3_branch = source.split('if model_format == "of3":', 1)[1].split(
-            "# Boltz-2 (YAML) and ESMFold2 (JSON)", 1
-        )[0]
-        assert 'query_data.get("queries", {}).items()' in of3_branch
-        assert '.get("chains", [])' in of3_branch
-        assert 'query_data.get("sequences", [])' not in of3_branch
+        """OF3 branch of shared MSA runner iterates over queries.*.chains."""
+        import inspect
 
-    def test_msa_writes_to_nfs(self):
-        """MSA pipeline writes protein MSAs to shared NFS cache and RNA/core to of3 cache."""
+        from batch_runner import msa_runner
+
+        of3_src = inspect.getsource(msa_runner._run_of3_msa)
+        assert 'query_data.get("queries", {}).items()' in of3_src
+        assert '.get("chains", [])' in of3_src
+        assert 'query_data.get("sequences", [])' not in of3_src
+
+    def test_msa_writes_to_gcs_caches(self):
+        """MSA runner writes protein MSAs to shared GCS cache and RNA to of3 GCS cache."""
         source = self._read_msa_source()
-        assert "nfs_msa_cache_base" in source
-        assert "shared_msas_cache" in source
-        assert "of3_msas_cache" in source
-        assert "uuid" in source
+        assert "protein_msa_cache_uri" in source
+        assert "rna_msa_cache_uri" in source
+        assert "upload_file_atomic" in source
 
     def test_msa_runs_jackhmmer_uniref90_and_mgnify(self):
-        """MSA pipeline runs jackhmmer against uniref90 and mgnify with OF3 expected names."""
+        """MSA runner uses canonical _hits.sto basenames required by OF3 MSASettings."""
         source = self._read_msa_source()
-        # Files must use "_hits" suffix — OF3's MSASettings.max_seq_counts filters by basename
         assert "uniref90_hits.sto" in source
         assert "mgnify_hits.sto" in source
 
     def test_msa_template_search_against_pdb_seqres(self):
-        """MSA pipeline runs jackhmmer against pdb_seqres for template alignment."""
+        """MSA runner runs jackhmmer against pdb_seqres and bundles matched mmCIF templates."""
         source = self._read_msa_source()
         assert "pdb_seqres.sto" in source
         assert "pdb_seqres_path" in source
         assert "template_alignment_file_path" in source
+        assert "build_templates_tar" in source
 
     def test_msa_template_search_guarded_by_use_templates(self):
         """Template search is only done when use_templates=True."""
         source = self._read_msa_source()
-        assert "if use_templates" in source
+        assert "ctx.use_templates" in source
 
     def test_msa_injects_main_msa_file_paths_per_chain(self):
-        """MSA pipeline injects main_msa_file_paths into each chain dict."""
+        """MSA runner injects main_msa_file_paths into each chain dict."""
         source = self._read_msa_source()
         assert 'chain["main_msa_file_paths"]' in source
 
     def test_msa_injects_template_path_per_chain(self):
-        """MSA pipeline injects template_alignment_file_path into each chain dict."""
+        """MSA runner injects template_alignment_file_path into each chain dict."""
         source = self._read_msa_source()
         assert 'chain["template_alignment_file_path"]' in source
 
     def test_msa_handles_rna_chains(self):
-        """MSA pipeline handles RNA chains with nhmmer."""
+        """MSA runner handles RNA chains with nhmmer."""
         source = self._read_msa_source()
         assert "nhmmer" in source
         assert "rfam" in source
         assert "rnacentral" in source
 
     def test_msa_pdb_seqres_existence_check(self):
-        """Template search skips gracefully if pdb_seqres not present as a file on NFS."""
+        """Template search skips gracefully if pdb_seqres not present as a file on DB mount."""
         source = self._read_msa_source()
         assert "os.path.isfile(pdb_seqres_path)" in source
 
 
 class TestOF3PredictTemplateArgs:
-    """Verify predict component template handling."""
+    """Verify predict_of3 component template and GCS staging handling."""
 
     @staticmethod
     def _read_predict_source():
@@ -213,40 +268,36 @@ class TestOF3PredictTemplateArgs:
             return f.read()
 
     def test_predict_has_use_templates_parameter(self):
-        """Predict component has use_templates parameter."""
         source = self._read_predict_source()
         assert "use_templates: bool = True" in source
 
-    def test_predict_has_nfs_mmcif_dir_parameter(self):
-        """Predict component has nfs_mmcif_dir parameter for template structures."""
+    def test_predict_has_params_gcs_path_and_template_bundle_parameters(self):
         source = self._read_predict_source()
-        assert "nfs_mmcif_dir: str" in source
+        assert "params_gcs_path: str" in source
+        assert "template_bundle_gcs_uri: str" in source
+        assert "nfs_mmcif_dir" not in source
+        assert "nfs_params_path" not in source
 
     def test_predict_writes_runner_yaml_for_templates(self):
-        """Predict writes runner YAML with template_preprocessor_settings."""
         source = self._read_predict_source()
         assert "runner.yaml" in source
         assert "template_preprocessor_settings" in source
 
     def test_predict_sets_structure_directory_in_runner_yaml(self):
-        """Runner YAML sets structure_directory to nfs_mmcif_dir."""
         source = self._read_predict_source()
         assert "structure_directory" in source
-        assert "nfs_mmcif_dir" in source
+        assert "effective_mmcif_dir" in source
 
     def test_predict_disables_fetch_missing_in_runner_yaml(self):
-        """Runner YAML disables fetch_missing_structures to stay VPC-isolated."""
         source = self._read_predict_source()
         assert "fetch_missing_structures" in source
         assert "False" in source
 
     def test_predict_passes_runner_yaml_to_run_openfold(self):
-        """Predict passes --runner_yaml flag to run_openfold."""
         source = self._read_predict_source()
         assert "--runner_yaml=" in source
 
     def test_predict_disables_msa_output_copies_in_runner_yaml(self):
-        """Runner YAML disables per-seed MSA output writes to GCS artifact dir."""
         source = self._read_predict_source()
         assert "msa_computation_settings" in source
         assert "save_openfold_outputs" in source
@@ -254,12 +305,10 @@ class TestOF3PredictTemplateArgs:
         assert "save_mappings" in source
 
     def test_predict_has_use_cueq_triangle_kernels_parameter(self):
-        """Predict component has use_cueq_triangle_kernels parameter defaulting to True."""
         source = self._read_predict_source()
         assert "use_cueq_triangle_kernels: bool = True" in source
 
     def test_predict_configures_cueq_triangle_kernels_in_runner_yaml(self):
-        """Predict writes model_update with cuEquivariance triangle kernels when enabled."""
         source = self._read_predict_source()
         assert "if use_cueq_triangle_kernels:" in source
         assert "model_update" in source
@@ -269,9 +318,6 @@ class TestOF3PredictTemplateArgs:
     def test_predict_rejects_legacy_checkpoints(self, tmp_path, monkeypatch):
         """predict_of3 raises ValueError when given a deprecated pre-OpenBind checkpoint."""
         import sys
-        from types import SimpleNamespace
-
-        import pytest
 
         from foldrun_app.models.of3.pipeline import config as of3_config
 
@@ -280,26 +326,24 @@ class TestOF3PredictTemplateArgs:
 
         with pytest.raises(ValueError, match="deprecated checkpoint"):
             predict_of3.python_func(
-                updated_query_json=SimpleNamespace(path=str(tmp_path / "q.json")),
+                updated_query_json=SimpleNamespace(path=str(tmp_path / "q.json"), uri="gs://b/q"),
                 seed_value=42,
                 num_diffusion_samples=1,
-                nfs_params_path="/mnt/nfs/foldrun/of3/params/of3-p2-155k.pt",
+                params_gcs_path="gs://b/of3/params/of3-p2-155k.pt",
                 predicted_structure=SimpleNamespace(
                     path=str(tmp_path / "p"), uri="gs://b/p", metadata={}
                 ),
                 confidence_json=SimpleNamespace(
                     path=str(tmp_path / "c"), uri="gs://b/c", metadata={}
                 ),
+                authorized_weights_bucket="b",
             )
 
     def test_predict_selects_matching_cif_for_winning_confidence_sample(
         self, tmp_path, monkeypatch
     ):
-        """Verify predict_of3 selects the CIF matching the winning confidence sample, not the first CIF in directory."""
-        import json
-        import subprocess
+        """Verify predict_of3 selects the CIF matching the winning confidence sample."""
         import sys
-        from types import SimpleNamespace
 
         import yaml
 
@@ -307,6 +351,9 @@ class TestOF3PredictTemplateArgs:
 
         monkeypatch.setitem(sys.modules, "config", of3_config)
         from foldrun_app.models.of3.pipeline.components.predict import predict_of3
+
+        client = _InMemoryStorageClient()
+        client.store["weights-bkt/of3/params/of3-ob-2025-06-30-174k.pt"] = b"ckpt-bytes"
 
         query_json_path = tmp_path / "query.json"
         query_json_path.write_text(
@@ -334,15 +381,12 @@ class TestOF3PredictTemplateArgs:
         (seed_dir / "test_query_seed_42_sample_1_model.cif").write_text("SAMPLE_1_CIF_CONTENT")
 
         monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: None)
-
         orig_listdir = os.listdir
+        monkeypatch.setattr(os, "listdir", lambda path: sorted(orig_listdir(path)))
 
-        def sorted_listdir(path):
-            return sorted(orig_listdir(path))
-
-        monkeypatch.setattr(os, "listdir", sorted_listdir)
-
-        updated_query_json = SimpleNamespace(path=str(query_json_path))
+        updated_query_json = SimpleNamespace(
+            path=str(query_json_path), uri="gs://bucket/runs/q.json"
+        )
         predicted_structure = SimpleNamespace(
             path=str(predicted_structure_path), uri="gs://bucket/pred", metadata={}
         )
@@ -350,15 +394,17 @@ class TestOF3PredictTemplateArgs:
             path=str(confidence_json_path), uri="gs://bucket/conf", metadata={}
         )
 
-        predict_of3.python_func(
-            updated_query_json=updated_query_json,
-            seed_value=42,
-            num_diffusion_samples=2,
-            nfs_params_path="/nfs/params/of3-ob-2025-06-30-174k.pt",
-            predicted_structure=predicted_structure,
-            confidence_json=confidence_json,
-            use_templates=False,
-        )
+        with patch("google.cloud.storage.Client", return_value=client):
+            predict_of3.python_func(
+                updated_query_json=updated_query_json,
+                seed_value=42,
+                num_diffusion_samples=2,
+                params_gcs_path="gs://weights-bkt/of3/params/of3-ob-2025-06-30-174k.pt",
+                predicted_structure=predicted_structure,
+                confidence_json=confidence_json,
+                use_templates=False,
+                authorized_weights_bucket="weights-bkt",
+            )
 
         selected_conf = json.loads(confidence_json_path.read_text())
         selected_cif = predicted_structure_path.read_text()
@@ -372,619 +418,432 @@ class TestOF3PredictTemplateArgs:
 
 
 class TestOF3MSAPipelineCacheBehavior:
-    """Validate MSA cache lookup, file path list injection, and cache promotion merging."""
+    """Validate OF3 GCS MSA cache lookup, list injection, RNA nhmmer, core isolation, and custom gs:// paths."""
 
     @staticmethod
-    def _get_msa_func():
-        import functools
-        import sys
+    def _fake_hmmer_writer(invoked: list[list[str]]):
+        def _run(cmd, check=False, **kwargs):
+            invoked.append(list(cmd))
+            out_idx = cmd.index("-A") + 1
+            out_sto = cmd[out_idx]
+            with open(out_sto, "w", encoding="utf-8") as f:
+                f.write("# STOCKHOLM 1.0\nprotein_q ACDEFGHIK\n//\n")
+            return subprocess.CompletedProcess(cmd, 0)
 
-        from foldrun_app.models.of3.pipeline import config as of3_config
-
-        sys.modules["config"] = of3_config
-        from foldrun_app.models.of3.pipeline.components.msa_pipeline import msa_pipeline_of3
-
-        return functools.partial(msa_pipeline_of3.python_func, model_format="of3")
-
-    @staticmethod
-    def _make_artifact(path: str, uri: str = "", metadata: dict | None = None):
-        class _DummyArtifact:
-            def __init__(self, p, u, m):
-                self.path = p
-                self.uri = u
-                self.metadata = m if m is not None else {}
-
-        return _DummyArtifact(path, uri, metadata)
+        return _run
 
     def test_main_msa_file_paths_is_list_on_cache_miss_and_hit(self, tmp_path, monkeypatch):
-        """Finding 4.33: chain['main_msa_file_paths'] must be a list of file paths, not a directory string."""
-        import json
-        import subprocess
+        """chain['main_msa_file_paths'] must be a list of gs:// URIs on both cache miss and hit."""
+        from batch_runner.msa_runner import run_msa_request
 
-        msa_func = self._get_msa_func()
-
-        nfs_mount = tmp_path / "nfs"
-        nfs_mount.mkdir()
+        db_mount = tmp_path / "db"
+        db_mount.mkdir()
         for db_name in ("uniref90.fasta", "mgnify.fasta", "pdb_seqres.fasta"):
-            (nfs_mount / db_name).write_text(">dummy\nACDEFGHIK\n")
+            (db_mount / db_name).write_text(">dummy\nACDEFGHIK\n")
 
-        ref_db = self._make_artifact(
-            path=str(nfs_mount),
-            uri=str(nfs_mount),
-            metadata={
-                "uniref90": "uniref90.fasta",
-                "mgnify": "mgnify.fasta",
-                "pdb_seqres": "pdb_seqres.fasta",
-            },
-        )
-
-        query_input = tmp_path / "query.json"
-        query_input.write_text(
-            json.dumps(
-                {
-                    "queries": {
-                        "test_q": {
-                            "chains": [
-                                {
-                                    "molecule_type": "protein",
-                                    "chain_ids": ["A"],
-                                    "sequence": "ACDEFGHIK",
-                                }
-                            ]
+        client = _InMemoryStorageClient()
+        query_payload = {
+            "queries": {
+                "q1": {
+                    "chains": [
+                        {
+                            "molecule_type": "protein",
+                            "chain_ids": ["A"],
+                            "sequence": "ACDEFGHIKLMNPQRSTVWY",
                         }
-                    }
+                    ]
                 }
-            )
+            }
+        }
+        client.store["data-bkt/runs/r1/query.json"] = json.dumps(query_payload).encode("utf-8")
+        invoked: list[list[str]] = []
+        monkeypatch.setattr(subprocess, "run", self._fake_hmmer_writer(invoked))
+
+        db_paths = {
+            "uniref90": "uniref90.fasta",
+            "mgnify": "mgnify.fasta",
+            "pdb_seqres": "pdb_seqres.fasta",
+        }
+        # Run 1: cold miss
+        run_msa_request(
+            {
+                "model_format": "of3",
+                "query_gcs_uri": "gs://data-bkt/runs/r1/query.json",
+                "output_query_gcs_uri": "gs://data-bkt/runs/r1/out.json",
+                "response_gcs_uri": "gs://data-bkt/runs/r1/resp.json",
+                "cache_bucket": "data-bkt",
+                "db_mount_path": str(db_mount),
+                "db_paths": db_paths,
+                "use_templates": True,
+                "work_dir": str(tmp_path / "work"),
+            },
+            storage_client=client,
         )
-        query_artifact = self._make_artifact(path=str(query_input), uri=str(query_input))
-        out_miss_path = tmp_path / "out_miss.json"
-        out_miss_artifact = self._make_artifact(path=str(out_miss_path), uri=str(out_miss_path))
+        assert len(invoked) == 3
+        out1 = json.loads(client.store["data-bkt/runs/r1/out.json"].decode("utf-8"))
+        paths1 = out1["queries"]["q1"]["chains"][0]["main_msa_file_paths"]
+        assert isinstance(paths1, list) and len(paths1) == 2
+        assert all(p.startswith("gs://data-bkt/caches/shared_msas_cache/") for p in paths1)
 
-        def _fake_run(cmd, check=True):
-            out_idx = cmd.index("-A") + 1
-            with open(cmd[out_idx], "w") as f:
-                f.write("# STOCKHOLM 1.0\n//\n")
-
-        monkeypatch.setattr(subprocess, "run", _fake_run)
-
-        # First run: cache miss
-        msa_func(
-            query_json=query_artifact,
-            ref_databases=ref_db,
-            updated_query_json=out_miss_artifact,
-            use_templates=True,
+        # Run 2: warm cache hit -> zero HMMER invocations
+        invoked.clear()
+        client.store["data-bkt/runs/r2/query.json"] = json.dumps(query_payload).encode("utf-8")
+        run_msa_request(
+            {
+                "model_format": "of3",
+                "query_gcs_uri": "gs://data-bkt/runs/r2/query.json",
+                "output_query_gcs_uri": "gs://data-bkt/runs/r2/out.json",
+                "response_gcs_uri": "gs://data-bkt/runs/r2/resp.json",
+                "cache_bucket": "data-bkt",
+                "db_mount_path": str(db_mount),
+                "db_paths": db_paths,
+                "use_templates": True,
+                "work_dir": str(tmp_path / "work"),
+            },
+            storage_client=client,
         )
-        miss_result = json.loads(out_miss_path.read_text())
-        miss_chain = miss_result["queries"]["test_q"]["chains"][0]
-        assert isinstance(miss_chain["main_msa_file_paths"], list), (
-            f"Expected list of file paths on cache miss, got {type(miss_chain['main_msa_file_paths'])}: "
-            f"{miss_chain['main_msa_file_paths']}"
-        )
-        assert all(os.path.isfile(p) for p in miss_chain["main_msa_file_paths"])
+        assert invoked == []
+        out2 = json.loads(client.store["data-bkt/runs/r2/out.json"].decode("utf-8"))
+        assert out2["queries"]["q1"]["chains"][0]["main_msa_file_paths"] == paths1
 
-        # Second run: cache hit
-        out_hit_path = tmp_path / "out_hit.json"
-        out_hit_artifact = self._make_artifact(path=str(out_hit_path), uri=str(out_hit_path))
-        msa_func(
-            query_json=query_artifact,
-            ref_databases=ref_db,
-            updated_query_json=out_hit_artifact,
-            use_templates=True,
-        )
-        hit_result = json.loads(out_hit_path.read_text())
-        hit_chain = hit_result["queries"]["test_q"]["chains"][0]
-        assert isinstance(hit_chain["main_msa_file_paths"], list), (
-            f"Expected list of file paths on cache hit, got {type(hit_chain['main_msa_file_paths'])}: "
-            f"{hit_chain['main_msa_file_paths']}"
-        )
-        assert all(os.path.isfile(p) for p in hit_chain["main_msa_file_paths"])
+    def test_template_alignment_added_when_protein_msa_already_cached(self, tmp_path, monkeypatch):
+        """When protein .sto hits exist in GCS without pdb_seqres.sto, only pdb_seqres jackhmmer runs."""
+        from batch_runner.msa_runner import run_msa_request
 
-    def test_cache_promotion_merges_template_alignment_when_cache_dir_exists(
-        self, tmp_path, monkeypatch
-    ):
-        """Finding 4.34: When seq_cache_dir already exists (e.g. from use_templates=False),
-        a subsequent run with use_templates=True must merge pdb_seqres.sto into seq_cache_dir
-        rather than deleting it when os.rename fails on non-empty directory.
-        """
-        import json
-        import subprocess
-
-        msa_func = self._get_msa_func()
-
-        nfs_mount = tmp_path / "nfs"
-        nfs_mount.mkdir()
+        db_mount = tmp_path / "db"
+        db_mount.mkdir()
         for db_name in ("uniref90.fasta", "mgnify.fasta", "pdb_seqres.fasta"):
-            (nfs_mount / db_name).write_text(">dummy\nACDEFGHIK\n")
+            (db_mount / db_name).write_text(">dummy\nACDEFGHIK\n")
 
-        ref_db = self._make_artifact(
-            path=str(nfs_mount),
-            uri=str(nfs_mount),
-            metadata={
-                "uniref90": "uniref90.fasta",
-                "mgnify": "mgnify.fasta",
-                "pdb_seqres": "pdb_seqres.fasta",
-            },
-        )
-
-        query_input = tmp_path / "query.json"
-        query_input.write_text(
-            json.dumps(
-                {
-                    "queries": {
-                        "test_q": {
-                            "chains": [
-                                {
-                                    "molecule_type": "protein",
-                                    "chain_ids": ["A"],
-                                    "sequence": "ACDEFGHIK",
-                                }
-                            ]
+        client = _InMemoryStorageClient()
+        query_payload = {
+            "queries": {
+                "q1": {
+                    "chains": [
+                        {
+                            "molecule_type": "protein",
+                            "chain_ids": ["A"],
+                            "sequence": "MKTAYIAKQRQISFVKSHFSRQ",
                         }
-                    }
+                    ]
                 }
-            )
+            }
+        }
+        invoked: list[list[str]] = []
+        monkeypatch.setattr(subprocess, "run", self._fake_hmmer_writer(invoked))
+        db_paths = {
+            "uniref90": "uniref90.fasta",
+            "mgnify": "mgnify.fasta",
+            "pdb_seqres": "pdb_seqres.fasta",
+        }
+
+        # Run 1 without templates -> warms uniref90 + mgnify only
+        client.store["data-bkt/runs/no_tpl/q.json"] = json.dumps(query_payload).encode("utf-8")
+        run_msa_request(
+            {
+                "model_format": "of3",
+                "query_gcs_uri": "gs://data-bkt/runs/no_tpl/q.json",
+                "output_query_gcs_uri": "gs://data-bkt/runs/no_tpl/out.json",
+                "response_gcs_uri": "gs://data-bkt/runs/no_tpl/resp.json",
+                "cache_bucket": "data-bkt",
+                "db_mount_path": str(db_mount),
+                "db_paths": db_paths,
+                "use_templates": False,
+                "work_dir": str(tmp_path / "work"),
+            },
+            storage_client=client,
         )
-        query_artifact = self._make_artifact(path=str(query_input), uri=str(query_input))
+        assert len(invoked) == 2
 
-        invoked_cmds = []
-
-        def _fake_run(cmd, check=True):
-            invoked_cmds.append(cmd)
-            out_idx = cmd.index("-A") + 1
-            with open(cmd[out_idx], "w") as f:
-                f.write("# STOCKHOLM 1.0\n//\n")
-
-        monkeypatch.setattr(subprocess, "run", _fake_run)
-
-        # First run: use_templates=False populates seq_cache_dir without pdb_seqres.sto
-        out_no_tpl_path = tmp_path / "out_no_tpl.json"
-        out_no_tpl_artifact = self._make_artifact(
-            path=str(out_no_tpl_path), uri=str(out_no_tpl_path)
+        # Run 2 with templates -> ONLY pdb_seqres runs
+        invoked.clear()
+        client.store["data-bkt/runs/with_tpl/q.json"] = json.dumps(query_payload).encode("utf-8")
+        run_msa_request(
+            {
+                "model_format": "of3",
+                "query_gcs_uri": "gs://data-bkt/runs/with_tpl/q.json",
+                "output_query_gcs_uri": "gs://data-bkt/runs/with_tpl/out.json",
+                "response_gcs_uri": "gs://data-bkt/runs/with_tpl/resp.json",
+                "cache_bucket": "data-bkt",
+                "db_mount_path": str(db_mount),
+                "db_paths": db_paths,
+                "use_templates": True,
+                "work_dir": str(tmp_path / "work"),
+            },
+            storage_client=client,
         )
-        msa_func(
-            query_json=query_artifact,
-            ref_databases=ref_db,
-            updated_query_json=out_no_tpl_artifact,
-            use_templates=False,
-        )
-        assert len(invoked_cmds) == 2
-
-        # Second run: use_templates=True gets a partial cache hit and runs only pdb_seqres
-        invoked_cmds.clear()
-        out_with_tpl_path = tmp_path / "out_with_tpl.json"
-        out_with_tpl_artifact = self._make_artifact(
-            path=str(out_with_tpl_path), uri=str(out_with_tpl_path)
-        )
-        msa_func(
-            query_json=query_artifact,
-            ref_databases=ref_db,
-            updated_query_json=out_with_tpl_artifact,
-            use_templates=True,
-        )
-        assert len(invoked_cmds) == 1
-        assert invoked_cmds[0][-1] == str(nfs_mount / "pdb_seqres.fasta")
-
-        tpl_result = json.loads(out_with_tpl_path.read_text())
-        tpl_chain = tpl_result["queries"]["test_q"]["chains"][0]
-        assert "template_alignment_file_path" in tpl_chain
-        assert os.path.isfile(tpl_chain["template_alignment_file_path"]), (
-            f"Template alignment file was destroyed during cache promotion: "
-            f"{tpl_chain['template_alignment_file_path']}"
+        assert len(invoked) == 1
+        assert invoked[0][-1].endswith("pdb_seqres.fasta")
+        out2 = json.loads(client.store["data-bkt/runs/with_tpl/out.json"].decode("utf-8"))
+        assert out2["queries"]["q1"]["chains"][0]["template_alignment_file_path"].endswith(
+            "/pdb_seqres.sto"
         )
 
     def test_rna_msa_executes_nhmmer_against_default_databases_yaml_paths(
         self, tmp_path, monkeypatch
     ):
-        """Verify RNA chains run nhmmer against rfam/rfam.fasta and rnacentral/rnacentral.fasta,
-        properly handle empty cache directories when DBs are absent, and hit cache on subsequent runs.
-        """
-        import hashlib
-        import importlib
-        import json
-        import subprocess
+        """RNA chains run nhmmer against rfam and rnacentral and populate GCS RNA cache."""
+        from batch_runner.msa_runner import run_msa_request
 
-        import foldrun_app.models.of3.pipeline.config as pipeline_config
+        db_mount = tmp_path / "db"
+        (db_mount / "rfam").mkdir(parents=True)
+        (db_mount / "rnacentral").mkdir(parents=True)
+        (db_mount / "rfam" / "rfam.fasta").write_text(">rfam1\nGGGCUAUUAGCUCAGUUGG\n")
+        (db_mount / "rnacentral" / "rnacentral.fasta").write_text(">rnac1\nGGGCUAUUAGCUCAGUUGG\n")
 
-        for var in ("OF3_RFAM_PATH", "RFAM_PATH", "OF3_RNACENTRAL_PATH", "RNACENTRAL_PATH"):
-            monkeypatch.delenv(var, raising=False)
-        importlib.reload(pipeline_config)
-
-        msa_func = self._get_msa_func()
-
-        nfs_mount = tmp_path / "nfs"
-        (nfs_mount / "rfam").mkdir(parents=True)
-        (nfs_mount / "rnacentral").mkdir(parents=True)
-        for db_name in ("uniref90.fasta", "mgnify.fasta", "pdb_seqres.fasta"):
-            (nfs_mount / db_name).write_text(">dummy\nACDEFGHIK\n")
-
-        ref_db = self._make_artifact(
-            path=str(nfs_mount),
-            uri=str(nfs_mount),
-            metadata={
-                "uniref90": "uniref90.fasta",
-                "mgnify": "mgnify.fasta",
-                "pdb_seqres": "pdb_seqres.fasta",
-                "rfam": pipeline_config.RFAM_PATH,
-                "rnacentral": pipeline_config.RNACENTRAL_PATH,
-            },
-        )
-
-        seq = "ACGUACGUACGU"
-        seq_hash = hashlib.sha256(seq.encode()).hexdigest()
-        cache_dir = nfs_mount / "of3_msas_cache" / f"rna_{seq_hash}"
-        cache_dir.mkdir(parents=True)
-
-        query_input = tmp_path / "rna_query.json"
-        query_input.write_text(
-            json.dumps(
-                {
-                    "queries": {
-                        "rna_q": {
-                            "chains": [
-                                {
-                                    "molecule_type": "rna",
-                                    "chain_ids": ["R"],
-                                    "sequence": seq,
-                                }
-                            ]
+        client = _InMemoryStorageClient()
+        query_payload = {
+            "queries": {
+                "rna_q": {
+                    "chains": [
+                        {
+                            "molecule_type": "rna",
+                            "chain_ids": ["R"],
+                            "sequence": "GGGCUAUUAGCUCAGUUGGUUAGAGCGCACCCCUGAUAAGGGUGAGGUCGCUGAUUCGAAUUCAGCAUAGCCCA",
                         }
-                    }
+                    ]
                 }
-            )
-        )
-        query_artifact = self._make_artifact(path=str(query_input), uri=str(query_input))
-
-        called_cmds = []
-
-        def _fake_run(cmd, check=True):
-            called_cmds.append(cmd)
-            out_idx = cmd.index("-A") + 1
-            with open(cmd[out_idx], "w") as f:
-                f.write("# STOCKHOLM 1.0\n//\n")
-
-        monkeypatch.setattr(subprocess, "run", _fake_run)
-
-        # Step 1: Pre-created empty cache dir while RNA FASTA files are absent -> no nhmmer calls
-        out_empty_path = tmp_path / "out_empty.json"
-        out_empty_artifact = self._make_artifact(path=str(out_empty_path), uri=str(out_empty_path))
-        msa_func(
-            query_json=query_artifact,
-            ref_databases=ref_db,
-            updated_query_json=out_empty_artifact,
-            use_templates=False,
-        )
-
-        assert len(called_cmds) == 0
-        assert out_empty_artifact.metadata["msa_chains"] == 0
-        assert list(cache_dir.iterdir()) == []
-        empty_res = json.loads(out_empty_path.read_text())
-        empty_rna_chain = empty_res["queries"]["rna_q"]["chains"][0]
-        assert "main_msa_file_paths" not in empty_rna_chain
-
-        # Step 2: Create rfam.fasta and rnacentral.fasta -> runs nhmmer and populates cache
-        (nfs_mount / "rfam" / "rfam.fasta").write_text(">rfam1\nACGUACGU\n")
-        (nfs_mount / "rnacentral" / "rnacentral.fasta").write_text(">rnac1\nACGUACGU\n")
-
-        out_rna_path = tmp_path / "out_rna.json"
-        out_rna_artifact = self._make_artifact(path=str(out_rna_path), uri=str(out_rna_path))
-
-        msa_func(
-            query_json=query_artifact,
-            ref_databases=ref_db,
-            updated_query_json=out_rna_artifact,
-            use_templates=False,
-        )
-
-        assert len(called_cmds) == 2
-        assert all(cmd[0] == "nhmmer" for cmd in called_cmds)
-        called_dbs = {cmd[-1] for cmd in called_cmds}
-        assert called_dbs == {
-            str(nfs_mount / "rfam" / "rfam.fasta"),
-            str(nfs_mount / "rnacentral" / "rnacentral.fasta"),
+            }
         }
-        assert out_rna_artifact.metadata["msa_chains"] == 1
+        client.store["data-bkt/runs/rna/q.json"] = json.dumps(query_payload).encode("utf-8")
+        invoked: list[list[str]] = []
+        monkeypatch.setattr(subprocess, "run", self._fake_hmmer_writer(invoked))
 
-        rna_result = json.loads(out_rna_path.read_text())
-        rna_chain = rna_result["queries"]["rna_q"]["chains"][0]
-        assert len(rna_chain["main_msa_file_paths"]) == 2
-        assert all(os.path.isfile(p) for p in rna_chain["main_msa_file_paths"])
-        assert any(p.endswith("rfam_hits.sto") for p in rna_chain["main_msa_file_paths"])
-        assert any(p.endswith("rnacentral_hits.sto") for p in rna_chain["main_msa_file_paths"])
-
-        # Step 3: Re-run to verify cache hit
-        out_hit_path = tmp_path / "out_hit.json"
-        out_hit_artifact = self._make_artifact(path=str(out_hit_path), uri=str(out_hit_path))
-        msa_func(
-            query_json=query_artifact,
-            ref_databases=ref_db,
-            updated_query_json=out_hit_artifact,
-            use_templates=False,
+        run_msa_request(
+            {
+                "model_format": "of3",
+                "query_gcs_uri": "gs://data-bkt/runs/rna/q.json",
+                "output_query_gcs_uri": "gs://data-bkt/runs/rna/out.json",
+                "response_gcs_uri": "gs://data-bkt/runs/rna/resp.json",
+                "cache_bucket": "data-bkt",
+                "db_mount_path": str(db_mount),
+                "db_paths": {
+                    "rfam": "rfam/rfam.fasta",
+                    "rnacentral": "rnacentral/rnacentral.fasta",
+                },
+                "use_templates": False,
+                "work_dir": str(tmp_path / "work"),
+            },
+            storage_client=client,
         )
-
-        assert len(called_cmds) == 2  # No new nhmmer calls
-        assert out_hit_artifact.metadata["msa_chains"] == 1
-        hit_result = json.loads(out_hit_path.read_text())
-        hit_chain = hit_result["queries"]["rna_q"]["chains"][0]
-        assert len(hit_chain["main_msa_file_paths"]) == 2
+        assert len(invoked) == 2
+        assert all(cmd[0] == "nhmmer" for cmd in invoked)
+        out = json.loads(client.store["data-bkt/runs/rna/out.json"].decode("utf-8"))
+        rna_paths = out["queries"]["rna_q"]["chains"][0]["main_msa_file_paths"]
+        assert len(rna_paths) == 2
+        assert any(p.endswith("/rfam_hits.sto") for p in rna_paths)
+        assert any(p.endswith("/rnacentral_hits.sto") for p in rna_paths)
 
     def test_rna_msa_empty_metadata_paths_do_not_execute_against_mount_root(
         self, tmp_path, monkeypatch
     ):
-        """Verify that passing empty string metadata for rfam/rnacentral does not target mount root."""
-        import json
-        import subprocess
+        """Empty rfam/rnacentral metadata entries skip nhmmer cleanly."""
+        from batch_runner.msa_runner import run_msa_request
 
-        msa_func = self._get_msa_func()
-
-        nfs_mount = tmp_path / "nfs"
-        nfs_mount.mkdir(parents=True)
-        for db_name in ("uniref90.fasta", "mgnify.fasta", "pdb_seqres.fasta"):
-            (nfs_mount / db_name).write_text(">dummy\nACDEFGHIK\n")
-
-        ref_db = self._make_artifact(
-            path=str(nfs_mount),
-            uri=str(nfs_mount),
-            metadata={
-                "uniref90": "uniref90.fasta",
-                "mgnify": "mgnify.fasta",
-                "pdb_seqres": "pdb_seqres.fasta",
-                "rfam": "",
-                "rnacentral": "",
-            },
-        )
-
-        query_input = tmp_path / "query_rna_empty.json"
-        query_input.write_text(
-            json.dumps(
-                {
-                    "queries": {
-                        "rna_q": {
-                            "chains": [
-                                {
-                                    "molecule_type": "rna",
-                                    "chain_ids": ["R"],
-                                    "sequence": "ACGUACGU",
-                                }
-                            ]
-                        }
+        db_mount = tmp_path / "db"
+        db_mount.mkdir()
+        client = _InMemoryStorageClient()
+        client.store["data-bkt/runs/rna_empty/q.json"] = json.dumps(
+            {
+                "queries": {
+                    "q1": {
+                        "chains": [
+                            {
+                                "molecule_type": "rna",
+                                "chain_ids": ["R"],
+                                "sequence": "GGGCUAUUAGCUCAGUUGG",
+                            }
+                        ]
                     }
                 }
-            )
+            }
+        ).encode("utf-8")
+        invoked: list[list[str]] = []
+        monkeypatch.setattr(subprocess, "run", self._fake_hmmer_writer(invoked))
+
+        run_msa_request(
+            {
+                "model_format": "of3",
+                "query_gcs_uri": "gs://data-bkt/runs/rna_empty/q.json",
+                "output_query_gcs_uri": "gs://data-bkt/runs/rna_empty/out.json",
+                "response_gcs_uri": "gs://data-bkt/runs/rna_empty/resp.json",
+                "cache_bucket": "data-bkt",
+                "db_mount_path": str(db_mount),
+                "db_paths": {"rfam": "", "rnacentral": ""},
+                "use_templates": False,
+                "work_dir": str(tmp_path / "work"),
+            },
+            storage_client=client,
         )
-        query_artifact = self._make_artifact(path=str(query_input), uri=str(query_input))
-        out_path = tmp_path / "out_rna_empty.json"
-        out_artifact = self._make_artifact(path=str(out_path), uri=str(out_path))
+        assert invoked == []
 
-        invoked_cmds = []
-
-        def _fake_run(cmd, check=True):
-            invoked_cmds.append(cmd)
-
-        monkeypatch.setattr(subprocess, "run", _fake_run)
-
-        msa_func(
-            query_json=query_artifact,
-            ref_databases=ref_db,
-            updated_query_json=out_artifact,
-            use_templates=False,
-        )
-
-        assert len(invoked_cmds) == 0
-        assert out_artifact.metadata["msa_chains"] == 0
-        res = json.loads(out_path.read_text())
-        chain = res["queries"]["rna_q"]["chains"][0]
-        assert "main_msa_file_paths" not in chain
-
-    def test_core_mode_missing_databases_writes_single_sequence_sto_and_upgrades_later(
+    def test_core_mode_missing_databases_writes_isolated_sto_and_upgrades_later(
         self, tmp_path, monkeypatch
     ):
-        """When uniref90/mgnify are absent on NFS (core mode), OF3 writes a single-sequence Stockholm MSA
-        and cleanly upgrades the cache entry if full databases are subsequently installed.
-        """
-        import hashlib
-        import json
-        import subprocess
+        """Core mode writes single-seq .sto outside shared cache; once DBs arrive, full MSA runs."""
+        from batch_runner.msa_runner import run_msa_request
 
-        msa_func = self._get_msa_func()
-
-        nfs_mount = tmp_path / "nfs"
-        nfs_mount.mkdir()
-        ref_db = self._make_artifact(
-            path=str(nfs_mount),
-            uri=str(nfs_mount),
-            metadata={
-                "uniref90": "uniref90.fasta",
-                "mgnify": "mgnify.fasta",
-                "pdb_seqres": "pdb_seqres.fasta",
-            },
-        )
-
-        seq = "ACDEFGHIKLMNPQ"
-        seq_hash = hashlib.sha256(seq.encode()).hexdigest()
-        query_input = tmp_path / "query_core.json"
-        query_input.write_text(
-            json.dumps(
-                {
-                    "queries": {
-                        "core_q": {
-                            "chains": [
-                                {
-                                    "molecule_type": "protein",
-                                    "chain_ids": ["A"],
-                                    "sequence": seq,
-                                }
-                            ]
+        db_mount = tmp_path / "db"
+        db_mount.mkdir()
+        client = _InMemoryStorageClient()
+        query_payload = {
+            "queries": {
+                "q1": {
+                    "chains": [
+                        {
+                            "molecule_type": "protein",
+                            "chain_ids": ["A"],
+                            "sequence": "ACDEFGHIKLMNPQRSTVWY",
                         }
+                    ]
+                }
+            }
+        }
+        invoked: list[list[str]] = []
+        monkeypatch.setattr(subprocess, "run", self._fake_hmmer_writer(invoked))
+        db_paths = {"uniref90": "uniref90.fasta", "mgnify": "mgnify.fasta"}
+
+        # Run 1: DBs missing -> isolated core_msas/, zero shared cache writes
+        client.store["data-bkt/runs/core/q.json"] = json.dumps(query_payload).encode("utf-8")
+        run_msa_request(
+            {
+                "model_format": "of3",
+                "query_gcs_uri": "gs://data-bkt/runs/core/q.json",
+                "output_query_gcs_uri": "gs://data-bkt/runs/core/out.json",
+                "response_gcs_uri": "gs://data-bkt/runs/core/resp.json",
+                "cache_bucket": "data-bkt",
+                "db_mount_path": str(db_mount),
+                "db_paths": db_paths,
+                "use_templates": False,
+                "work_dir": str(tmp_path / "work"),
+            },
+            storage_client=client,
+        )
+        assert invoked == []
+        assert not any(k.startswith("data-bkt/caches/") for k in client.store)
+        out_core = json.loads(client.store["data-bkt/runs/core/out.json"].decode("utf-8"))
+        assert "/core_msas/" in out_core["queries"]["q1"]["chains"][0]["main_msa_file_paths"][0]
+
+        # Run 2: DBs now present -> full jackhmmer runs and promotes to shared_msas_cache
+        (db_mount / "uniref90.fasta").write_text(">u\nACDEFGHIK\n")
+        (db_mount / "mgnify.fasta").write_text(">m\nACDEFGHIK\n")
+        client.store["data-bkt/runs/full/q.json"] = json.dumps(query_payload).encode("utf-8")
+        run_msa_request(
+            {
+                "model_format": "of3",
+                "query_gcs_uri": "gs://data-bkt/runs/full/q.json",
+                "output_query_gcs_uri": "gs://data-bkt/runs/full/out.json",
+                "response_gcs_uri": "gs://data-bkt/runs/full/resp.json",
+                "cache_bucket": "data-bkt",
+                "db_mount_path": str(db_mount),
+                "db_paths": db_paths,
+                "use_templates": False,
+                "work_dir": str(tmp_path / "work"),
+            },
+            storage_client=client,
+        )
+        assert len(invoked) == 2
+        assert any(k.startswith("data-bkt/caches/shared_msas_cache/") for k in client.store)
+
+    def test_preserves_custom_gcs_msa_and_template_paths_and_rejects_local(
+        self, tmp_path, monkeypatch
+    ):
+        """Authorized gs:// custom MSA/template paths are preserved; local paths raise ValueError."""
+        from batch_runner.msa_runner import run_msa_request
+
+        db_mount = tmp_path / "db"
+        db_mount.mkdir()
+        (db_mount / "pdb_seqres.fasta").write_text(">1abc_A\nACDEFGHIK\n")
+
+        client = _InMemoryStorageClient()
+        custom_msa = "gs://data-bkt/custom/my_msa.sto"
+        custom_tpl = "gs://data-bkt/custom/my_tpl.sto"
+        client.store["data-bkt/custom/my_msa.sto"] = b"# STOCKHOLM 1.0\nq ACDEFGHIK\n//\n"
+        client.store["data-bkt/custom/my_tpl.sto"] = b"# STOCKHOLM 1.0\n1abc_A/1-9 ACDEFGHIK\n//\n"
+        client.store["data-bkt/runs/custom/q.json"] = json.dumps(
+            {
+                "queries": {
+                    "q1": {
+                        "chains": [
+                            {
+                                "molecule_type": "protein",
+                                "chain_ids": ["A"],
+                                "sequence": "ACDEFGHIK",
+                                "main_msa_file_paths": [custom_msa],
+                                "template_alignment_file_path": custom_tpl,
+                            },
+                            {
+                                "molecule_type": "protein",
+                                "chain_ids": ["B"],
+                                "sequence": "MNPQRSTVW",
+                                "main_msa_file_paths": [custom_msa],
+                            },
+                        ]
                     }
                 }
-            )
-        )
-        query_artifact = self._make_artifact(path=str(query_input), uri=str(query_input))
-        out_core_path = tmp_path / "out_core.json"
-        out_core_artifact = self._make_artifact(path=str(out_core_path), uri=str(out_core_path))
+            }
+        ).encode("utf-8")
 
-        invoked_cmds = []
+        invoked: list[list[str]] = []
+        monkeypatch.setattr(subprocess, "run", self._fake_hmmer_writer(invoked))
 
-        def _fake_run(cmd, check=True):
-            invoked_cmds.append(cmd)
-            out_idx = cmd.index("-A") + 1
-            with open(cmd[out_idx], "w") as f:
-                f.write(f"# STOCKHOLM 1.0\nprotein_{seq_hash} {seq}\nhomolog_full {seq}\n//\n")
-
-        monkeypatch.setattr(subprocess, "run", _fake_run)
-
-        # 1. Core mode: no uniref90, mgnify, or pdb_seqres on NFS
-        msa_func(
-            query_json=query_artifact,
-            ref_databases=ref_db,
-            updated_query_json=out_core_artifact,
-            use_templates=True,
-        )
-
-        assert invoked_cmds == [], "jackhmmer must not run in core mode when DBs are missing"
-        core_result = json.loads(out_core_path.read_text())
-        core_chain = core_result["queries"]["core_q"]["chains"][0]
-        assert len(core_chain["main_msa_file_paths"]) == 1
-        sto_path = core_chain["main_msa_file_paths"][0]
-        assert sto_path.endswith("uniref90_hits.sto")
-        assert os.path.isfile(sto_path)
-        with open(sto_path) as f:
-            sto_text = f.read()
-        assert sto_text == f"# STOCKHOLM 1.0\nprotein_{seq_hash} {seq}\n//\n"
-        assert "template_alignment_file_path" not in core_chain
-        assert out_core_artifact.metadata["msa_chains"] == 1
-        assert out_core_artifact.metadata["template_chains"] == 0
-
-        # 1b. Repeat core-mode run for the same sequence hits cache cleanly without touching tmp
-        out_core_hit_path = tmp_path / "out_core_hit.json"
-        out_core_hit_artifact = self._make_artifact(
-            path=str(out_core_hit_path), uri=str(out_core_hit_path)
-        )
-        msa_func(
-            query_json=query_artifact,
-            ref_databases=ref_db,
-            updated_query_json=out_core_hit_artifact,
-            use_templates=True,
-        )
-        assert invoked_cmds == []
-        core_hit_result = json.loads(out_core_hit_path.read_text())
-        core_hit_chain = core_hit_result["queries"]["core_q"]["chains"][0]
-        assert core_hit_chain["main_msa_file_paths"] == [sto_path]
-        assert list((nfs_mount / "of3_msas_tmp").iterdir()) == []
-        assert list((nfs_mount / "shared_msas_cache").iterdir()) == []
-
-        # 2. Full databases later installed on NFS -> upgrades into shared_msas_cache with mgnify + templates
-        for db_name in ("uniref90.fasta", "mgnify.fasta", "pdb_seqres.fasta"):
-            (nfs_mount / db_name).write_text(f">dummy\n{seq}\n")
-
-        out_full_path = tmp_path / "out_full.json"
-        out_full_artifact = self._make_artifact(path=str(out_full_path), uri=str(out_full_path))
-        msa_func(
-            query_json=query_artifact,
-            ref_databases=ref_db,
-            updated_query_json=out_full_artifact,
-            use_templates=True,
-        )
-
-        assert len(invoked_cmds) == 3
-        full_result = json.loads(out_full_path.read_text())
-        full_chain = full_result["queries"]["core_q"]["chains"][0]
-        assert len(full_chain["main_msa_file_paths"]) == 2
-        assert "shared_msas_cache" in full_chain["main_msa_file_paths"][0]
-        with open(full_chain["main_msa_file_paths"][0]) as f:
-            assert "homolog_full" in f.read()
-        assert os.path.isfile(full_chain["template_alignment_file_path"])
-        # Ensure no leftover .tmp files in seq_cache_dir after atomic promotion
-        cache_files = os.listdir(os.path.dirname(full_chain["main_msa_file_paths"][0]))
-        assert not any(name.endswith(".tmp") for name in cache_files)
-
-    def test_preserves_custom_msa_and_template_paths(self, tmp_path, monkeypatch):
-        """Pre-populated main_msa_file_paths and template_alignment_file_path skip HMMER."""
-        import json
-        import subprocess
-
-        msa_func = self._get_msa_func()
-
-        nfs_mount = tmp_path / "nfs"
-        nfs_mount.mkdir()
-        for db_name in ("uniref90.fasta", "mgnify.fasta", "pdb_seqres.fasta"):
-            (nfs_mount / db_name).write_text(">dummy\nACDEFGHIK\n")
-
-        custom_msa = tmp_path / "custom_uniref90_hits.sto"
-        custom_msa.write_text("# STOCKHOLM 1.0\ncustom ACDEFGHIK\n//\n")
-        custom_tpl = tmp_path / "custom_templates.sto"
-        custom_tpl.write_text("# STOCKHOLM 1.0\ntpl ACDEFGHIK\n//\n")
-
-        ref_db = self._make_artifact(
-            path=str(nfs_mount),
-            uri=str(nfs_mount),
-            metadata={
-                "uniref90": "uniref90.fasta",
-                "mgnify": "mgnify.fasta",
-                "pdb_seqres": "pdb_seqres.fasta",
+        resp = run_msa_request(
+            {
+                "model_format": "of3",
+                "query_gcs_uri": "gs://data-bkt/runs/custom/q.json",
+                "output_query_gcs_uri": "gs://data-bkt/runs/custom/out.json",
+                "response_gcs_uri": "gs://data-bkt/runs/custom/resp.json",
+                "cache_bucket": "data-bkt",
+                "db_mount_path": str(db_mount),
+                "db_paths": {"pdb_seqres": "pdb_seqres.fasta"},
+                "use_templates": True,
+                "work_dir": str(tmp_path / "work"),
             },
+            storage_client=client,
         )
-
-        query_input = tmp_path / "query_custom.json"
-        query_input.write_text(
-            json.dumps(
-                {
-                    "queries": {
-                        "custom_q": {
-                            "chains": [
-                                {
-                                    "molecule_type": "protein",
-                                    "chain_ids": ["A"],
-                                    "sequence": "ACDEFGHIK",
-                                    "main_msa_file_paths": [str(custom_msa)],
-                                    "template_alignment_file_path": str(custom_tpl),
-                                },
-                                {
-                                    "molecule_type": "protein",
-                                    "chain_ids": ["B"],
-                                    "sequence": "MNPQRSTVW",
-                                    "main_msa_file_paths": [str(custom_msa)],
-                                },
-                            ]
-                        }
-                    }
-                }
-            )
-        )
-        query_artifact = self._make_artifact(path=str(query_input), uri=str(query_input))
-        out_path = tmp_path / "out_custom.json"
-        out_artifact = self._make_artifact(path=str(out_path), uri=str(out_path))
-
-        invoked_cmds = []
-
-        def _fake_run(cmd, check=True):
-            invoked_cmds.append(cmd)
-            out_idx = cmd.index("-A") + 1
-            with open(cmd[out_idx], "w") as f:
-                f.write("# STOCKHOLM 1.0\n//\n")
-
-        monkeypatch.setattr(subprocess, "run", _fake_run)
-
-        msa_func(
-            query_json=query_artifact,
-            ref_databases=ref_db,
-            updated_query_json=out_artifact,
-            use_templates=True,
-        )
-
-        # Chain A had both custom MSA and custom template -> 0 jackhmmer calls.
-        # Chain B had custom MSA only with use_templates=True -> only 1 jackhmmer call (for pdb_seqres).
-        assert len(invoked_cmds) == 1
-        assert invoked_cmds[0][-1] == str(nfs_mount / "pdb_seqres.fasta")
-
-        result = json.loads(out_path.read_text())
-        chain_a, chain_b = result["queries"]["custom_q"]["chains"]
-        assert chain_a["main_msa_file_paths"] == [str(custom_msa)]
-        assert chain_a["template_alignment_file_path"] == str(custom_tpl)
-        assert chain_b["main_msa_file_paths"] == [str(custom_msa)]
+        # Only chain B needed pdb_seqres template search
+        assert len(invoked) == 1
+        out = json.loads(client.store["data-bkt/runs/custom/out.json"].decode("utf-8"))
+        chain_a, chain_b = out["queries"]["q1"]["chains"]
+        assert chain_a["main_msa_file_paths"] == [custom_msa]
+        assert chain_a["template_alignment_file_path"] == custom_tpl
+        assert chain_b["main_msa_file_paths"] == [custom_msa]
         assert chain_b["template_alignment_file_path"].endswith("pdb_seqres.sto")
-        assert out_artifact.metadata["msa_chains"] == 2
-        assert out_artifact.metadata["template_chains"] == 2
+        assert resp["query_metadata"]["msa_chains"] == 2
+        assert resp["query_metadata"]["template_chains"] == 2
+
+        # Local path must fail closed
+        client.store["data-bkt/runs/local_bad/q.json"] = json.dumps(
+            {
+                "queries": {
+                    "q1": {
+                        "chains": [
+                            {
+                                "molecule_type": "protein",
+                                "chain_ids": ["A"],
+                                "sequence": "ACDEFGHIK",
+                                "main_msa_file_paths": ["/mnt/nfs/foldrun/custom_msas/local.sto"],
+                            }
+                        ]
+                    }
+                }
+            }
+        ).encode("utf-8")
+        with pytest.raises(ValueError, match=r"Local MSA path .* is not permitted"):
+            run_msa_request(
+                {
+                    "model_format": "of3",
+                    "query_gcs_uri": "gs://data-bkt/runs/local_bad/q.json",
+                    "output_query_gcs_uri": "gs://data-bkt/runs/local_bad/out.json",
+                    "response_gcs_uri": "gs://data-bkt/runs/local_bad/resp.json",
+                    "cache_bucket": "data-bkt",
+                    "db_mount_path": str(db_mount),
+                    "db_paths": {},
+                    "use_templates": False,
+                    "work_dir": str(tmp_path / "work"),
+                },
+                storage_client=client,
+            )
 
 
 class TestOF3SubmitPredictionToolCuEq:
@@ -992,9 +851,6 @@ class TestOF3SubmitPredictionToolCuEq:
 
     @staticmethod
     def _run_tool_with_mock_job(args: dict, env_overrides: dict | None = None):
-        import json
-        from unittest.mock import MagicMock, patch
-
         from foldrun_app.models.of3.tools.submit_prediction import OF3SubmitPredictionTool
 
         mock_job = MagicMock()
@@ -1024,6 +880,11 @@ class TestOF3SubmitPredictionToolCuEq:
             patch.dict(os.environ, env),
             patch.object(tool, "_upload_to_gcs"),
             patch.object(tool, "_get_filestore_info", return_value=("10.0.0.1", "test-net")),
+            patch.object(
+                tool,
+                "_prepare_batch_msa_template",
+                return_value="projects/test-project/global/instanceTemplates/tmpl-1",
+            ),
             patch.object(tool.storage_client, "bucket") as mock_bucket,
             patch(
                 "foldrun_app.models.of3.tools.submit_prediction.vertex_ai.PipelineJob",
@@ -1039,10 +900,12 @@ class TestOF3SubmitPredictionToolCuEq:
             return result, call_kwargs
 
     def test_default_enables_cueq(self):
-        """When use_cueq_triangle_kernels is omitted, it defaults to True."""
+        """When use_cueq_triangle_kernels is omitted, it defaults to True and uses params_gcs_path."""
         result, call_kwargs = self._run_tool_with_mock_job({})
         assert result["status"] == "submitted"
         assert call_kwargs["parameter_values"]["use_cueq_triangle_kernels"] is True
+        assert call_kwargs["parameter_values"]["params_gcs_path"].startswith("gs://")
+        assert "nfs_params_path" not in call_kwargs["parameter_values"]
         assert call_kwargs["labels"]["use_cueq"] == "true"
 
     def test_explicit_false_disables_cueq(self):

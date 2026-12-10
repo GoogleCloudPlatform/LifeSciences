@@ -31,6 +31,7 @@ def mock_env():
         "GCS_BUCKET_NAME": "test-bucket",
         "FILESTORE_ID": "test-nfs",
         "ALPHAFOLD_COMPONENTS_IMAGE": "af2-image:latest",
+        "BATCH_LAUNCHER_IMAGE": "us-central1-docker.pkg.dev/test-project/foldrun-repo/batch-launcher:latest",
         "BOLTZ2_COMPONENTS_IMAGE": "boltz2-image:stable",
         "NFS_SERVER": "10.1.0.2",
         "NFS_PATH": "/datasets",
@@ -44,6 +45,38 @@ def mock_env():
     }
     with patch.dict(os.environ, env, clear=False):
         yield
+
+
+def _assert_peering_free(
+    spec: dict,
+    raw_yaml: str,
+    forbidden_network: str = "projects/123/global/networks/test-net",
+) -> None:
+    """Recursively verify zero non-empty network and zero nfs_mounts in compiled KFP YAML."""
+    assert forbidden_network not in raw_yaml
+
+    def _walk(node, path="root"):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                child_path = f"{path}.{k}"
+                if k == "network":
+                    if isinstance(v, str):
+                        assert not v, f"Non-empty network string at {child_path}: {v!r}"
+                    elif isinstance(v, dict):
+                        assert not v.get("defaultValue"), (
+                            f"Non-empty network defaultValue at {child_path}: {v!r}"
+                        )
+                        assert not v.get("constant"), (
+                            f"Non-empty network constant at {child_path}: {v!r}"
+                        )
+                elif k in ("nfs_mounts", "nfsMounts"):
+                    assert not v, f"Non-empty {k} at {child_path}: {v!r}"
+                _walk(v, child_path)
+        elif isinstance(node, list):
+            for idx, item in enumerate(node):
+                _walk(item, f"{path}[{idx}]")
+
+    _walk(spec)
 
 
 class TestConfigModuleIsolation:
@@ -191,74 +224,112 @@ class TestBOLTZ2PipelineCompilation:
         assert "relax" not in pipeline_spec.lower()
         os.remove(output_path)
 
-    def test_gpu_components_disable_runtime_kfp_install(self):
-        """MSA and predict components set install_kfp_package=False for air-gapped Shared VPC support."""
-        for key in list(sys.modules.keys()):
-            if key == "config":
-                del sys.modules[key]
+    def test_gpu_components_disable_runtime_kfp_install(self, tmp_path):
+        """MSA and predict components set install_kfp_package=False in both peering-free and legacy modes."""
+        from kfp import compiler
 
         from foldrun_app.models.boltz2.utils.pipeline_utils import load_vertex_pipeline
 
-        pipeline = load_vertex_pipeline(enable_flex_start=False)
-
-        output_path = os.path.join(tempfile.gettempdir(), "boltz2_test_pipeline_airgap.yaml")
-        from kfp import compiler
-
-        compiler.Compiler().compile(
-            pipeline_func=pipeline,
-            package_path=output_path,
+        # 1. Default peering-free mode with air-gapped BATCH_LAUNCHER_IMAGE
+        with patch.dict(os.environ, {"BATCH_LAUNCHER_IMAGE": "launcher:airgap"}, clear=False):
+            for key in list(sys.modules.keys()):
+                if key == "config":
+                    del sys.modules[key]
+            pipeline_default = load_vertex_pipeline(enable_flex_start=False)
+            out_default = tmp_path / "boltz2_airgap_default.yaml"
+            compiler.Compiler().compile(
+                pipeline_func=pipeline_default, package_path=str(out_default)
+            )
+        spec_default = yaml.safe_load(out_default.read_text(encoding="utf-8"))
+        execs_default = spec_default["deploymentSpec"]["executors"]
+        for exec_name in ("exec-batch-msa-launcher", "exec-configure-seeds"):
+            assert exec_name in execs_default
+            c = execs_default[exec_name]["container"]
+            assert c["image"] == "launcher:airgap"
+            assert "pip install" not in " ".join(c.get("command", []) + c.get("args", []))
+        assert "exec-predict-boltz2" in execs_default
+        assert "pip install" not in " ".join(
+            execs_default["exec-predict-boltz2"]["container"]["command"]
         )
+        pred_wps = spec_default["components"]["comp-predict-boltz2"]["inputDefinitions"][
+            "parameters"
+        ]["worker_pool_specs"]["defaultValue"]
+        assert pred_wps[0]["container_spec"]["image_uri"] == "boltz2-image:stable"
+        assert "pip install" not in " ".join(pred_wps[0]["container_spec"]["command"])
 
-        with open(output_path) as f:
-            pipeline_yaml = yaml.safe_load(f)
-
-        os.remove(output_path)
-        executors = pipeline_yaml.get("deploymentSpec", {}).get("executors", {})
-        components = pipeline_yaml.get("components", {})
-        for exec_name, comp_name in (
-            ("exec-msa-pipeline", "comp-msa-pipeline"),
-            ("exec-predict-boltz2", "comp-predict-boltz2"),
-        ):
-            assert exec_name in executors, f"Missing executor {exec_name} in {list(executors)}"
-            cmd_joined = " ".join(executors[exec_name]["container"]["command"])
-            assert "pip install" not in cmd_joined, (
-                f"{exec_name} still runs runtime pip install: {cmd_joined}"
-            )
-            wps = components[comp_name]["inputDefinitions"]["parameters"]["worker_pool_specs"][
-                "defaultValue"
-            ]
-            inner_spec = wps[0]["container_spec"]
-            assert inner_spec["image_uri"] == "boltz2-image:stable"
-            assert "pip install" not in " ".join(inner_spec["command"]), (
-                f"{comp_name} inner container still runs runtime pip install"
-            )
-
-    def test_compiled_pipeline_sets_explicit_network_on_nfs_tasks(self, tmp_path):
-        """Both Boltz-2 MSA and predict CustomTrainingJobOps embed the VPC peering network URI."""
-        for key in list(sys.modules.keys()):
-            if key == "config":
-                del sys.modules[key]
-
+    def test_compiled_pipeline_is_peering_free(self, tmp_path):
+        """Compiled Boltz-2 YAML has zero network/nfs_mounts and uses cache_gcs_path."""
         from kfp import compiler
 
         from foldrun_app.models.boltz2.utils.pipeline_utils import load_vertex_pipeline
 
-        pipeline = load_vertex_pipeline(enable_flex_start=False)
-        out = tmp_path / "boltz2_net.yaml"
-        compiler.Compiler().compile(pipeline_func=pipeline, package_path=str(out))
-        spec = yaml.safe_load(out.read_text(encoding="utf-8"))
+        for key in list(sys.modules.keys()):
+            if key == "config":
+                del sys.modules[key]
+        pipeline_default = load_vertex_pipeline(enable_flex_start=False)
+        out_default = tmp_path / "boltz2_peering_free.yaml"
+        compiler.Compiler().compile(pipeline_func=pipeline_default, package_path=str(out_default))
+        raw_default = out_default.read_text(encoding="utf-8")
+        spec_default = yaml.safe_load(raw_default)
+        _assert_peering_free(spec_default, raw_default)
 
-        components = spec["components"]
-        custom_job_comps = [
+        custom_job_default = [
             name
-            for name, comp in components.items()
+            for name, comp in spec_default["components"].items()
             if "worker_pool_specs" in comp.get("inputDefinitions", {}).get("parameters", {})
         ]
-        assert sorted(custom_job_comps) == ["comp-msa-pipeline", "comp-predict-boltz2"]
-        for comp_name in custom_job_comps:
-            params = components[comp_name]["inputDefinitions"]["parameters"]
-            assert params["network"]["defaultValue"] == "projects/123/global/networks/test-net"
-            assert params["worker_pool_specs"]["defaultValue"][0]["nfs_mounts"]
+        assert custom_job_default == ["comp-predict-boltz2"]
+        assert "batch-msa-launcher" in spec_default["root"]["dag"]["tasks"]
+        assert "cache_gcs_path" in raw_default
+        assert "nfs_cache_path" not in raw_default
+
+    def test_whitespace_env_vars_compile_cleanly_with_defaults(self, tmp_path):
+        """Whitespace-only storage/NFS env vars fall back to defaults instead of crashing on import."""
+        from kfp import compiler
+
+        from foldrun_app.models.boltz2.utils.pipeline_utils import load_vertex_pipeline
+
+        ws_env = {
+            "STORAGE_BACKEND": "\t",
+            "GCP_ZONE": "  ",
+            "NFS_MOUNT_OPTIONS": "   ",
+            "NFS_READ_AHEAD_KB": "   ",
+        }
+        with patch.dict(os.environ, ws_env, clear=False):
+            for key in list(sys.modules.keys()):
+                if key == "config":
+                    del sys.modules[key]
+            pipeline = load_vertex_pipeline(enable_flex_start=False)
+            out_path = tmp_path / "boltz2_ws.yaml"
+            compiler.Compiler().compile(pipeline_func=pipeline, package_path=str(out_path))
+        raw = out_path.read_text(encoding="utf-8")
+        spec = yaml.safe_load(raw)
+        _assert_peering_free(spec, raw)
+
+    def test_boltz2_submit_rejects_unauthorized_embedded_gcs_msa(self):
+        """BOLTZ2SubmitPredictionTool rejects unauthorized gs:// protein.msa URIs before pipeline submission."""
+        from foldrun_app.models.boltz2.config import BOLTZ2Config
+        from foldrun_app.models.boltz2.tools.submit_prediction import BOLTZ2SubmitPredictionTool
+
+        cfg = BOLTZ2Config()
+        tool = BOLTZ2SubmitPredictionTool({"name": "boltz2_submit_prediction"}, cfg)
+        bad_yaml = yaml.safe_dump(
+            {
+                "version": 1,
+                "sequences": [
+                    {
+                        "protein": {
+                            "id": "A",
+                            "sequence": "MQIFVKTLTG",
+                            "msa": "gs://unauthorized-external-bucket/secret.a3m",
+                        }
+                    }
+                ],
+            },
+            sort_keys=False,
+        )
+        with pytest.raises(ValueError, match="authorized"):
+            tool.run({"input": bad_yaml, "job_name": "bad_b2"})
 
 
 class TestBOLTZ2PredictComponentArgs:
@@ -317,7 +388,7 @@ class TestBOLTZ2PredictComponentArgs:
         """Predict copies query YAML to a local patched_query.yaml for deterministic stem naming."""
         source = self._read_predict_source()
         assert "patched_query.yaml" in source
-        assert "shutil.copy2" in source
+        assert "shutil.copyfile" in source
 
     def test_no_yaml_seeds_patching(self):
         """Seeds are passed via --seed CLI flag, NOT by patching a 'seeds' field in the YAML."""

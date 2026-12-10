@@ -31,6 +31,7 @@ def mock_env():
         "GCS_BUCKET_NAME": "test-bucket",
         "FILESTORE_ID": "test-nfs",
         "ALPHAFOLD_COMPONENTS_IMAGE": "af2-image:latest",
+        "BATCH_LAUNCHER_IMAGE": "us-central1-docker.pkg.dev/test-project/foldrun-repo/batch-launcher:latest",
         "BOLTZ2_COMPONENTS_IMAGE": "boltz2-image:stable",
         "OPENFOLD3_COMPONENTS_IMAGE": "of3-image:latest",
         "NFS_SERVER": "10.1.0.2",
@@ -58,6 +59,38 @@ def _clear_config_cache():
     for key in list(sys.modules.keys()):
         if key == "config" or "pipeline.pipelines" in key:
             del sys.modules[key]
+
+
+def _assert_peering_free(
+    spec: dict,
+    raw_yaml: str,
+    forbidden_network: str = "projects/123/global/networks/test-net",
+) -> None:
+    """Recursively verify zero non-empty network and zero nfs_mounts in compiled KFP YAML."""
+    assert forbidden_network not in raw_yaml
+
+    def _walk(node, path="root"):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                child_path = f"{path}.{k}"
+                if k == "network":
+                    if isinstance(v, str):
+                        assert not v, f"Non-empty network string at {child_path}: {v!r}"
+                    elif isinstance(v, dict):
+                        assert not v.get("defaultValue"), (
+                            f"Non-empty network defaultValue at {child_path}: {v!r}"
+                        )
+                        assert not v.get("constant"), (
+                            f"Non-empty network constant at {child_path}: {v!r}"
+                        )
+                elif k in ("nfs_mounts", "nfsMounts"):
+                    assert not v, f"Non-empty {k} at {child_path}: {v!r}"
+                _walk(v, child_path)
+        elif isinstance(node, list):
+            for idx, item in enumerate(node):
+                _walk(item, f"{path}[{idx}]")
+
+    _walk(spec)
 
 
 class TestAF2PipelineCompilation:
@@ -162,88 +195,128 @@ class TestAF2PipelineCompilation:
         assert "model_preset" in content
         os.remove(out)
 
-    def test_compiled_pipeline_sets_hyperdisk_for_gen4_msa_and_pd_ssd_for_a2_gpu(self):
-        """Gen 4 n4-standard-8 MSA uses hyperdisk-balanced while Gen 2 a2-highgpu-1g uses pd-ssd."""
-        _clear_config_cache()
+    def test_compiled_pipeline_sets_pd_ssd_for_a2_gpu_and_is_peering_free(self, tmp_path):
+        """Compiled AF2 peering-free YAML uses pd-ssd for A2 predict and zero network/nfs_mounts."""
         from kfp import compiler
 
         from foldrun_app.models.af2.utils.pipeline_utils import load_vertex_pipeline
 
+        _clear_config_cache()
         pipeline = load_vertex_pipeline(enable_flex_start=False, msa_method="jackhmmer")
-        out = os.path.join(tempfile.gettempdir(), "af2_check_boot_disk.yaml")
-        compiler.Compiler().compile(pipeline_func=pipeline, package_path=out)
-
-        with open(out) as f:
-            content = f.read()
-        assert "hyperdisk-balanced" in content
-        assert "pd-ssd" in content
-        os.remove(out)
+        out_default = tmp_path / "af2_default_boot_disk.yaml"
+        compiler.Compiler().compile(pipeline_func=pipeline, package_path=str(out_default))
+        default_raw = out_default.read_text(encoding="utf-8")
+        default_spec = yaml.safe_load(default_raw)
+        assert "pd-ssd" in default_raw
+        _assert_peering_free(default_spec, default_raw)
 
     def test_compiled_pipeline_decouples_configure_fuses_relax_and_skips_pip_install(
         self, tmp_path
     ):
         """Compiled AF2 DAG runs configure-run in parallel, fuses relax into predict, and bakes kfp."""
-        _clear_config_cache()
         from kfp import compiler
 
         from foldrun_app.models.af2.utils.pipeline_utils import load_vertex_pipeline
 
+        _clear_config_cache()
         pipeline = load_vertex_pipeline(enable_flex_start=True, msa_method="jackhmmer")
-        out = tmp_path / "af2_optimized_dag.yaml"
+        out = tmp_path / "af2_optimized_dag_default.yaml"
         compiler.Compiler().compile(pipeline_func=pipeline, package_path=str(out))
-        spec = yaml.safe_load(out.read_text(encoding="utf-8"))
+        raw = out.read_text(encoding="utf-8")
+        spec = yaml.safe_load(raw)
+        _assert_peering_free(spec, raw)
 
-        # 1. configure-run uses lightweight python:3.13-slim with no google-cloud-storage install
         cfg_container = spec["deploymentSpec"]["executors"]["exec-configure-run"]["container"]
-        assert cfg_container["image"] == "python:3.13-slim"
+        assert (
+            cfg_container["image"]
+            == "us-central1-docker.pkg.dev/test-project/foldrun-repo/batch-launcher:latest"
+        )
         cfg_cmd = " ".join(cfg_container.get("command", []) + cfg_container.get("args", []))
         assert "google-cloud-storage" not in cfg_cmd
+        assert "pip install" not in cfg_cmd
 
-        # 2. data-pipeline does NOT depend on configure-run (runs in parallel from Input FASTA importer)
         root_tasks = spec["root"]["dag"]["tasks"]
-        dp_task = root_tasks["data-pipeline"]
+        dp_task = root_tasks["batch-data-pipeline"]
         assert "configure-run" not in dp_task.get("dependentTasks", [])
-        dp_inputs = dp_task.get("inputs", {})
-        seq_producer = dp_inputs["artifacts"]["sequence"]["taskOutputArtifact"]["producerTask"]
+        seq_producer = dp_task["inputs"]["artifacts"]["sequence"]["taskOutputArtifact"][
+            "producerTask"
+        ]
         assert seq_producer != "configure-run"
 
-        # 3. data-pipeline and predict skip runtime `pip install kfp` (baked into image)
-        for comp_name in ("comp-data-pipeline", "comp-predict"):
-            wps = spec["components"][comp_name]["inputDefinitions"]["parameters"][
-                "worker_pool_specs"
-            ]["defaultValue"]
-            inner_cmd = " ".join(wps[0]["container_spec"]["command"])
-            assert "pip install" not in inner_cmd, f"Unexpected runtime pip install in {comp_name}"
-
-        # 4. No separate relax executor; predict emits relaxed_protein inline
+        predict_wps = spec["components"]["comp-predict"]["inputDefinitions"]["parameters"][
+            "worker_pool_specs"
+        ]["defaultValue"]
+        assert "pip install" not in " ".join(predict_wps[0]["container_spec"]["command"])
         assert "exec-relax" not in spec["deploymentSpec"]["executors"]
         predict_outputs = spec["components"]["comp-predict"]["outputDefinitions"]["artifacts"]
         assert {"raw_prediction", "unrelaxed_protein", "relaxed_protein"}.issubset(
             predict_outputs.keys()
         )
 
+        # Air-gapped BATCH_LAUNCHER_IMAGE skips runtime pip install on configure-run and batch-data-pipeline
+        with patch.dict(os.environ, {"BATCH_LAUNCHER_IMAGE": "launcher:airgap"}, clear=False):
+            _clear_config_cache()
+            airgap_pipe = load_vertex_pipeline(enable_flex_start=True, msa_method="jackhmmer")
+            out_airgap = tmp_path / "af2_airgap.yaml"
+            compiler.Compiler().compile(pipeline_func=airgap_pipe, package_path=str(out_airgap))
+            airgap_spec = yaml.safe_load(out_airgap.read_text(encoding="utf-8"))
+        for exec_name in ("exec-configure-run", "exec-batch-data-pipeline"):
+            c = airgap_spec["deploymentSpec"]["executors"][exec_name]["container"]
+            assert c["image"] == "launcher:airgap"
+            assert "pip install" not in " ".join(c.get("command", []) + c.get("args", []))
+
     @pytest.mark.parametrize("msa_method", ["jackhmmer", "mmseqs2"])
-    def test_compiled_pipeline_sets_network_only_on_nfs_tasks(self, tmp_path, msa_method):
-        """Data pipeline embeds explicit VPC peering network and NFS mounts; predict does not."""
-        _clear_config_cache()
+    def test_compiled_pipeline_is_peering_free(self, tmp_path, msa_method):
+        """Compiled AF2 YAML has zero network/nfs_mounts for both jackhmmer and mmseqs2."""
         from kfp import compiler
 
         from foldrun_app.models.af2.utils.pipeline_utils import load_vertex_pipeline
 
-        pipeline = load_vertex_pipeline(enable_flex_start=False, msa_method=msa_method)
-        out = tmp_path / f"af2_net_{msa_method}.yaml"
-        compiler.Compiler().compile(pipeline_func=pipeline, package_path=str(out))
-        spec = yaml.safe_load(out.read_text(encoding="utf-8"))
+        _clear_config_cache()
+        pipeline = load_vertex_pipeline(enable_flex_start=True, msa_method=msa_method)
+        out_default = tmp_path / f"af2_peering_free_{msa_method}.yaml"
+        compiler.Compiler().compile(pipeline_func=pipeline, package_path=str(out_default))
+        raw_default = out_default.read_text(encoding="utf-8")
+        spec_default = yaml.safe_load(raw_default)
+        _assert_peering_free(spec_default, raw_default)
 
-        dp_params = spec["components"]["comp-data-pipeline"]["inputDefinitions"]["parameters"]
-        assert dp_params["network"]["defaultValue"] == "projects/123/global/networks/test-net"
-        dp_wps = dp_params["worker_pool_specs"]["defaultValue"]
-        assert dp_wps[0]["nfs_mounts"]
+        dp_inputs = spec_default["root"]["dag"]["tasks"]["batch-data-pipeline"]["inputs"][
+            "parameters"
+        ]
+        assert dp_inputs["is_gpu"]["runtimeValue"]["constant"] is (msa_method == "mmseqs2")
+        assert dp_inputs["enable_flex_start"]["runtimeValue"]["constant"] is (
+            msa_method == "mmseqs2"
+        )
 
-        predict_params = spec["components"]["comp-predict"]["inputDefinitions"]["parameters"]
-        assert not predict_params.get("network", {}).get("defaultValue")
-        predict_wps = predict_params["worker_pool_specs"]["defaultValue"]
-        assert not predict_wps[0].get("nfs_mounts")
+    def test_empty_string_env_vars_fall_back_to_peering_free_defaults(self, tmp_path):
+        """Empty-string env overrides fall back safely to peering-free defaults (no ValueError)."""
+        from kfp import compiler
+
+        from foldrun_app.models.af2.utils.pipeline_utils import load_vertex_pipeline
+
+        with patch.dict(
+            os.environ,
+            {
+                "NFS_READ_AHEAD_KB": "",
+                "STORAGE_BACKEND": "",
+                "GCP_ZONE": "",
+            },
+            clear=False,
+        ):
+            _clear_config_cache()
+            pipeline = load_vertex_pipeline(enable_flex_start=False, msa_method="jackhmmer")
+            from foldrun_app.models.af2.pipeline import config as af2_config
+
+            assert af2_config.NFS_READ_AHEAD_KB == 15360
+            assert af2_config.STORAGE_BACKEND == "nfs"
+            assert af2_config.GCP_ZONE == "us-central1-a"
+
+            out = tmp_path / "af2_empty_env.yaml"
+            compiler.Compiler().compile(pipeline_func=pipeline, package_path=str(out))
+
+        raw = out.read_text(encoding="utf-8")
+        spec = yaml.safe_load(raw)
+        _assert_peering_free(spec, raw)
 
 
 class TestAF2ConfigModuleIsolation:

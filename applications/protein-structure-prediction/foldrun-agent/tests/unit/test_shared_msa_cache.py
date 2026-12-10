@@ -12,67 +12,54 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Cross-model contract tests for shared protein MSA caching and parallel HMMER."""
+"""Cross-model contract tests for GCS shared protein MSA caching and parallel HMMER."""
+
+from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import subprocess
 import sys
 import threading
 import types
+from pathlib import Path
+from unittest import mock
 
 import pytest
 import yaml
 
+from batch_runner.af2_runner import run_af2_request
+from batch_runner.gcs_cache import protein_msa_cache_uri
+from batch_runner.msa_runner import run_msa_request
+from tests.unit.helpers.fake_gcp import InMemoryGCSClient as _FakeGCSClient
 
-def _make_artifact(path: str, uri: str, metadata: dict | None = None):
-    return types.SimpleNamespace(path=path, uri=uri, metadata=metadata or {})
-
-
-def _load_msa_funcs(monkeypatch):
-    """Import all three KFP MSA lightweight component Python functions safely."""
-    from foldrun_app.models.boltz2.pipeline import config as boltz2_config
-    from foldrun_app.models.esmfold2.pipeline import config as esmfold2_config
-    from foldrun_app.models.of3.pipeline import config as of3_config
-
-    monkeypatch.setitem(sys.modules, "config", of3_config)
-    from foldrun_app.models.of3.pipeline.components.msa_pipeline import msa_pipeline_of3
-
-    monkeypatch.setitem(sys.modules, "config", boltz2_config)
-    from foldrun_app.models.boltz2.pipeline.components.msa_pipeline import msa_pipeline_boltz2
-
-    monkeypatch.setitem(sys.modules, "config", esmfold2_config)
-    from foldrun_app.models.esmfold2.pipeline.components.msa_pipeline import msa_pipeline_esmfold2
-
-    return (
-        msa_pipeline_of3.python_func,
-        msa_pipeline_boltz2.python_func,
-        msa_pipeline_esmfold2.python_func,
-    )
+_REAL_OPEN = open
+_TEST_BUCKET = "test-foldrun-bucket"
 
 
-def _setup_nfs(tmp_path, include_dbs: bool = True, include_rna_dbs: bool = False):
-    nfs_mount = tmp_path / "nfs"
-    nfs_mount.mkdir(parents=True, exist_ok=True)
+def _setup_db_mount(
+    tmp_path: Path, include_dbs: bool = True, include_rna_dbs: bool = False
+) -> tuple[Path, dict[str, str], Path]:
+    db_mount = tmp_path / "db_mount"
+    db_mount.mkdir(parents=True, exist_ok=True)
+    work_dir = tmp_path / "batch_work"
+    work_dir.mkdir(parents=True, exist_ok=True)
     if include_dbs:
         for db_name in ("uniref90.fasta", "mgnify.fasta", "pdb_seqres.fasta"):
-            (nfs_mount / db_name).write_text(">dummy\nACDEFGHIK\n")
+            (db_mount / db_name).write_text(">dummy\nACDEFGHIK\n")
     if include_rna_dbs:
         for db_name in ("rfam.fasta", "rnacentral.fasta"):
-            (nfs_mount / db_name).write_text(">dummy_rna\nACGUACGU\n")
-    ref_db = _make_artifact(
-        path=str(nfs_mount),
-        uri=str(nfs_mount),
-        metadata={
-            "uniref90": "uniref90.fasta",
-            "mgnify": "mgnify.fasta",
-            "pdb_seqres": "pdb_seqres.fasta",
-            "rfam": "rfam.fasta" if include_rna_dbs else "",
-            "rnacentral": "rnacentral.fasta" if include_rna_dbs else "",
-        },
-    )
-    return nfs_mount, ref_db
+            (db_mount / db_name).write_text(">dummy_rna\nACGUACGU\n")
+    db_paths = {
+        "uniref90": "uniref90.fasta",
+        "mgnify": "mgnify.fasta",
+        "pdb_seqres": "pdb_seqres.fasta",
+        "rfam": "rfam.fasta" if include_rna_dbs else "",
+        "rnacentral": "rnacentral.fasta" if include_rna_dbs else "",
+    }
+    return db_mount, db_paths, work_dir
 
 
 def _write_sto_for_cmd(cmd: list[str], seq: str) -> None:
@@ -114,76 +101,120 @@ def _write_sto_for_cmd(cmd: list[str], seq: str) -> None:
         )
     else:
         content = f"# STOCKHOLM 1.0\nprotein_{seq_hash} {s}\ntpl_hit {s}\n//\n"
-    with open(out_path, "w") as f:
+    with _REAL_OPEN(out_path, "w") as f:
         f.write(content)
 
 
-def _run_of3(msa_of3, tmp_path, ref_db, seq: str, tag: str, use_templates: bool = True):
-    in_path = tmp_path / f"of3_in_{tag}.json"
-    out_path = tmp_path / f"of3_out_{tag}.json"
-    in_path.write_text(
-        json.dumps(
-            {
-                "queries": {
-                    f"q_{tag}": {
-                        "chains": [
-                            {"molecule_type": "protein", "chain_ids": ["A"], "sequence": seq}
-                        ]
-                    }
-                }
-            }
-        )
+def _run_of3(
+    gcs: _FakeGCSClient,
+    db_mount: Path,
+    db_paths: dict[str, str],
+    work_dir: Path,
+    seq: str | None,
+    tag: str,
+    use_templates: bool = True,
+    extra_chain_fields: dict | None = None,
+) -> tuple[dict, dict]:
+    chain = {"molecule_type": "protein", "chain_ids": ["A"], "sequence": seq}
+    if extra_chain_fields:
+        chain.update(extra_chain_fields)
+    in_uri = f"gs://{_TEST_BUCKET}/runs/of3_{tag}/input_query.json"
+    out_uri = f"gs://{_TEST_BUCKET}/runs/of3_{tag}/updated_query.json"
+    resp_uri = f"gs://{_TEST_BUCKET}/runs/of3_{tag}/response.json"
+    gcs.put_text(in_uri, json.dumps({"queries": {f"q_{tag}": {"chains": [chain]}}}))
+    resp = run_msa_request(
+        {
+            "model_format": "of3",
+            "query_gcs_uri": in_uri,
+            "output_query_gcs_uri": out_uri,
+            "response_gcs_uri": resp_uri,
+            "cache_bucket": _TEST_BUCKET,
+            "db_mount_path": str(db_mount),
+            "db_paths": db_paths,
+            "use_templates": use_templates,
+            "work_dir": str(work_dir),
+        },
+        storage_client=gcs,
     )
-    out_art = _make_artifact(path=str(out_path), uri=str(out_path))
-    msa_of3(
-        query_json=_make_artifact(path=str(in_path), uri=str(in_path)),
-        ref_databases=ref_db,
-        updated_query_json=out_art,
-        model_format="of3",
-        use_templates=use_templates,
-    )
-    return json.loads(out_path.read_text())["queries"][f"q_{tag}"]["chains"][0], out_art
+    updated = json.loads(gcs.get_text(out_uri))
+    return updated["queries"][f"q_{tag}"]["chains"][0], resp
 
 
-def _run_boltz2(msa_boltz2, tmp_path, ref_db, seq: str, tag: str):
-    in_path = tmp_path / f"boltz2_in_{tag}.yaml"
-    out_path = tmp_path / f"boltz2_out_{tag}.yaml"
-    in_path.write_text(
-        yaml.dump({"version": 1, "sequences": [{"protein": {"id": "A", "sequence": seq}}]})
+def _run_boltz2(
+    gcs: _FakeGCSClient,
+    db_mount: Path,
+    db_paths: dict[str, str],
+    work_dir: Path,
+    seq: str | None,
+    tag: str,
+    extra_protein_fields: dict | None = None,
+) -> tuple[dict, dict]:
+    protein: dict = {"id": "A", "sequence": seq}
+    if extra_protein_fields:
+        protein.update(extra_protein_fields)
+    in_uri = f"gs://{_TEST_BUCKET}/runs/boltz2_{tag}/input_query.yaml"
+    out_uri = f"gs://{_TEST_BUCKET}/runs/boltz2_{tag}/updated_query.yaml"
+    resp_uri = f"gs://{_TEST_BUCKET}/runs/boltz2_{tag}/response.json"
+    gcs.put_text(in_uri, yaml.safe_dump({"version": 1, "sequences": [{"protein": protein}]}))
+    resp = run_msa_request(
+        {
+            "model_format": "boltz2",
+            "query_gcs_uri": in_uri,
+            "output_query_gcs_uri": out_uri,
+            "response_gcs_uri": resp_uri,
+            "cache_bucket": _TEST_BUCKET,
+            "db_mount_path": str(db_mount),
+            "db_paths": db_paths,
+            "use_templates": False,
+            "work_dir": str(work_dir),
+        },
+        storage_client=gcs,
     )
-    out_art = _make_artifact(path=str(out_path), uri=str(out_path))
-    msa_boltz2(
-        query_json=_make_artifact(path=str(in_path), uri=str(in_path)),
-        ref_databases=ref_db,
-        updated_query_json=out_art,
-        model_format="boltz2",
-        use_templates=False,
-    )
-    return yaml.safe_load(out_path.read_text())["sequences"][0]["protein"], out_art
+    updated = yaml.safe_load(gcs.get_text(out_uri))
+    return updated["sequences"][0]["protein"], resp
 
 
-def _run_esmfold2(msa_esmfold2, tmp_path, ref_db, seq: str, tag: str):
-    in_path = tmp_path / f"esm_in_{tag}.json"
-    out_path = tmp_path / f"esm_out_{tag}.json"
-    in_path.write_text(json.dumps({"sequences": [{"protein": {"id": "B", "sequence": seq}}]}))
-    out_art = _make_artifact(path=str(out_path), uri=str(out_path))
-    msa_esmfold2(
-        query_json=_make_artifact(path=str(in_path), uri=str(in_path)),
-        ref_databases=ref_db,
-        updated_query_json=out_art,
-        model_format="esmfold2",
-        use_templates=False,
+def _run_esmfold2(
+    gcs: _FakeGCSClient,
+    db_mount: Path,
+    db_paths: dict[str, str],
+    work_dir: Path,
+    seq: str | None,
+    tag: str,
+    extra_protein_fields: dict | None = None,
+) -> tuple[dict, dict]:
+    protein: dict = {"id": "B", "sequence": seq}
+    if extra_protein_fields:
+        protein.update(extra_protein_fields)
+    in_uri = f"gs://{_TEST_BUCKET}/runs/esm_{tag}/input_query.json"
+    out_uri = f"gs://{_TEST_BUCKET}/runs/esm_{tag}/updated_query.json"
+    resp_uri = f"gs://{_TEST_BUCKET}/runs/esm_{tag}/response.json"
+    gcs.put_text(in_uri, json.dumps({"sequences": [{"protein": protein}]}))
+    resp = run_msa_request(
+        {
+            "model_format": "esmfold2",
+            "query_gcs_uri": in_uri,
+            "output_query_gcs_uri": out_uri,
+            "response_gcs_uri": resp_uri,
+            "cache_bucket": _TEST_BUCKET,
+            "db_mount_path": str(db_mount),
+            "db_paths": db_paths,
+            "use_templates": False,
+            "work_dir": str(work_dir),
+        },
+        storage_client=gcs,
     )
-    return json.loads(out_path.read_text())["sequences"][0]["protein"], out_art
+    updated = json.loads(gcs.get_text(out_uri))
+    return updated["sequences"][0]["protein"], resp
 
 
 class TestSharedMSACacheCrossModel:
-    """Verify cross-model reuse across OF3, Boltz-2, and ESMFold2."""
+    """Verify cross-model GCS cache reuse across OF3, Boltz-2, and ESMFold 2."""
 
     def test_of3_warms_cache_for_boltz2_and_esmfold2_via_lazy_a3m(self, tmp_path, monkeypatch):
         """OF3 -> Boltz-2 (lazy A3M, 0 jackhmmer) -> ESMFold2 (direct A3M hit, 0 jackhmmer)."""
-        msa_of3, msa_boltz2, msa_esmfold2 = _load_msa_funcs(monkeypatch)
-        nfs_mount, ref_db = _setup_nfs(tmp_path)
+        gcs = _FakeGCSClient()
+        db_mount, db_paths, work_dir = _setup_db_mount(tmp_path)
         seq = "ACDEFGHIK"
         seq_hash = hashlib.sha256(seq.encode()).hexdigest()
 
@@ -195,35 +226,42 @@ class TestSharedMSACacheCrossModel:
 
         monkeypatch.setattr(subprocess, "run", _fake_run)
 
-        # 1. Cold OF3 run populates shared_msas_cache with .sto files (no combined.a3m yet)
-        of3_chain, _ = _run_of3(msa_of3, tmp_path, ref_db, seq, "1", use_templates=True)
+        # 1. Cold OF3 run populates GCS shared_msas_cache with .sto files (no combined.a3m yet)
+        of3_chain, _ = _run_of3(gcs, db_mount, db_paths, work_dir, seq, "1", use_templates=True)
         assert len(called_cmds) == 3
-        cache_dir = nfs_mount / "shared_msas_cache" / f"protein_{seq_hash}"
-        assert (cache_dir / "uniref90_hits.sto").is_file()
-        assert (cache_dir / "mgnify_hits.sto").is_file()
-        assert (cache_dir / "pdb_seqres.sto").is_file()
-        assert not (cache_dir / "combined.a3m").exists()
-        assert not (cache_dir / "query.fasta").exists()
-        assert of3_chain["template_alignment_file_path"] == str(cache_dir / "pdb_seqres.sto")
+        uniref_uri = protein_msa_cache_uri(_TEST_BUCKET, seq_hash, "uniref90_hits.sto")
+        mgnify_uri = protein_msa_cache_uri(_TEST_BUCKET, seq_hash, "mgnify_hits.sto")
+        pdb_uri = protein_msa_cache_uri(_TEST_BUCKET, seq_hash, "pdb_seqres.sto")
+        a3m_uri = protein_msa_cache_uri(_TEST_BUCKET, seq_hash, "combined.a3m")
+
+        assert gcs.exists(uniref_uri)
+        assert gcs.exists(mgnify_uri)
+        assert gcs.exists(pdb_uri)
+        assert not gcs.exists(a3m_uri)
+        assert not gcs.exists(protein_msa_cache_uri(_TEST_BUCKET, seq_hash, "query.fasta"))
+        assert of3_chain["template_alignment_file_path"] == pdb_uri
 
         # 2. Boltz-2 lazily derives combined.a3m from shared .sto files with 0 jackhmmer calls
-        boltz_prot, _ = _run_boltz2(msa_boltz2, tmp_path, ref_db, seq, "2")
+        boltz_prot, boltz_resp = _run_boltz2(gcs, db_mount, db_paths, work_dir, seq, "2")
         assert len(called_cmds) == 3
-        assert boltz_prot["msa"] == str(cache_dir / "combined.a3m")
-        assert (cache_dir / "combined.a3m").is_file()
-        assert not any(p.name.endswith(".tmp") for p in cache_dir.iterdir())
+        assert boltz_prot["msa"] == a3m_uri
+        assert boltz_resp["lazy_a3m_derivations"] == 1
+        assert gcs.exists(a3m_uri)
 
         # 3. ESMFold2 hits combined.a3m directly with 0 jackhmmer calls
-        esm_prot, _ = _run_esmfold2(msa_esmfold2, tmp_path, ref_db, seq, "3")
+        esm_prot, esm_resp = _run_esmfold2(gcs, db_mount, db_paths, work_dir, seq, "3")
         assert len(called_cmds) == 3
-        assert esm_prot["msa"] == str(cache_dir / "combined.a3m")
+        assert esm_prot["msa"] == a3m_uri
+        assert esm_resp["lazy_a3m_derivations"] == 0
+        assert esm_resp["cache_hits"] == 1
 
     def test_of3_warms_cache_for_esmfold2_first_via_lazy_a3m(self, tmp_path, monkeypatch):
         """OF3 -> ESMFold2 (lazy A3M, 0 jackhmmer) -> Boltz-2 (direct A3M hit, 0 jackhmmer)."""
-        msa_of3, msa_boltz2, msa_esmfold2 = _load_msa_funcs(monkeypatch)
-        nfs_mount, ref_db = _setup_nfs(tmp_path)
+        gcs = _FakeGCSClient()
+        db_mount, db_paths, work_dir = _setup_db_mount(tmp_path)
         seq = "ACDEFGHIK"
         seq_hash = hashlib.sha256(seq.encode()).hexdigest()
+        a3m_uri = protein_msa_cache_uri(_TEST_BUCKET, seq_hash, "combined.a3m")
 
         called_cmds: list[list[str]] = []
 
@@ -233,27 +271,31 @@ class TestSharedMSACacheCrossModel:
 
         monkeypatch.setattr(subprocess, "run", _fake_run)
 
-        _run_of3(msa_of3, tmp_path, ref_db, seq, "1", use_templates=False)
+        _run_of3(gcs, db_mount, db_paths, work_dir, seq, "1", use_templates=False)
         assert len(called_cmds) == 2
 
-        esm_prot, _ = _run_esmfold2(msa_esmfold2, tmp_path, ref_db, seq, "2")
+        esm_prot, _ = _run_esmfold2(gcs, db_mount, db_paths, work_dir, seq, "2")
         assert len(called_cmds) == 2
-        cache_dir = nfs_mount / "shared_msas_cache" / f"protein_{seq_hash}"
-        assert esm_prot["msa"] == str(cache_dir / "combined.a3m")
+        assert esm_prot["msa"] == a3m_uri
 
-        boltz_prot, _ = _run_boltz2(msa_boltz2, tmp_path, ref_db, seq, "3")
+        boltz_prot, _ = _run_boltz2(gcs, db_mount, db_paths, work_dir, seq, "3")
         assert len(called_cmds) == 2
-        assert boltz_prot["msa"] == str(cache_dir / "combined.a3m")
+        assert boltz_prot["msa"] == a3m_uri
 
     @pytest.mark.parametrize("first_model", ["boltz2", "esmfold2"])
     def test_a3m_model_warms_cache_for_peer_and_of3_partial_template_hit(
         self, tmp_path, monkeypatch, first_model
     ):
         """Boltz-2/ESMFold2 -> peer (0 calls) -> OF3 no-tpl (0 calls) -> OF3 with-tpl (1 pdb_seqres call)."""
-        msa_of3, msa_boltz2, msa_esmfold2 = _load_msa_funcs(monkeypatch)
-        nfs_mount, ref_db = _setup_nfs(tmp_path)
+        gcs = _FakeGCSClient()
+        db_mount, db_paths, work_dir = _setup_db_mount(tmp_path)
         seq = "ACDEFGHIK"
         seq_hash = hashlib.sha256(seq.encode()).hexdigest()
+        cache_prefix = f"caches/shared_msas_cache/protein_{seq_hash}/"
+        uniref_uri = protein_msa_cache_uri(_TEST_BUCKET, seq_hash, "uniref90_hits.sto")
+        mgnify_uri = protein_msa_cache_uri(_TEST_BUCKET, seq_hash, "mgnify_hits.sto")
+        pdb_uri = protein_msa_cache_uri(_TEST_BUCKET, seq_hash, "pdb_seqres.sto")
+        a3m_uri = protein_msa_cache_uri(_TEST_BUCKET, seq_hash, "combined.a3m")
 
         called_cmds: list[list[str]] = []
 
@@ -264,13 +306,12 @@ class TestSharedMSACacheCrossModel:
         monkeypatch.setattr(subprocess, "run", _fake_run)
 
         if first_model == "boltz2":
-            _run_boltz2(msa_boltz2, tmp_path, ref_db, seq, "1")
+            _run_boltz2(gcs, db_mount, db_paths, work_dir, seq, "1")
         else:
-            _run_esmfold2(msa_esmfold2, tmp_path, ref_db, seq, "1")
+            _run_esmfold2(gcs, db_mount, db_paths, work_dir, seq, "1")
         assert len(called_cmds) == 2
 
-        cache_dir = nfs_mount / "shared_msas_cache" / f"protein_{seq_hash}"
-        assert {p.name for p in cache_dir.iterdir()} == {
+        assert gcs.names_under(cache_prefix, _TEST_BUCKET) == {
             "uniref90_hits.sto",
             "mgnify_hits.sto",
             "combined.a3m",
@@ -278,33 +319,30 @@ class TestSharedMSACacheCrossModel:
 
         # Peer A3M model gets instant hit
         if first_model == "boltz2":
-            peer_prot, _ = _run_esmfold2(msa_esmfold2, tmp_path, ref_db, seq, "2")
+            peer_prot, _ = _run_esmfold2(gcs, db_mount, db_paths, work_dir, seq, "2")
         else:
-            peer_prot, _ = _run_boltz2(msa_boltz2, tmp_path, ref_db, seq, "2")
+            peer_prot, _ = _run_boltz2(gcs, db_mount, db_paths, work_dir, seq, "2")
         assert len(called_cmds) == 2
-        assert peer_prot["msa"] == str(cache_dir / "combined.a3m")
+        assert peer_prot["msa"] == a3m_uri
 
         # OF3 without templates gets instant full hit (0 jackhmmer calls)
-        of3_no_tpl, _ = _run_of3(msa_of3, tmp_path, ref_db, seq, "3", use_templates=False)
+        of3_no_tpl, _ = _run_of3(gcs, db_mount, db_paths, work_dir, seq, "3", use_templates=False)
         assert len(called_cmds) == 2
-        assert of3_no_tpl["main_msa_file_paths"] == [
-            str(cache_dir / "uniref90_hits.sto"),
-            str(cache_dir / "mgnify_hits.sto"),
-        ]
+        assert of3_no_tpl["main_msa_file_paths"] == [uniref_uri, mgnify_uri]
 
         # OF3 with templates gets a partial hit -> runs ONLY pdb_seqres (1 jackhmmer call)
         called_cmds.clear()
-        of3_with_tpl, _ = _run_of3(msa_of3, tmp_path, ref_db, seq, "4", use_templates=True)
+        of3_with_tpl, _ = _run_of3(gcs, db_mount, db_paths, work_dir, seq, "4", use_templates=True)
         assert len(called_cmds) == 1
-        assert called_cmds[0][-1] == str(nfs_mount / "pdb_seqres.fasta")
-        assert of3_with_tpl["template_alignment_file_path"] == str(cache_dir / "pdb_seqres.sto")
-        assert (cache_dir / "pdb_seqres.sto").is_file()
-        assert (cache_dir / "combined.a3m").is_file()
+        assert called_cmds[0][-1] == str(db_mount.resolve() / "pdb_seqres.fasta")
+        assert of3_with_tpl["template_alignment_file_path"] == pdb_uri
+        assert gcs.exists(pdb_uri)
+        assert gcs.exists(a3m_uri)
 
     def test_whitespace_padded_sequences_share_identical_cache_key(self, tmp_path, monkeypatch):
         """Leading/trailing whitespace is stripped consistently before SHA-256 hashing."""
-        msa_of3, msa_boltz2, msa_esmfold2 = _load_msa_funcs(monkeypatch)
-        _, ref_db = _setup_nfs(tmp_path)
+        gcs = _FakeGCSClient()
+        db_mount, db_paths, work_dir = _setup_db_mount(tmp_path)
         called_cmds: list[list[str]] = []
 
         def _fake_run(cmd, check=True):
@@ -313,10 +351,10 @@ class TestSharedMSACacheCrossModel:
 
         monkeypatch.setattr(subprocess, "run", _fake_run)
 
-        _run_boltz2(msa_boltz2, tmp_path, ref_db, "  ACDEFGHIK\n", "1")
+        _run_boltz2(gcs, db_mount, db_paths, work_dir, "  ACDEFGHIK\n", "1")
         assert len(called_cmds) == 2
-        _run_esmfold2(msa_esmfold2, tmp_path, ref_db, "ACDEFGHIK", "2")
-        _run_of3(msa_of3, tmp_path, ref_db, "\tACDEFGHIK ", "3", use_templates=False)
+        _run_esmfold2(gcs, db_mount, db_paths, work_dir, "ACDEFGHIK", "2")
+        _run_of3(gcs, db_mount, db_paths, work_dir, "\tACDEFGHIK ", "3", use_templates=False)
         assert len(called_cmds) == 2
 
 
@@ -325,7 +363,6 @@ class TestA3MParityAndFormat:
 
     def test_boltz2_and_esmfold2_produce_identical_validated_a3m(self, tmp_path, monkeypatch):
         """Verify #=GC RF columns, single query header, dedup, insertion lowercasing, and filtering."""
-        _, msa_boltz2, msa_esmfold2 = _load_msa_funcs(monkeypatch)
         seq = "ACDEFGHIK"
         seq_hash = hashlib.sha256(seq.encode()).hexdigest()
 
@@ -334,14 +371,16 @@ class TestA3MParityAndFormat:
 
         monkeypatch.setattr(subprocess, "run", _fake_run)
 
-        nfs1, ref_db1 = _setup_nfs(tmp_path / "run_boltz2")
-        boltz_prot, _ = _run_boltz2(msa_boltz2, tmp_path / "run_boltz2", ref_db1, seq, "b")
+        gcs1 = _FakeGCSClient()
+        db1, paths1, work1 = _setup_db_mount(tmp_path / "run_boltz2")
+        boltz_prot, _ = _run_boltz2(gcs1, db1, paths1, work1, seq, "b")
 
-        nfs2, ref_db2 = _setup_nfs(tmp_path / "run_esm")
-        esm_prot, _ = _run_esmfold2(msa_esmfold2, tmp_path / "run_esm", ref_db2, seq, "e")
+        gcs2 = _FakeGCSClient()
+        db2, paths2, work2 = _setup_db_mount(tmp_path / "run_esm")
+        esm_prot, _ = _run_esmfold2(gcs2, db2, paths2, work2, seq, "e")
 
-        boltz_a3m = open(boltz_prot["msa"]).read()
-        esm_a3m = open(esm_prot["msa"]).read()
+        boltz_a3m = gcs1.get_text(boltz_prot["msa"])
+        esm_a3m = gcs2.get_text(esm_prot["msa"])
         assert boltz_a3m == esm_a3m
 
         expected_a3m = (
@@ -358,36 +397,37 @@ class TestA3MParityAndFormat:
         assert boltz_a3m.count(f">protein_{seq_hash}") == 1
         assert "malformed_hit" not in boltz_a3m
         assert "shared_hit_dup" not in boltz_a3m
-        assert (nfs1 / "shared_msas_cache" / f"protein_{seq_hash}" / "combined.a3m").is_file()
-        assert (nfs2 / "shared_msas_cache" / f"protein_{seq_hash}" / "combined.a3m").is_file()
+        a3m_uri = protein_msa_cache_uri(_TEST_BUCKET, seq_hash, "combined.a3m")
+        assert gcs1.exists(a3m_uri)
+        assert gcs2.exists(a3m_uri)
 
     def test_query_only_sto_emits_valid_single_row_a3m(self, tmp_path, monkeypatch):
         """Zero homolog hits still produces a valid single-sequence combined.a3m."""
-        _, msa_boltz2, msa_esmfold2 = _load_msa_funcs(monkeypatch)
         seq = "ACDEFGHIK"
         seq_hash = hashlib.sha256(seq.encode()).hexdigest()
 
         def _fake_empty_hits(cmd, check=True):
             out_path = cmd[cmd.index("-A") + 1]
-            with open(out_path, "w") as f:
+            with _REAL_OPEN(out_path, "w") as f:
                 f.write(f"# STOCKHOLM 1.0\nprotein_{seq_hash} {seq}\n#=GC RF xxxxxxxxx\n//\n")
 
         monkeypatch.setattr(subprocess, "run", _fake_empty_hits)
 
-        _, ref_db1 = _setup_nfs(tmp_path / "qonly_b")
-        boltz_prot, _ = _run_boltz2(msa_boltz2, tmp_path / "qonly_b", ref_db1, seq, "b")
+        gcs1 = _FakeGCSClient()
+        db1, paths1, work1 = _setup_db_mount(tmp_path / "qonly_b")
+        boltz_prot, _ = _run_boltz2(gcs1, db1, paths1, work1, seq, "b")
 
-        _, ref_db2 = _setup_nfs(tmp_path / "qonly_e")
-        esm_prot, _ = _run_esmfold2(msa_esmfold2, tmp_path / "qonly_e", ref_db2, seq, "e")
+        gcs2 = _FakeGCSClient()
+        db2, paths2, work2 = _setup_db_mount(tmp_path / "qonly_e")
+        esm_prot, _ = _run_esmfold2(gcs2, db2, paths2, work2, seq, "e")
 
         expected = f">protein_{seq_hash}\n{seq}\n"
-        assert open(boltz_prot["msa"]).read() == expected
-        assert open(esm_prot["msa"]).read() == expected
+        assert gcs1.get_text(boltz_prot["msa"]) == expected
+        assert gcs2.get_text(esm_prot["msa"]) == expected
 
     @pytest.mark.parametrize("model_name", ["boltz2", "esmfold2"])
     def test_combined_a3m_enforces_16384_sequence_cap(self, tmp_path, monkeypatch, model_name):
         """combined.a3m caps total unique sequences (including query) at 16384."""
-        _, msa_boltz2, msa_esmfold2 = _load_msa_funcs(monkeypatch)
         seq = "ACDEFGHIK"
         seq_hash = hashlib.sha256(seq.encode()).hexdigest()
         alphabet = "ACDEFGHIKLMNPQRSTVWY"
@@ -414,21 +454,21 @@ class TestA3MParityAndFormat:
         def _fake_large_run(cmd, check=True):
             out_path = cmd[cmd.index("-A") + 1]
             text = uniref_text if cmd[-1].endswith("uniref90.fasta") else mgnify_text
-            with open(out_path, "w") as f:
+            with _REAL_OPEN(out_path, "w") as f:
                 f.write(text)
 
         monkeypatch.setattr(subprocess, "run", _fake_large_run)
 
-        subdir = tmp_path / f"cap_{model_name}"
-        _, ref_db = _setup_nfs(subdir)
+        gcs = _FakeGCSClient()
+        db_mount, db_paths, work_dir = _setup_db_mount(tmp_path / f"cap_{model_name}")
         if model_name == "boltz2":
-            prot, _ = _run_boltz2(msa_boltz2, subdir, ref_db, seq, "cap")
+            prot, _ = _run_boltz2(gcs, db_mount, db_paths, work_dir, seq, "cap")
         else:
-            prot, _ = _run_esmfold2(msa_esmfold2, subdir, ref_db, seq, "cap")
+            prot, _ = _run_esmfold2(gcs, db_mount, db_paths, work_dir, seq, "cap")
 
-        headers = [line for line in open(prot["msa"]) if line.startswith(">")]
+        headers = [line for line in gcs.get_text(prot["msa"]).splitlines() if line.startswith(">")]
         assert len(headers) == 16384
-        assert headers[0] == f">protein_{seq_hash}\n"
+        assert headers[0] == f">protein_{seq_hash}"
 
 
 class TestHMMERFlagsAndParallelExecution:
@@ -442,13 +482,12 @@ class TestHMMERFlagsAndParallelExecution:
         self, tmp_path, monkeypatch, host_cpus, expected_mgnify_cpu, expected_other_cpu
     ):
         """All 3 models enforce tuned flags and database-size-weighted CPU splitting."""
-        msa_of3, msa_boltz2, msa_esmfold2 = _load_msa_funcs(monkeypatch)
         monkeypatch.setattr(os, "cpu_count", lambda: host_cpus)
         seq = "ACDEFGHIK"
 
         for model_name in ("of3", "boltz2", "esmfold2"):
-            subdir = tmp_path / f"{model_name}_{host_cpus}"
-            nfs_mount, ref_db = _setup_nfs(subdir)
+            gcs = _FakeGCSClient()
+            db_mount, db_paths, work_dir = _setup_db_mount(tmp_path / f"{model_name}_{host_cpus}")
             cmds: list[list[str]] = []
 
             def _fake_run(cmd, check=True, _cmds=cmds):
@@ -458,26 +497,27 @@ class TestHMMERFlagsAndParallelExecution:
             monkeypatch.setattr(subprocess, "run", _fake_run)
 
             if model_name == "of3":
-                _run_of3(msa_of3, subdir, ref_db, seq, "run", use_templates=True)
+                _run_of3(gcs, db_mount, db_paths, work_dir, seq, "run", use_templates=True)
                 assert len(cmds) == 3
             elif model_name == "boltz2":
-                _run_boltz2(msa_boltz2, subdir, ref_db, seq, "run")
+                _run_boltz2(gcs, db_mount, db_paths, work_dir, seq, "run")
                 assert len(cmds) == 2
             else:
-                _run_esmfold2(msa_esmfold2, subdir, ref_db, seq, "run")
+                _run_esmfold2(gcs, db_mount, db_paths, work_dir, seq, "run")
                 assert len(cmds) == 2
 
+            real_db_mount = db_mount.resolve()
             for cmd in cmds:
                 assert cmd[0] == "jackhmmer"
                 assert "--max" not in cmd
                 assert "--noali" in cmd
                 assert cmd[cmd.index("-o") + 1] == os.devnull
                 assert cmd[cmd.index("-N") + 1] == "1"
-                if cmd[-1] == str(nfs_mount / "mgnify.fasta"):
+                if cmd[-1] == str(real_db_mount / "mgnify.fasta"):
                     assert cmd[cmd.index("--cpu") + 1] == expected_mgnify_cpu
                     assert cmd[cmd.index("-E") + 1] == "0.0001"
                     assert cmd[cmd.index("--incE") + 1] == "0.0001"
-                elif cmd[-1] == str(nfs_mount / "uniref90.fasta"):
+                elif cmd[-1] == str(real_db_mount / "uniref90.fasta"):
                     assert cmd[cmd.index("--cpu") + 1] == expected_other_cpu
                     assert cmd[cmd.index("-E") + 1] == "0.0001"
                     assert cmd[cmd.index("--incE") + 1] == "0.0001"
@@ -485,17 +525,17 @@ class TestHMMERFlagsAndParallelExecution:
                     assert cmd[cmd.index("--cpu") + 1] == expected_other_cpu
 
         # Partial template hit in OF3 (1 job) gets all host_cpus
-        partial_dir = tmp_path / f"of3_partial_{host_cpus}"
-        nfs_mount, ref_db = _setup_nfs(partial_dir)
+        gcs_partial = _FakeGCSClient()
+        db_mount, db_paths, work_dir = _setup_db_mount(tmp_path / f"of3_partial_{host_cpus}")
         cmds_partial: list[list[str]] = []
         monkeypatch.setattr(
             subprocess,
             "run",
             lambda cmd, check=True: (cmds_partial.append(cmd), _write_sto_for_cmd(cmd, seq)),
         )
-        _run_of3(msa_of3, partial_dir, ref_db, seq, "no_tpl", use_templates=False)
+        _run_of3(gcs_partial, db_mount, db_paths, work_dir, seq, "no_tpl", use_templates=False)
         cmds_partial.clear()
-        _run_of3(msa_of3, partial_dir, ref_db, seq, "with_tpl", use_templates=True)
+        _run_of3(gcs_partial, db_mount, db_paths, work_dir, seq, "with_tpl", use_templates=True)
         assert len(cmds_partial) == 1
         assert cmds_partial[0][cmds_partial[0].index("--cpu") + 1] == str(host_cpus)
 
@@ -519,9 +559,9 @@ class TestHMMERFlagsAndParallelExecution:
         expected_uniref,
     ):
         """Real multi-GiB DB files split vCPUs dynamically in proportion to os.path.getsize."""
-        _, msa_boltz2, _ = _load_msa_funcs(monkeypatch)
         monkeypatch.setattr(os, "cpu_count", lambda: host_cpus)
-        _, ref_db = _setup_nfs(tmp_path)
+        gcs = _FakeGCSClient()
+        db_mount, db_paths, work_dir = _setup_db_mount(tmp_path)
         seq = "ACDEFGHIK"
         real_getsize = os.path.getsize
 
@@ -539,7 +579,7 @@ class TestHMMERFlagsAndParallelExecution:
             "run",
             lambda cmd, check=True: (cmds.append(cmd), _write_sto_for_cmd(cmd, seq)),
         )
-        _run_boltz2(msa_boltz2, tmp_path, ref_db, seq, "weighted")
+        _run_boltz2(gcs, db_mount, db_paths, work_dir, seq, "weighted")
         cpu_by_db = {os.path.basename(cmd[-1]): cmd[cmd.index("--cpu") + 1] for cmd in cmds}
         assert cpu_by_db == {
             "mgnify.fasta": expected_mgnify,
@@ -549,8 +589,8 @@ class TestHMMERFlagsAndParallelExecution:
     @pytest.mark.parametrize("model_name", ["of3", "boltz2", "esmfold2"])
     def test_protein_databases_execute_concurrently(self, tmp_path, monkeypatch, model_name):
         """A threading.Barrier(2) proves mgnify and uniref90 run simultaneously in ThreadPoolExecutor."""
-        msa_of3, msa_boltz2, msa_esmfold2 = _load_msa_funcs(monkeypatch)
-        _, ref_db = _setup_nfs(tmp_path / model_name)
+        gcs = _FakeGCSClient()
+        db_mount, db_paths, work_dir = _setup_db_mount(tmp_path / model_name)
         seq = "ACDEFGHIK"
         barrier = threading.Barrier(2, timeout=2.0)
 
@@ -561,21 +601,25 @@ class TestHMMERFlagsAndParallelExecution:
         monkeypatch.setattr(subprocess, "run", _fake_concurrent_run)
 
         if model_name == "of3":
-            _run_of3(msa_of3, tmp_path / model_name, ref_db, seq, "c", use_templates=False)
+            _run_of3(gcs, db_mount, db_paths, work_dir, seq, "c", use_templates=False)
         elif model_name == "boltz2":
-            _run_boltz2(msa_boltz2, tmp_path / model_name, ref_db, seq, "c")
+            _run_boltz2(gcs, db_mount, db_paths, work_dir, seq, "c")
         else:
-            _run_esmfold2(msa_esmfold2, tmp_path / model_name, ref_db, seq, "c")
+            _run_esmfold2(gcs, db_mount, db_paths, work_dir, seq, "c")
 
     def test_of3_rna_nhmmer_executes_concurrently_with_tuned_flags(self, tmp_path, monkeypatch):
         """OF3 RNA nhmmer runs rfam + rnacentral concurrently with -o /dev/null and split CPUs."""
-        msa_of3, _, _ = _load_msa_funcs(monkeypatch)
         monkeypatch.setattr(os, "cpu_count", lambda: 16)
-        _, ref_db = _setup_nfs(tmp_path / "rna", include_dbs=False, include_rna_dbs=True)
+        gcs = _FakeGCSClient()
+        db_mount, db_paths, work_dir = _setup_db_mount(
+            tmp_path / "rna", include_dbs=False, include_rna_dbs=True
+        )
 
-        in_path = tmp_path / "rna_in.json"
-        out_path = tmp_path / "rna_out.json"
-        in_path.write_text(
+        in_uri = f"gs://{_TEST_BUCKET}/runs/rna/input.json"
+        out_uri = f"gs://{_TEST_BUCKET}/runs/rna/output.json"
+        resp_uri = f"gs://{_TEST_BUCKET}/runs/rna/response.json"
+        gcs.put_text(
+            in_uri,
             json.dumps(
                 {
                     "queries": {
@@ -586,7 +630,7 @@ class TestHMMERFlagsAndParallelExecution:
                         }
                     }
                 }
-            )
+            ),
         )
         barrier = threading.Barrier(2, timeout=2.0)
         cmds: list[list[str]] = []
@@ -595,16 +639,24 @@ class TestHMMERFlagsAndParallelExecution:
             cmds.append(cmd)
             barrier.wait()
             out_idx = cmd.index("-A") + 1
-            with open(cmd[out_idx], "w") as f:
+            with _REAL_OPEN(cmd[out_idx], "w") as f:
                 f.write("# STOCKHOLM 1.0\n//\n")
 
         monkeypatch.setattr(subprocess, "run", _fake_nhmmer)
 
-        msa_of3(
-            query_json=_make_artifact(path=str(in_path), uri=str(in_path)),
-            ref_databases=ref_db,
-            updated_query_json=_make_artifact(path=str(out_path), uri=str(out_path)),
-            use_templates=False,
+        run_msa_request(
+            {
+                "model_format": "of3",
+                "query_gcs_uri": in_uri,
+                "output_query_gcs_uri": out_uri,
+                "response_gcs_uri": resp_uri,
+                "cache_bucket": _TEST_BUCKET,
+                "db_mount_path": str(db_mount),
+                "db_paths": db_paths,
+                "use_templates": False,
+                "work_dir": str(work_dir),
+            },
+            storage_client=gcs,
         )
         assert len(cmds) == 2
         cpu_by_db: dict[str, str] = {}
@@ -614,12 +666,17 @@ class TestHMMERFlagsAndParallelExecution:
             assert cmd[cmd.index("-o") + 1] == os.devnull
             cpu_by_db[os.path.basename(cmd[-1])] = cmd[cmd.index("--cpu") + 1]
         assert cpu_by_db == {"rnacentral.fasta": "14", "rfam.fasta": "2"}
+        updated_chain = json.loads(gcs.get_text(out_uri))["queries"]["rna_q"]["chains"][0]
+        assert len(updated_chain["main_msa_file_paths"]) == 2
+        assert all("caches/of3_msas_cache/rna_" in u for u in updated_chain["main_msa_file_paths"])
 
     @pytest.mark.parametrize("model_name", ["of3", "boltz2", "esmfold2"])
-    def test_failed_hmmer_cleans_up_staging_dir(self, tmp_path, monkeypatch, model_name):
-        """A subprocess failure cleans up shared_msas_tmp staging dir and leaves cache untouched."""
-        msa_of3, msa_boltz2, msa_esmfold2 = _load_msa_funcs(monkeypatch)
-        nfs_mount, ref_db = _setup_nfs(tmp_path / model_name)
+    def test_failed_hmmer_cleans_up_work_dir_and_leaves_gcs_cache_untouched(
+        self, tmp_path, monkeypatch, model_name
+    ):
+        """A subprocess failure cleans up the scratch run directory and leaves GCS cache untouched."""
+        gcs = _FakeGCSClient()
+        db_mount, db_paths, work_dir = _setup_db_mount(tmp_path / model_name)
         seq = "ACDEFGHIK"
 
         def _fake_fail(cmd, check=True):
@@ -631,85 +688,80 @@ class TestHMMERFlagsAndParallelExecution:
 
         with pytest.raises(subprocess.CalledProcessError):
             if model_name == "of3":
-                _run_of3(msa_of3, tmp_path / model_name, ref_db, seq, "err", use_templates=False)
+                _run_of3(gcs, db_mount, db_paths, work_dir, seq, "err", use_templates=False)
             elif model_name == "boltz2":
-                _run_boltz2(msa_boltz2, tmp_path / model_name, ref_db, seq, "err")
+                _run_boltz2(gcs, db_mount, db_paths, work_dir, seq, "err")
             else:
-                _run_esmfold2(msa_esmfold2, tmp_path / model_name, ref_db, seq, "err")
+                _run_esmfold2(gcs, db_mount, db_paths, work_dir, seq, "err")
 
-        assert list((nfs_mount / "shared_msas_tmp").iterdir()) == []
-        assert list((nfs_mount / "shared_msas_cache").iterdir()) == []
+        assert list(work_dir.iterdir()) == []
+        assert gcs.names_under("caches/shared_msas_cache/", _TEST_BUCKET) == set()
 
 
 class TestConcurrencyRaceAndCoreIsolation:
-    """Verify atomic merge on rename collision and strict core-mode isolation."""
+    """Verify atomic 412 race handling, strict core-mode isolation, and fail-closed custom paths."""
 
     @pytest.mark.parametrize("model_name", ["boltz2", "esmfold2"])
-    def test_concurrent_of3_race_merges_combined_a3m_atomically(
+    def test_concurrent_of3_race_promotes_combined_a3m_on_412(
         self, tmp_path, monkeypatch, model_name
     ):
-        """If OF3 wins os.rename first (no combined.a3m), Boltz-2/ESMFold2 merges combined.a3m."""
-        _, msa_boltz2, msa_esmfold2 = _load_msa_funcs(monkeypatch)
-        nfs_mount, ref_db = _setup_nfs(tmp_path / model_name)
+        """If OF3 wins GCS .sto promotion first (412 PreconditionFailed), Boltz-2/ESMFold2 still publishes combined.a3m."""
+        gcs = _FakeGCSClient()
+        db_mount, db_paths, work_dir = _setup_db_mount(tmp_path / model_name)
         seq = "ACDEFGHIK"
         seq_hash = hashlib.sha256(seq.encode()).hexdigest()
-        cache_dir = nfs_mount / "shared_msas_cache" / f"protein_{seq_hash}"
+        uniref_uri = protein_msa_cache_uri(_TEST_BUCKET, seq_hash, "uniref90_hits.sto")
+        mgnify_uri = protein_msa_cache_uri(_TEST_BUCKET, seq_hash, "mgnify_hits.sto")
+        pdb_uri = protein_msa_cache_uri(_TEST_BUCKET, seq_hash, "pdb_seqres.sto")
+        a3m_uri = protein_msa_cache_uri(_TEST_BUCKET, seq_hash, "combined.a3m")
 
         def _fake_run_with_race(cmd, check=True):
             _write_sto_for_cmd(cmd, seq)
-            # Simulate OF3 populating seq_cache_dir mid-run without combined.a3m
+            # Simulate OF3 publishing .sto objects to GCS mid-run without combined.a3m
             if cmd[-1].endswith("uniref90.fasta"):
-                cache_dir.mkdir(parents=True, exist_ok=True)
-                (cache_dir / "uniref90_hits.sto").write_text(
-                    f"# STOCKHOLM 1.0\nprotein_{seq_hash} {seq}\n//\n"
-                )
-                (cache_dir / "mgnify_hits.sto").write_text(
-                    f"# STOCKHOLM 1.0\nprotein_{seq_hash} {seq}\n//\n"
-                )
-                (cache_dir / "pdb_seqres.sto").write_text(
-                    f"# STOCKHOLM 1.0\nprotein_{seq_hash} {seq}\n//\n"
-                )
+                sto_stub = f"# STOCKHOLM 1.0\nprotein_{seq_hash} {seq}\n//\n"
+                gcs.put_text(uniref_uri, sto_stub)
+                gcs.put_text(mgnify_uri, sto_stub)
+                gcs.put_text(pdb_uri, sto_stub)
 
         monkeypatch.setattr(subprocess, "run", _fake_run_with_race)
 
         if model_name == "boltz2":
-            prot, _ = _run_boltz2(msa_boltz2, tmp_path / model_name, ref_db, seq, "race")
+            prot, _ = _run_boltz2(gcs, db_mount, db_paths, work_dir, seq, "race")
         else:
-            prot, _ = _run_esmfold2(msa_esmfold2, tmp_path / model_name, ref_db, seq, "race")
+            prot, _ = _run_esmfold2(gcs, db_mount, db_paths, work_dir, seq, "race")
 
-        assert prot["msa"] == str(cache_dir / "combined.a3m")
-        assert (cache_dir / "combined.a3m").is_file()
-        assert (cache_dir / "pdb_seqres.sto").is_file()
-        assert not any(p.name.endswith(".tmp") for p in cache_dir.iterdir())
-        assert list((nfs_mount / "shared_msas_tmp").iterdir()) == []
+        assert prot["msa"] == a3m_uri
+        assert gcs.exists(a3m_uri)
+        assert gcs.exists(pdb_uri)
+        assert list(work_dir.iterdir()) == []
 
     def test_of3_core_mode_fallback_never_pollutes_shared_cache(self, tmp_path, monkeypatch):
-        """OF3 core-mode fallback stays in of3_msas_cache; Boltz-2/ESMFold2 still emit msa: empty."""
-        msa_of3, msa_boltz2, msa_esmfold2 = _load_msa_funcs(monkeypatch)
-        nfs_mount, ref_db = _setup_nfs(tmp_path, include_dbs=False)
+        """OF3 core-mode fallback stays under run core_msas; Boltz-2/ESMFold2 emit msa: empty."""
+        gcs = _FakeGCSClient()
+        db_mount, db_paths, work_dir = _setup_db_mount(tmp_path, include_dbs=False)
         seq = "ACDEFGHIK"
         called: list[list[str]] = []
         monkeypatch.setattr(subprocess, "run", lambda cmd, check=True: called.append(cmd))
 
-        of3_chain, _ = _run_of3(msa_of3, tmp_path, ref_db, seq, "core", use_templates=True)
+        of3_chain, _ = _run_of3(gcs, db_mount, db_paths, work_dir, seq, "core", use_templates=True)
         assert called == []
-        assert "of3_msas_cache" in of3_chain["main_msa_file_paths"][0]
-        assert list((nfs_mount / "shared_msas_cache").iterdir()) == []
+        assert "/core_msas/" in of3_chain["main_msa_file_paths"][0]
+        assert gcs.names_under("caches/shared_msas_cache/", _TEST_BUCKET) == set()
 
-        boltz_prot, _ = _run_boltz2(msa_boltz2, tmp_path, ref_db, seq, "core")
-        esm_prot, _ = _run_esmfold2(msa_esmfold2, tmp_path, ref_db, seq, "core")
+        boltz_prot, _ = _run_boltz2(gcs, db_mount, db_paths, work_dir, seq, "core")
+        esm_prot, _ = _run_esmfold2(gcs, db_mount, db_paths, work_dir, seq, "core")
         assert called == []
         assert boltz_prot["msa"] == "empty"
         assert esm_prot["msa"] == "empty"
-        assert list((nfs_mount / "shared_msas_cache").iterdir()) == []
-        assert list((nfs_mount / "shared_msas_tmp").iterdir()) == []
+        assert gcs.names_under("caches/shared_msas_cache/", _TEST_BUCKET) == set()
+        assert list(work_dir.iterdir()) == []
 
     def test_of3_core_mode_with_pdb_seqres_runs_template_search(self, tmp_path, monkeypatch):
-        """OF3 core mode with pdb_seqres present invokes _run_hmmer_parallel with a 3-tuple."""
-        msa_of3, _, _ = _load_msa_funcs(monkeypatch)
-        nfs_mount, ref_db = _setup_nfs(tmp_path, include_dbs=False)
-        pdb_seqres_file = nfs_mount / ref_db.metadata["pdb_seqres"]
-        pdb_seqres_file.parent.mkdir(parents=True, exist_ok=True)
+        """OF3 core mode with pdb_seqres present runs template jackhmmer without touching shared cache."""
+        gcs = _FakeGCSClient()
+        db_mount, db_paths, work_dir = _setup_db_mount(tmp_path, include_dbs=False)
+        pdb_seqres_file = db_mount / db_paths["pdb_seqres"]
         pdb_seqres_file.write_text(">1abc_A mol:protein\nACDEFGHIK\n")
 
         seq = "ACDEFGHIK"
@@ -719,37 +771,43 @@ class TestConcurrencyRaceAndCoreIsolation:
             called.append(list(cmd))
             if "-A" in cmd:
                 out_file = cmd[cmd.index("-A") + 1]
-                with open(out_file, "w") as fout:
+                with _REAL_OPEN(out_file, "w") as fout:
                     fout.write("# STOCKHOLM 1.0\n//\n")
 
         monkeypatch.setattr(subprocess, "run", fake_run)
 
-        of3_chain, _ = _run_of3(msa_of3, tmp_path, ref_db, seq, "core_tpl", use_templates=True)
+        of3_chain, _ = _run_of3(
+            gcs, db_mount, db_paths, work_dir, seq, "core_tpl", use_templates=True
+        )
         assert len(called) == 1
         assert called[0][0] == "jackhmmer"
-        assert str(pdb_seqres_file) in called[0]
+        assert str(pdb_seqres_file.resolve()) in called[0]
         assert "--cpu" in called[0]
-        assert "of3_msas_cache" in of3_chain["main_msa_file_paths"][0]
+        assert "/core_msas/" in of3_chain["main_msa_file_paths"][0]
         assert of3_chain["template_alignment_file_path"].endswith("pdb_seqres.sto")
-        assert "of3_msas_cache" in of3_chain["template_alignment_file_path"]
-        assert list((nfs_mount / "shared_msas_cache").iterdir()) == []
+        assert "/core_msas/" in of3_chain["template_alignment_file_path"]
+        assert gcs.names_under("caches/shared_msas_cache/", _TEST_BUCKET) == set()
 
-    def test_unknown_model_format_raises_value_error(self, tmp_path, monkeypatch):
-        """Shared MSA component rejects unsupported model_format values."""
-        msa_of3, _, _ = _load_msa_funcs(monkeypatch)
-        _, ref_db = _setup_nfs(tmp_path)
-        in_path = tmp_path / "in.json"
-        in_path.write_text("{}")
-        out_path = tmp_path / "out.json"
+    def test_unknown_model_format_raises_value_error(self, tmp_path):
+        """Cloud Batch MSA runner rejects unsupported model_format values."""
+        gcs = _FakeGCSClient()
+        db_mount, db_paths, work_dir = _setup_db_mount(tmp_path)
         with pytest.raises(ValueError, match="Unsupported model_format"):
-            msa_of3(
-                query_json=_make_artifact(path=str(in_path), uri=str(in_path)),
-                ref_databases=ref_db,
-                updated_query_json=_make_artifact(path=str(out_path), uri=str(out_path)),
-                model_format="unknown_model",
+            run_msa_request(
+                {
+                    "model_format": "unknown_model",
+                    "query_gcs_uri": f"gs://{_TEST_BUCKET}/in.json",
+                    "output_query_gcs_uri": f"gs://{_TEST_BUCKET}/out.json",
+                    "response_gcs_uri": f"gs://{_TEST_BUCKET}/resp.json",
+                    "cache_bucket": _TEST_BUCKET,
+                    "db_mount_path": str(db_mount),
+                    "db_paths": db_paths,
+                    "work_dir": str(work_dir),
+                },
+                storage_client=gcs,
             )
 
-    def test_factory_preserves_distinct_images_and_kfp_install_across_models(
+    def test_factory_preserves_distinct_images_and_air_gapped_launchers_across_models(
         self, tmp_path, monkeypatch
     ):
         """Compiling OF3, Boltz-2, and ESMFold2 in sequence binds each model's image and model_format."""
@@ -762,10 +820,10 @@ class TestConcurrencyRaceAndCoreIsolation:
         monkeypatch.setenv("NFS_SERVER", "10.1.0.2")
         monkeypatch.setenv("NFS_PATH", "/datasets")
         monkeypatch.setenv("NFS_MOUNT_POINT", "/mnt/nfs/foldrun")
-        monkeypatch.setenv("NETWORK", "projects/123/global/networks/test-net")
         monkeypatch.setenv("OPENFOLD3_COMPONENTS_IMAGE", "of3-img:v1")
         monkeypatch.setenv("BOLTZ2_COMPONENTS_IMAGE", "boltz2-img:v1")
         monkeypatch.setenv("ESMFOLD2_COMPONENTS_IMAGE", "esmfold2-img:v1")
+        monkeypatch.setenv("BATCH_LAUNCHER_IMAGE", "launcher-img:v1")
 
         from foldrun_app.models.boltz2.utils.pipeline_utils import (
             load_vertex_pipeline as load_boltz2,
@@ -775,44 +833,39 @@ class TestConcurrencyRaceAndCoreIsolation:
         )
         from foldrun_app.models.of3.utils.pipeline_utils import load_vertex_pipeline as load_of3
 
-        specs = {}
+        compiled_specs = {}
         for name, pipe_fn in (
             ("of3", load_of3(enable_flex_start=False)),
             ("boltz2", load_boltz2(enable_flex_start=False)),
             ("esmfold2", load_esmfold2(enable_flex_start=False, use_msa=True)),
         ):
-            out_yaml = tmp_path / f"{name}_compiled.yaml"
+            out_yaml = tmp_path / f"{name}_batch_compiled.yaml"
             compiler.Compiler().compile(pipeline_func=pipe_fn, package_path=str(out_yaml))
-            specs[name] = yaml.safe_load(out_yaml.read_text(encoding="utf-8"))
+            compiled_specs[name] = yaml.safe_load(out_yaml.read_text(encoding="utf-8"))
 
-        for name, expected_img, expect_no_pip in (
-            ("of3", "of3-img:v1", False),
-            ("boltz2", "boltz2-img:v1", True),
-            ("esmfold2", "esmfold2-img:v1", True),
+        for name, expected_img in (
+            ("of3", "of3-img:v1"),
+            ("boltz2", "boltz2-img:v1"),
+            ("esmfold2", "esmfold2-img:v1"),
         ):
-            execs = specs[name]["deploymentSpec"]["executors"]
-            assert "exec-msa-pipeline" in execs
-            wps = specs[name]["components"]["comp-msa-pipeline"]["inputDefinitions"]["parameters"][
-                "worker_pool_specs"
-            ]["defaultValue"]
-            inner_spec = wps[0]["container_spec"]
-            assert inner_spec["image_uri"] == expected_img
-            cmd_joined = " ".join(inner_spec["command"])
-            if expect_no_pip:
-                assert "pip install" not in cmd_joined
-            else:
-                assert "pip install" in cmd_joined
-            task_params = specs[name]["root"]["dag"]["tasks"]["msa-pipeline"]["inputs"][
-                "parameters"
-            ]
+            execs = compiled_specs[name]["deploymentSpec"]["executors"]
+            assert "exec-batch-msa-launcher" in execs
+            assert "exec-msa-pipeline" not in execs
+            launcher_container = execs["exec-batch-msa-launcher"]["container"]
+            assert launcher_container["image"] == "launcher-img:v1"
+            assert "pip install" not in " ".join(launcher_container.get("command", []))
+            task_params = compiled_specs[name]["root"]["dag"]["tasks"]["batch-msa-launcher"][
+                "inputs"
+            ]["parameters"]
+            assert task_params["worker_image"]["runtimeValue"]["constant"] == expected_img
             assert task_params["model_format"]["runtimeValue"]["constant"] == name
 
     def test_lowercase_sequence_normalizes_query_row_dedup_and_cache_key(
         self, tmp_path, monkeypatch
     ):
         """Lowercase/mixed-case inputs hash canonically, emit uppercase A3M query row, and dedup exact hits."""
-        msa_of3, msa_boltz2, msa_esmfold2 = _load_msa_funcs(monkeypatch)
-        nfs_mount, ref_db = _setup_nfs(tmp_path)
+        gcs = _FakeGCSClient()
+        db_mount, db_paths, work_dir = _setup_db_mount(tmp_path)
         upper_seq = "ACDEFGHIK"
         seq_hash = hashlib.sha256(upper_seq.encode()).hexdigest()
         called_cmds: list[list[str]] = []
@@ -820,7 +873,7 @@ class TestConcurrencyRaceAndCoreIsolation:
         def _fake_run(cmd, check=True):
             called_cmds.append(cmd)
             out_path = cmd[cmd.index("-A") + 1]
-            with open(out_path, "w") as f:
+            with _REAL_OPEN(out_path, "w") as f:
                 f.write(
                     "# STOCKHOLM 1.0\n"
                     f"protein_{seq_hash} {upper_seq}\n"
@@ -833,272 +886,171 @@ class TestConcurrencyRaceAndCoreIsolation:
         monkeypatch.setattr(subprocess, "run", _fake_run)
 
         # Lowercase Boltz-2 input writes uppercase query row, deduplicates exact_dup, and warms canonical key
-        b2_prot, _ = _run_boltz2(msa_boltz2, tmp_path, ref_db, "acdefghik", "lower_b2")
+        b2_prot, _ = _run_boltz2(gcs, db_mount, db_paths, work_dir, "acdefghik", "lower_b2")
         assert len(called_cmds) == 2
-        a3m_text = open(b2_prot["msa"]).read()
+        a3m_text = gcs.get_text(b2_prot["msa"])
         assert a3m_text == f">protein_{seq_hash}\n{upper_seq}\n>homolog_1\nACDEFGHIL\n"
         assert "exact_dup" not in a3m_text
 
         # Mixed-case ESMFold2 and uppercase OF3 both hit the exact same canonical cache entry (0 calls)
-        esm_prot, _ = _run_esmfold2(msa_esmfold2, tmp_path, ref_db, "AcDeFgHiK", "mixed_esm")
-        of3_chain, _ = _run_of3(msa_of3, tmp_path, ref_db, upper_seq, "upper_of3", False)
+        esm_prot, _ = _run_esmfold2(gcs, db_mount, db_paths, work_dir, "AcDeFgHiK", "mixed_esm")
+        of3_chain, _ = _run_of3(gcs, db_mount, db_paths, work_dir, upper_seq, "upper_of3", False)
         assert len(called_cmds) == 2
         assert esm_prot["msa"] == b2_prot["msa"]
         assert of3_chain["main_msa_file_paths"] == [
-            str(nfs_mount / "shared_msas_cache" / f"protein_{seq_hash}" / "uniref90_hits.sto"),
-            str(nfs_mount / "shared_msas_cache" / f"protein_{seq_hash}" / "mgnify_hits.sto"),
+            protein_msa_cache_uri(_TEST_BUCKET, seq_hash, "uniref90_hits.sto"),
+            protein_msa_cache_uri(_TEST_BUCKET, seq_hash, "mgnify_hits.sto"),
         ]
 
     def test_null_sequence_is_skipped_without_invoking_hmmer(self, tmp_path, monkeypatch):
         """Explicit JSON/YAML null sequence does not coerce to literal 'None' or invoke jackhmmer."""
-        msa_of3, msa_boltz2, msa_esmfold2 = _load_msa_funcs(monkeypatch)
-        nfs_mount, ref_db = _setup_nfs(tmp_path)
+        gcs = _FakeGCSClient()
+        db_mount, db_paths, work_dir = _setup_db_mount(tmp_path)
         called: list[list[str]] = []
         monkeypatch.setattr(subprocess, "run", lambda cmd, check=True: called.append(cmd))
 
-        # OF3 with sequence: null
-        of3_in = tmp_path / "of3_null.json"
-        of3_out = tmp_path / "of3_null_out.json"
-        of3_in.write_text(
-            json.dumps(
-                {
-                    "queries": {
-                        "q": {
-                            "chains": [
-                                {"molecule_type": "protein", "chain_ids": ["A"], "sequence": None}
-                            ]
-                        }
-                    }
-                }
-            )
-        )
-        msa_of3(
-            query_json=_make_artifact(path=str(of3_in), uri=str(of3_in)),
-            ref_databases=ref_db,
-            updated_query_json=_make_artifact(path=str(of3_out), uri=str(of3_out)),
-            model_format="of3",
-            use_templates=True,
-        )
-
-        # Boltz-2 with sequence: null
-        b2_in = tmp_path / "b2_null.yaml"
-        b2_out = tmp_path / "b2_null_out.yaml"
-        b2_in.write_text(
-            yaml.dump({"version": 1, "sequences": [{"protein": {"id": "A", "sequence": None}}]})
-        )
-        msa_boltz2(
-            query_json=_make_artifact(path=str(b2_in), uri=str(b2_in)),
-            ref_databases=ref_db,
-            updated_query_json=_make_artifact(path=str(b2_out), uri=str(b2_out)),
-            model_format="boltz2",
-            use_templates=False,
-        )
-
-        # ESMFold2 with sequence: null
-        esm_in = tmp_path / "esm_null.json"
-        esm_out = tmp_path / "esm_null_out.json"
-        esm_in.write_text(json.dumps({"sequences": [{"protein": {"id": "A", "sequence": None}}]}))
-        msa_esmfold2(
-            query_json=_make_artifact(path=str(esm_in), uri=str(esm_in)),
-            ref_databases=ref_db,
-            updated_query_json=_make_artifact(path=str(esm_out), uri=str(esm_out)),
-            model_format="esmfold2",
-            use_templates=False,
-        )
+        _run_of3(gcs, db_mount, db_paths, work_dir, None, "null_of3", use_templates=True)
+        _run_boltz2(gcs, db_mount, db_paths, work_dir, None, "null_b2")
+        _run_esmfold2(gcs, db_mount, db_paths, work_dir, None, "null_esm")
 
         assert called == []
-        assert list((nfs_mount / "shared_msas_cache").iterdir()) == []
+        assert gcs.names_under("caches/shared_msas_cache/", _TEST_BUCKET) == set()
 
     def test_empty_db_metadata_falls_back_to_core_mode_without_running_hmmer(
         self, tmp_path, monkeypatch
     ):
-        """Empty uniref90/mgnify/pdb_seqres metadata must not match mount_path directory."""
-        msa_of3, msa_boltz2, msa_esmfold2 = _load_msa_funcs(monkeypatch)
-        nfs_mount = tmp_path / "nfs_empty_meta"
-        nfs_mount.mkdir()
-        ref_db = _make_artifact(
-            path=str(nfs_mount),
-            uri=str(nfs_mount),
-            metadata={"uniref90": "", "mgnify": "", "pdb_seqres": "", "rfam": "", "rnacentral": ""},
-        )
+        """Empty uniref90/mgnify/pdb_seqres metadata must not match db_mount_path directory."""
+        gcs = _FakeGCSClient()
+        db_mount = tmp_path / "db_empty_meta"
+        db_mount.mkdir()
+        work_dir = tmp_path / "work_empty_meta"
+        work_dir.mkdir()
+        db_paths = {"uniref90": "", "mgnify": "", "pdb_seqres": "", "rfam": "", "rnacentral": ""}
         called: list[list[str]] = []
         monkeypatch.setattr(subprocess, "run", lambda cmd, check=True: called.append(cmd))
 
-        of3_chain, _ = _run_of3(msa_of3, tmp_path, ref_db, "ACDEFGHIK", "empty_meta", True)
-        b2_prot, _ = _run_boltz2(msa_boltz2, tmp_path, ref_db, "ACDEFGHIK", "empty_meta")
-        esm_prot, _ = _run_esmfold2(msa_esmfold2, tmp_path, ref_db, "ACDEFGHIK", "empty_meta")
+        of3_chain, _ = _run_of3(gcs, db_mount, db_paths, work_dir, "ACDEFGHIK", "empty_meta", True)
+        b2_prot, _ = _run_boltz2(gcs, db_mount, db_paths, work_dir, "ACDEFGHIK", "empty_meta")
+        esm_prot, _ = _run_esmfold2(gcs, db_mount, db_paths, work_dir, "ACDEFGHIK", "empty_meta")
 
         assert called == []
-        assert "of3_msas_cache" in of3_chain["main_msa_file_paths"][0]
+        assert "/core_msas/" in of3_chain["main_msa_file_paths"][0]
         assert "template_alignment_file_path" not in of3_chain
         assert b2_prot["msa"] == "empty"
         assert esm_prot["msa"] == "empty"
-        assert list((nfs_mount / "shared_msas_cache").iterdir()) == []
+        assert gcs.names_under("caches/shared_msas_cache/", _TEST_BUCKET) == set()
 
     @pytest.mark.parametrize("model_name", ["boltz2", "esmfold2"])
-    def test_whitespace_padded_custom_msa_path_is_normalized_in_output(
+    def test_whitespace_padded_custom_gcs_msa_path_is_normalized_and_local_rejected(
         self, tmp_path, monkeypatch, model_name
     ):
-        """Pre-populated msa paths with surrounding whitespace are written back normalized."""
-        _, msa_boltz2, msa_esmfold2 = _load_msa_funcs(monkeypatch)
-        nfs_mount, ref_db = _setup_nfs(tmp_path / f"ws_{model_name}")
-        custom_a3m = nfs_mount / "custom_chain.a3m"
-        custom_a3m.write_text(">q\nACDEFGHIK\n")
-        padded = f"  {custom_a3m}\n"
+        """Pre-populated gs:// msa paths are stripped and preserved; local paths fail closed."""
+        gcs = _FakeGCSClient()
+        db_mount, db_paths, work_dir = _setup_db_mount(tmp_path / f"ws_{model_name}")
+        custom_uri = f"gs://{_TEST_BUCKET}/custom/chain.a3m"
+        gcs.put_text(custom_uri, ">q\nACDEFGHIK\n")
+        padded = f"  {custom_uri}\n"
 
         called: list[list[str]] = []
         monkeypatch.setattr(subprocess, "run", lambda cmd, check=True: called.append(cmd))
 
         if model_name == "boltz2":
-            in_path = tmp_path / "b2_ws.yaml"
-            out_path = tmp_path / "b2_ws_out.yaml"
-            in_path.write_text(
-                yaml.dump(
-                    {
-                        "version": 1,
-                        "sequences": [
-                            {"protein": {"id": "A", "sequence": "ACDEFGHIK", "msa": padded}}
-                        ],
-                    }
+            prot, _ = _run_boltz2(
+                gcs, db_mount, db_paths, work_dir, "ACDEFGHIK", "ws", {"msa": padded}
+            )
+            with pytest.raises(ValueError, match="Local MSA path"):
+                _run_boltz2(
+                    gcs, db_mount, db_paths, work_dir, "ACDEFGHIK", "local", {"msa": "/mnt/a.a3m"}
                 )
-            )
-            msa_boltz2(
-                query_json=_make_artifact(path=str(in_path), uri=str(in_path)),
-                ref_databases=ref_db,
-                updated_query_json=_make_artifact(path=str(out_path), uri=str(out_path)),
-                model_format="boltz2",
-                use_templates=False,
-            )
-            result_msa = yaml.safe_load(out_path.read_text())["sequences"][0]["protein"]["msa"]
         else:
-            in_path = tmp_path / "esm_ws.json"
-            out_path = tmp_path / "esm_ws_out.json"
-            in_path.write_text(
-                json.dumps(
-                    {
-                        "sequences": [
-                            {"protein": {"id": "A", "sequence": "ACDEFGHIK", "msa": padded}}
-                        ]
-                    }
+            prot, _ = _run_esmfold2(
+                gcs, db_mount, db_paths, work_dir, "ACDEFGHIK", "ws", {"msa": padded}
+            )
+            with pytest.raises(ValueError, match="Local MSA path"):
+                _run_esmfold2(
+                    gcs, db_mount, db_paths, work_dir, "ACDEFGHIK", "local", {"msa": "/mnt/a.a3m"}
                 )
-            )
-            msa_esmfold2(
-                query_json=_make_artifact(path=str(in_path), uri=str(in_path)),
-                ref_databases=ref_db,
-                updated_query_json=_make_artifact(path=str(out_path), uri=str(out_path)),
-                model_format="esmfold2",
-                use_templates=False,
-            )
-            result_msa = json.loads(out_path.read_text())["sequences"][0]["protein"]["msa"]
 
         assert called == []
-        assert result_msa == os.path.realpath(str(custom_a3m))
+        assert prot["msa"] == custom_uri
 
     def test_normalized_sequence_persisted_into_updated_query_json(self, tmp_path, monkeypatch):
         """Lowercase/whitespace sequences are written back normalized across all 3 models (fresh & pre-populated)."""
-        msa_of3, msa_boltz2, msa_esmfold2 = _load_msa_funcs(monkeypatch)
-        nfs_mount, ref_db = _setup_nfs(tmp_path / "norm_seq")
+        gcs = _FakeGCSClient()
+        db_mount, db_paths, work_dir = _setup_db_mount(tmp_path / "norm_seq")
         raw_seq = "  acdefghik \n"
         canonical_seq = "ACDEFGHIK"
-        custom_a3m = nfs_mount / "custom_norm.a3m"
-        custom_a3m.write_text(f">q\n{canonical_seq}\n")
+        custom_uri = f"gs://{_TEST_BUCKET}/custom/custom_norm.a3m"
+        gcs.put_text(custom_uri, f">q\n{canonical_seq}\n")
 
         monkeypatch.setattr(
             subprocess, "run", lambda cmd, check=True: _write_sto_for_cmd(cmd, canonical_seq)
         )
 
         # Fresh runs across all 3 models
-        of3_chain, _ = _run_of3(msa_of3, tmp_path, ref_db, raw_seq, "of3_fresh", False)
-        b2_prot, _ = _run_boltz2(msa_boltz2, tmp_path, ref_db, raw_seq, "b2_fresh")
-        esm_prot, _ = _run_esmfold2(msa_esmfold2, tmp_path, ref_db, raw_seq, "esm_fresh")
+        of3_chain, _ = _run_of3(gcs, db_mount, db_paths, work_dir, raw_seq, "of3_fresh", False)
+        b2_prot, _ = _run_boltz2(gcs, db_mount, db_paths, work_dir, raw_seq, "b2_fresh")
+        esm_prot, _ = _run_esmfold2(gcs, db_mount, db_paths, work_dir, raw_seq, "esm_fresh")
         assert of3_chain["sequence"] == canonical_seq
         assert b2_prot["sequence"] == canonical_seq
         assert esm_prot["sequence"] == canonical_seq
 
-        # Pre-populated MSA paths across OF3, Boltz-2 (empty & custom), and ESMFold2 (custom)
-        of3_in = tmp_path / "of3_pre.json"
-        of3_out = tmp_path / "of3_pre_out.json"
-        of3_in.write_text(
-            json.dumps(
-                {
-                    "queries": {
-                        "q": {
-                            "chains": [
-                                {
-                                    "molecule_type": "protein",
-                                    "chain_ids": ["A"],
-                                    "sequence": raw_seq,
-                                    "main_msa_file_paths": [str(custom_a3m)],
-                                }
-                            ]
-                        }
-                    }
-                }
-            )
+        # Pre-populated GCS MSA paths across OF3, Boltz-2 (empty & custom gs://), and ESMFold2 (custom gs://)
+        of3_pre, _ = _run_of3(
+            gcs,
+            db_mount,
+            db_paths,
+            work_dir,
+            raw_seq,
+            "of3_pre",
+            False,
+            {"main_msa_file_paths": [custom_uri]},
         )
-        msa_of3(
-            query_json=_make_artifact(path=str(of3_in), uri=str(of3_in)),
-            ref_databases=ref_db,
-            updated_query_json=_make_artifact(path=str(of3_out), uri=str(of3_out)),
-            model_format="of3",
-            use_templates=False,
-        )
-        assert (
-            json.loads(of3_out.read_text())["queries"]["q"]["chains"][0]["sequence"]
-            == canonical_seq
-        )
+        assert of3_pre["sequence"] == canonical_seq
 
-        b2_in = tmp_path / "b2_pre.yaml"
-        b2_out = tmp_path / "b2_pre_out.yaml"
-        b2_in.write_text(
-            yaml.dump(
+        b2_in_uri = f"gs://{_TEST_BUCKET}/runs/b2_pre/in.yaml"
+        b2_out_uri = f"gs://{_TEST_BUCKET}/runs/b2_pre/out.yaml"
+        b2_resp_uri = f"gs://{_TEST_BUCKET}/runs/b2_pre/resp.json"
+        gcs.put_text(
+            b2_in_uri,
+            yaml.safe_dump(
                 {
                     "version": 1,
                     "sequences": [
                         {"protein": {"id": "A", "sequence": raw_seq, "msa": "empty"}},
-                        {"protein": {"id": "B", "sequence": raw_seq, "msa": str(custom_a3m)}},
+                        {"protein": {"id": "B", "sequence": raw_seq, "msa": custom_uri}},
                     ],
                 }
-            )
+            ),
         )
-        msa_boltz2(
-            query_json=_make_artifact(path=str(b2_in), uri=str(b2_in)),
-            ref_databases=ref_db,
-            updated_query_json=_make_artifact(path=str(b2_out), uri=str(b2_out)),
-            model_format="boltz2",
-            use_templates=False,
+        run_msa_request(
+            {
+                "model_format": "boltz2",
+                "query_gcs_uri": b2_in_uri,
+                "output_query_gcs_uri": b2_out_uri,
+                "response_gcs_uri": b2_resp_uri,
+                "cache_bucket": _TEST_BUCKET,
+                "db_mount_path": str(db_mount),
+                "db_paths": db_paths,
+                "use_templates": False,
+                "work_dir": str(work_dir),
+            },
+            storage_client=gcs,
         )
-        b2_seqs = yaml.safe_load(b2_out.read_text())["sequences"]
+        b2_seqs = yaml.safe_load(gcs.get_text(b2_out_uri))["sequences"]
         assert b2_seqs[0]["protein"]["sequence"] == canonical_seq
         assert b2_seqs[1]["protein"]["sequence"] == canonical_seq
 
-        esm_in = tmp_path / "esm_pre.json"
-        esm_out = tmp_path / "esm_pre_out.json"
-        esm_in.write_text(
-            json.dumps(
-                {
-                    "sequences": [
-                        {"protein": {"id": "A", "sequence": raw_seq, "msa": str(custom_a3m)}}
-                    ]
-                }
-            )
+        esm_pre, _ = _run_esmfold2(
+            gcs, db_mount, db_paths, work_dir, raw_seq, "esm_pre", {"msa": custom_uri}
         )
-        msa_esmfold2(
-            query_json=_make_artifact(path=str(esm_in), uri=str(esm_in)),
-            ref_databases=ref_db,
-            updated_query_json=_make_artifact(path=str(esm_out), uri=str(esm_out)),
-            model_format="esmfold2",
-            use_templates=False,
-        )
-        assert (
-            json.loads(esm_out.read_text())["sequences"][0]["protein"]["sequence"] == canonical_seq
-        )
+        assert esm_pre["sequence"] == canonical_seq
 
     def test_trailing_hmmer_job_caps_cpus_at_min_when_first_db_smaller(self, tmp_path, monkeypatch):
         """When mgnify < uniref90 on disk, trailing pdb_seqres gets min(cpu0, cpu1) so active threads <= total."""
-        msa_of3, _, _ = _load_msa_funcs(monkeypatch)
         monkeypatch.setattr(os, "cpu_count", lambda: 8)
-        _, ref_db = _setup_nfs(tmp_path / "inverted_sizes")
+        gcs = _FakeGCSClient()
+        db_mount, db_paths, work_dir = _setup_db_mount(tmp_path / "inverted_sizes")
         seq = "ACDEFGHIK"
         real_getsize = os.path.getsize
 
@@ -1116,7 +1068,7 @@ class TestConcurrencyRaceAndCoreIsolation:
             "run",
             lambda cmd, check=True: (cmds.append(cmd), _write_sto_for_cmd(cmd, seq)),
         )
-        _run_of3(msa_of3, tmp_path / "inverted_sizes", ref_db, seq, "inv", use_templates=True)
+        _run_of3(gcs, db_mount, db_paths, work_dir, seq, "inv", use_templates=True)
         cpu_by_db = {os.path.basename(cmd[-1]): int(cmd[cmd.index("--cpu") + 1]) for cmd in cmds}
         assert cpu_by_db == {"mgnify.fasta": 2, "uniref90.fasta": 6, "pdb_seqres.fasta": 2}
         assert cpu_by_db["uniref90.fasta"] + cpu_by_db["pdb_seqres.fasta"] <= 8
@@ -1124,8 +1076,8 @@ class TestConcurrencyRaceAndCoreIsolation:
     @pytest.mark.parametrize("failing_db", ["mgnify.fasta", "uniref90.fasta"])
     def test_failed_hmmer_cancels_queued_pdb_seqres_job(self, tmp_path, monkeypatch, failing_db):
         """When either mgnify or uniref90 fails in a 3-job OF3 run, queued pdb_seqres is not started."""
-        msa_of3, _, _ = _load_msa_funcs(monkeypatch)
-        nfs_mount, ref_db = _setup_nfs(tmp_path / f"cancel_{failing_db}")
+        gcs = _FakeGCSClient()
+        db_mount, db_paths, work_dir = _setup_db_mount(tmp_path / f"cancel_{failing_db}")
         seq = "ACDEFGHIK"
         barrier = threading.Barrier(2, timeout=2.0)
         failed_started = threading.Event()
@@ -1147,16 +1099,16 @@ class TestConcurrencyRaceAndCoreIsolation:
         monkeypatch.setattr(subprocess, "run", _fake_run)
 
         with pytest.raises(subprocess.CalledProcessError):
-            _run_of3(msa_of3, tmp_path / f"cancel_{failing_db}", ref_db, seq, "fail", True)
+            _run_of3(gcs, db_mount, db_paths, work_dir, seq, "fail", True)
 
         assert "pdb_seqres.fasta" not in invoked_dbs
-        assert list((nfs_mount / "shared_msas_tmp").iterdir()) == []
-        assert list((nfs_mount / "shared_msas_cache").iterdir()) == []
+        assert list(work_dir.iterdir()) == []
+        assert gcs.names_under("caches/shared_msas_cache/", _TEST_BUCKET) == set()
 
     def test_lazy_a3m_skips_mgnify_sto_when_uniref90_fills_cap(self, tmp_path, monkeypatch):
         """When uniref90_hits.sto alone fills MAX_COMBINED_A3M_SEQS (16,384), mgnify_hits.sto is not opened."""
-        _, msa_boltz2, _ = _load_msa_funcs(monkeypatch)
-        _, ref_db = _setup_nfs(tmp_path / "lazy_skip")
+        gcs = _FakeGCSClient()
+        db_mount, db_paths, work_dir = _setup_db_mount(tmp_path / "lazy_skip")
         seq = "ACDEFGHIK"
         seq_hash = hashlib.sha256(seq.encode()).hexdigest()
 
@@ -1172,50 +1124,54 @@ class TestConcurrencyRaceAndCoreIsolation:
                     d = alphabet[idx % 20]
                     lines.append(f"UniRef_{idx} {a}{b}{c}{d}FGHIK\n")
                 lines.append("#=GC RF xxxxxxxxx\n//\n")
-                with open(out_sto, "w") as f:
+                with _REAL_OPEN(out_sto, "w") as f:
                     f.writelines(lines)
             else:
-                # Write a sentinel invalid file that would fail or be caught if opened
-                with open(out_sto, "w") as f:
+                with _REAL_OPEN(out_sto, "w") as f:
                     f.write("# STOCKHOLM 1.0\n//\n")
 
         monkeypatch.setattr(subprocess, "run", _write_deep_uniref)
 
-        real_open = open
         opened_mgnify_sto = False
 
         def _tracking_open(file, mode="r", *args, **kwargs):
             nonlocal opened_mgnify_sto
             if "r" in mode and str(file).endswith("mgnify_hits.sto"):
                 opened_mgnify_sto = True
-            return real_open(file, mode, *args, **kwargs)
+            return _REAL_OPEN(file, mode, *args, **kwargs)
 
         monkeypatch.setattr("builtins.open", _tracking_open)
-        prot_out, _ = _run_boltz2(msa_boltz2, tmp_path / "lazy_skip", ref_db, seq, "lazy")
+        prot_out, _ = _run_boltz2(gcs, db_mount, db_paths, work_dir, seq, "lazy")
 
         assert not opened_mgnify_sto
-        headers = [ln for ln in open(prot_out["msa"]).readlines() if ln.startswith(">")]
+        headers = [ln for ln in gcs.get_text(prot_out["msa"]).splitlines() if ln.startswith(">")]
         assert len(headers) == 16384
 
 
 class TestAF2CrossModelSharedMSACache:
-    """Verify bidirectional shared_msas_cache reuse between AF2 and OF3/Boltz-2/ESMFold2."""
+    """Verify bidirectional GCS shared_msas_cache reuse between AF2 and OF3/Boltz-2/ESMFold2."""
 
     def test_of3_warms_shared_cache_for_af2_and_af2_warms_for_of3_boltz2_esmfold2(
         self, tmp_path, monkeypatch
     ):
-        """OF3 -> AF2 skips uniref90/mgnify; AF2 -> OF3/Boltz-2/ESMFold2 runs 0 jackhmmer calls."""
-        import importlib.util
-        from pathlib import Path
-        from unittest import mock
-
+        """OF3 -> AF2 skips uniref90/mgnify via GCS pre-hydration; AF2 -> OF3/Boltz-2/ESMFold2 runs 0 jackhmmer calls."""
         from tests.unit.models.af2.test_alphafold_utils import _build_fake_alphafold_modules
 
-        msa_of3, msa_boltz2, msa_esmfold2 = _load_msa_funcs(monkeypatch)
-        nfs_mount, ref_db = _setup_nfs(tmp_path)
-        (nfs_mount / "small_bfd.fasta").write_text(">dummy\nACDEFGHIK\n")
-        (nfs_mount / "pdb70_a3m.ffdata").write_text("idx")
-        (nfs_mount / "obsolete.dat").write_text("")
+        gcs = _FakeGCSClient()
+        db_mount, db_paths, work_dir = _setup_db_mount(tmp_path)
+        (db_mount / "small_bfd.fasta").write_text(">dummy\nACDEFGHIK\n")
+        (db_mount / "pdb70_a3m.ffdata").write_text("idx")
+        (db_mount / "obsolete.dat").write_text("")
+        af2_db_paths = {
+            **db_paths,
+            "small_bfd": "small_bfd.fasta",
+            "pdb70": "pdb70",
+            "pdb_obsolete": "obsolete.dat",
+            "pdb_mmcif": ".",
+        }
+        # Note: _resolve_db_path rejects "." — create a real mmcif subdir
+        (db_mount / "mmcif_files").mkdir()
+        af2_db_paths["pdb_mmcif"] = "mmcif_files"
 
         seq_of3_first = "ACDEFGHIK"
         seq_af2_first = "MNPQRSTVW"
@@ -1287,6 +1243,7 @@ class TestAF2CrossModelSharedMSACache:
             )
 
             with (
+                mock.patch.dict(sys.modules, {"alphafold_utils": af_utils}),
                 mock.patch.object(
                     fake_af_mods["alphafold.data.tools.jackhmmer"],
                     "Jackhmmer",
@@ -1303,75 +1260,90 @@ class TestAF2CrossModelSharedMSACache:
                     return_value=fake_feat,
                 ),
             ):
-                # Direction 1: OF3 runs cold -> AF2 reuses shared uniref90 + mgnify (runs ONLY small_bfd)
-                _run_of3(msa_of3, tmp_path, ref_db, seq_of3_first, "of3_cold", use_templates=False)
+                # Direction 1: OF3 runs cold -> AF2 pre-hydrates shared GCS uniref90 + mgnify (runs ONLY small_bfd)
+                _run_of3(
+                    gcs,
+                    db_mount,
+                    db_paths,
+                    work_dir,
+                    seq_of3_first,
+                    "of3_cold",
+                    use_templates=False,
+                )
                 assert len(called_cmds) == 2
 
-                af2_fasta1 = tmp_path / "af2_warm.fasta"
-                af2_fasta1.write_text(f">from_of3\n{seq_of3_first}\n")
-                af_utils.run_data_pipeline(
-                    fasta_path=str(af2_fasta1),
-                    run_multimer_system=False,
-                    uniref90_database_path=str(nfs_mount / "uniref90.fasta"),
-                    mgnify_database_path=str(nfs_mount / "mgnify.fasta"),
-                    bfd_database_path="",
-                    small_bfd_database_path=str(nfs_mount / "small_bfd.fasta"),
-                    uniref30_database_path="",
-                    uniprot_database_path="",
-                    pdb70_database_path=str(nfs_mount / "pdb70"),
-                    obsolete_pdbs_path=str(nfs_mount / "obsolete.dat"),
-                    seqres_database_path=str(nfs_mount / "pdb_seqres.fasta"),
-                    mmcif_path=str(nfs_mount),
-                    max_template_date="2025-01-01",
-                    msa_output_path=str(tmp_path / "af2_warm_msas"),
-                    features_output_path=str(tmp_path / "af2_warm.pkl"),
-                    use_small_bfd=True,
-                    shared_msa_cache_dir=str(nfs_mount / "shared_msas_cache"),
-                    shared_msa_tmp_dir=str(nfs_mount / "shared_msas_tmp"),
+                seq1_uri = f"gs://{_TEST_BUCKET}/runs/af2_warm/input.fasta"
+                gcs.put_text(seq1_uri, f">from_of3\n{seq_of3_first}\n")
+                run_af2_request(
+                    {
+                        "sequence_gcs_uri": seq1_uri,
+                        "features_gcs_uri": f"gs://{_TEST_BUCKET}/runs/af2_warm/features.pkl",
+                        "msas_gcs_uri": f"gs://{_TEST_BUCKET}/runs/af2_warm/msas",
+                        "response_gcs_uri": f"gs://{_TEST_BUCKET}/runs/af2_warm/response.json",
+                        "cache_bucket": _TEST_BUCKET,
+                        "db_mount_path": str(db_mount),
+                        "db_paths": af2_db_paths,
+                        "model_preset": "monomer",
+                        "run_multimer_system": False,
+                        "use_small_bfd": True,
+                        "max_template_date": "2025-01-01",
+                        "msa_method": "jackhmmer",
+                        "work_dir": str(work_dir),
+                    },
+                    storage_client=gcs,
                 )
                 assert af2_jh_calls == ["small_bfd.fasta"]
 
-                # Direction 2: AF2 runs cold -> OF3, Boltz-2, and ESMFold2 reuse with 0 jackhmmer calls!
+                # Direction 2: AF2 runs cold -> promotes to GCS -> OF3, Boltz-2, ESMFold2 run 0 jackhmmer calls!
                 af2_jh_calls.clear()
                 called_cmds.clear()
-                af2_fasta2 = tmp_path / "af2_cold.fasta"
-                af2_fasta2.write_text(f">af2_first\n{seq_af2_first}\n")
-                af_utils.run_data_pipeline(
-                    fasta_path=str(af2_fasta2),
-                    run_multimer_system=False,
-                    uniref90_database_path=str(nfs_mount / "uniref90.fasta"),
-                    mgnify_database_path=str(nfs_mount / "mgnify.fasta"),
-                    bfd_database_path="",
-                    small_bfd_database_path=str(nfs_mount / "small_bfd.fasta"),
-                    uniref30_database_path="",
-                    uniprot_database_path="",
-                    pdb70_database_path=str(nfs_mount / "pdb70"),
-                    obsolete_pdbs_path=str(nfs_mount / "obsolete.dat"),
-                    seqres_database_path=str(nfs_mount / "pdb_seqres.fasta"),
-                    mmcif_path=str(nfs_mount),
-                    max_template_date="2025-01-01",
-                    msa_output_path=str(tmp_path / "af2_cold_msas"),
-                    features_output_path=str(tmp_path / "af2_cold.pkl"),
-                    use_small_bfd=True,
-                    shared_msa_cache_dir=str(nfs_mount / "shared_msas_cache"),
-                    shared_msa_tmp_dir=str(nfs_mount / "shared_msas_tmp"),
+                seq2_uri = f"gs://{_TEST_BUCKET}/runs/af2_cold/input.fasta"
+                gcs.put_text(seq2_uri, f">af2_first\n{seq_af2_first}\n")
+                run_af2_request(
+                    {
+                        "sequence_gcs_uri": seq2_uri,
+                        "features_gcs_uri": f"gs://{_TEST_BUCKET}/runs/af2_cold/features.pkl",
+                        "msas_gcs_uri": f"gs://{_TEST_BUCKET}/runs/af2_cold/msas",
+                        "response_gcs_uri": f"gs://{_TEST_BUCKET}/runs/af2_cold/response.json",
+                        "cache_bucket": _TEST_BUCKET,
+                        "db_mount_path": str(db_mount),
+                        "db_paths": af2_db_paths,
+                        "model_preset": "monomer",
+                        "run_multimer_system": False,
+                        "use_small_bfd": True,
+                        "max_template_date": "2025-01-01",
+                        "msa_method": "jackhmmer",
+                        "work_dir": str(work_dir),
+                    },
+                    storage_client=gcs,
                 )
                 assert set(af2_jh_calls) == {"mgnify.fasta", "uniref90.fasta", "small_bfd.fasta"}
 
                 of3_chain, _ = _run_of3(
-                    msa_of3, tmp_path, ref_db, seq_af2_first, "of3_warm", use_templates=False
+                    gcs,
+                    db_mount,
+                    db_paths,
+                    work_dir,
+                    seq_af2_first,
+                    "of3_warm",
+                    use_templates=False,
                 )
-                boltz_prot, _ = _run_boltz2(msa_boltz2, tmp_path, ref_db, seq_af2_first, "b2_warm")
+                boltz_prot, _ = _run_boltz2(
+                    gcs, db_mount, db_paths, work_dir, seq_af2_first, "b2_warm"
+                )
                 esm_prot, _ = _run_esmfold2(
-                    msa_esmfold2, tmp_path, ref_db, seq_af2_first, "esm_warm"
+                    gcs, db_mount, db_paths, work_dir, seq_af2_first, "esm_warm"
                 )
 
                 assert called_cmds == []
                 seq2_hash = hashlib.sha256(seq_af2_first.encode()).hexdigest()
-                cache_dir2 = nfs_mount / "shared_msas_cache" / f"protein_{seq2_hash}"
                 assert of3_chain["main_msa_file_paths"] == [
-                    str(cache_dir2 / "uniref90_hits.sto"),
-                    str(cache_dir2 / "mgnify_hits.sto"),
+                    protein_msa_cache_uri(_TEST_BUCKET, seq2_hash, "uniref90_hits.sto"),
+                    protein_msa_cache_uri(_TEST_BUCKET, seq2_hash, "mgnify_hits.sto"),
                 ]
-                assert boltz_prot["msa"] == str(cache_dir2 / "combined.a3m")
-                assert esm_prot["msa"] == str(cache_dir2 / "combined.a3m")
+                assert boltz_prot["msa"] == protein_msa_cache_uri(
+                    _TEST_BUCKET, seq2_hash, "combined.a3m"
+                )
+                assert esm_prot["msa"] == protein_msa_cache_uri(
+                    _TEST_BUCKET, seq2_hash, "combined.a3m"
+                )

@@ -40,6 +40,7 @@ dependencies = [
     "protobuf>=6.31.1,<7.0.0",
     "zstandard>=0.23.0",
     "foldrun-common",
+    "batch-runner",
 ]
 
 [project.optional-dependencies]
@@ -109,7 +110,7 @@ packages = [
 
 [tool.pytest.ini_options]
 addopts = ["--import-mode=importlib"]
-pythonpath = [".", "packages/foldrun-common"]
+pythonpath = [".", "packages/foldrun-common", "packages/batch-runner"]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
 python_classes = ["Test*"]
@@ -144,10 +145,11 @@ select = [
 ignore = ["E501", "C901", "B006", "RUF001", "B905"] # ignore line too long, too complex, unicode characters
 
 [tool.ruff.lint.isort]
-known-first-party = ["foldrun_app", "foldrun_common"]
+known-first-party = ["foldrun_app", "foldrun_common", "batch_runner"]
 
 [tool.uv.sources]
 foldrun-common = { path = "packages/foldrun-common" }
+batch-runner = { path = "packages/batch-runner" }
 
 [tool.ty]
 # ty is Astral's Rust-based type checker (same team as ruff/uv)

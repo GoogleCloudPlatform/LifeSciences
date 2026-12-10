@@ -76,7 +76,7 @@ def test_cloudbuild_yaml_is_valid_and_standalone_yamls_removed():
     assert CLOUDBUILD_YAML_PATH.exists(), f"Missing {CLOUDBUILD_YAML_PATH}"
     config = yaml.safe_load(CLOUDBUILD_YAML_PATH.read_text(encoding="utf-8"))
     assert isinstance(config, dict)
-    assert len(config.get("steps", [])) == 10
+    assert len(config.get("steps", [])) == 11
 
     for removed in (
         "src/foldrun-viewer/cloudbuild.yaml",
@@ -129,6 +129,7 @@ def test_cloudbuild_preserves_parallel_dag():
     build_ids = {
         "build-push-viewer",
         "build-push-analysis",
+        "build-push-batch-launcher",
         "build-push-af2-components",
         "build-push-of3-components",
         "build-push-boltz2-components",
@@ -140,6 +141,7 @@ def test_cloudbuild_preserves_parallel_dag():
     assert steps_by_id["deploy-viewer"]["waitFor"] == ["build-push-viewer"]
     assert steps_by_id["deploy-analysis"]["waitFor"] == ["build-push-analysis"]
     assert set(steps_by_id["deploy-agent-runtime"]["waitFor"]) == {
+        "build-push-batch-launcher",
         "build-push-af2-components",
         "build-push-of3-components",
         "build-push-boltz2-components",
@@ -452,31 +454,38 @@ def _flag_value(args: list[str], flag: str) -> str | None:
         ("viewer", "foldrun-viewer", "src/foldrun-viewer/Dockerfile", ".", None),
         ("analysis", "foldrun-analysis-job", "src/foldrun-analysis-job/Dockerfile", ".", None),
         (
+            "launcher",
+            "batch-launcher",
+            "src/batch-launcher/Dockerfile",
+            ".",
+            None,
+        ),
+        (
             "af2",
             "alphafold-components",
             "src/alphafold-components/Dockerfile",
-            "src/alphafold-components",
+            ".",
             "AF2_VERSION=",
         ),
         (
             "of3",
             "openfold3-components",
             "src/openfold3-components/Dockerfile",
-            "src/openfold3-components",
+            ".",
             "OF3_VERSION=",
         ),
         (
             "boltz2",
             "boltz2-components",
             "src/boltz2-components/Dockerfile",
-            "src/boltz2-components",
+            ".",
             None,
         ),
         (
             "esmfold2",
             "esmfold2-components",
             "src/esmfold2-components/Dockerfile",
-            "src/esmfold2-components",
+            ".",
             None,
         ),
     ],
@@ -708,11 +717,17 @@ def test_deploy_and_register_agent_scripts(tmp_path: Path):
     assert uvx_calls[0]["argv"][1] == "deploy"
     env_flag = _flag_value(uvx_calls[0]["argv"], "--update-env-vars")
     assert env_flag is not None
+    assert (
+        "BATCH_LAUNCHER_IMAGE=us-central1-docker.pkg.dev/test-project/foldrun-repo/batch-launcher:sha-999"
+        in env_flag
+    )
     assert "alphafold-components:sha-999" in env_flag
     assert "openfold3-components:sha-999" in env_flag
     assert "boltz2-components:sha-999" in env_flag
     assert "esmfold2-components:sha-999" in env_flag
     assert "AF3_ENDPOINT_LOCATION=us-central1" in env_flag
+    assert "GCP_PROJECT_ID=test-project" in env_flag
+    assert "BATCH_MSA_SA_EMAIL=batch-msa-sa@test-project.iam.gserviceaccount.com" in env_flag
 
     assert uvx_calls[1]["argv"][1:3] == ["publish", "gemini-enterprise"]
     assert uvx_calls[1]["gcp_proj"] == "test-project"
@@ -723,10 +738,22 @@ def test_deploy_and_register_agent_scripts(tmp_path: Path):
     ("build_target", "image_tag", "expected_keys", "omitted_keys"),
     [
         (
+            "launcher",
+            "v2.3.4",
+            {"BATCH_LAUNCHER_IMAGE"},
+            {
+                "ALPHAFOLD_COMPONENTS_IMAGE",
+                "OPENFOLD3_COMPONENTS_IMAGE",
+                "BOLTZ2_COMPONENTS_IMAGE",
+                "ESMFOLD2_COMPONENTS_IMAGE",
+            },
+        ),
+        (
             "of3",
             "v9.9.9",
             {"OPENFOLD3_COMPONENTS_IMAGE"},
             {
+                "BATCH_LAUNCHER_IMAGE",
                 "ALPHAFOLD_COMPONENTS_IMAGE",
                 "BOLTZ2_COMPONENTS_IMAGE",
                 "ESMFOLD2_COMPONENTS_IMAGE",
@@ -736,13 +763,18 @@ def test_deploy_and_register_agent_scripts(tmp_path: Path):
             "af2,boltz2",
             "sha-abc",
             {"ALPHAFOLD_COMPONENTS_IMAGE", "BOLTZ2_COMPONENTS_IMAGE"},
-            {"OPENFOLD3_COMPONENTS_IMAGE", "ESMFOLD2_COMPONENTS_IMAGE"},
+            {
+                "BATCH_LAUNCHER_IMAGE",
+                "OPENFOLD3_COMPONENTS_IMAGE",
+                "ESMFOLD2_COMPONENTS_IMAGE",
+            },
         ),
         (
             "viewer",
             "sha-abc",
             set(),
             {
+                "BATCH_LAUNCHER_IMAGE",
                 "ALPHAFOLD_COMPONENTS_IMAGE",
                 "OPENFOLD3_COMPONENTS_IMAGE",
                 "BOLTZ2_COMPONENTS_IMAGE",
@@ -754,6 +786,7 @@ def test_deploy_and_register_agent_scripts(tmp_path: Path):
             "v1.2.3",
             set(),
             {
+                "BATCH_LAUNCHER_IMAGE",
                 "ALPHAFOLD_COMPONENTS_IMAGE",
                 "OPENFOLD3_COMPONENTS_IMAGE",
                 "BOLTZ2_COMPONENTS_IMAGE",
@@ -764,6 +797,7 @@ def test_deploy_and_register_agent_scripts(tmp_path: Path):
             "of3",
             "latest",
             {
+                "BATCH_LAUNCHER_IMAGE",
                 "ALPHAFOLD_COMPONENTS_IMAGE",
                 "OPENFOLD3_COMPONENTS_IMAGE",
                 "BOLTZ2_COMPONENTS_IMAGE",
@@ -1421,3 +1455,316 @@ def test_agent_selected_rejects_invalid_skip_agent(tmp_path: Path, bad_skip_agen
     assert sh_res.returncode == 1, f"sh accepted SKIP_AGENT={bad_skip_agent!r}"
     assert "Invalid SKIP_AGENT" in sh_res.stderr
     assert _read_jsonl(mocks["uvx_log"]) == []
+
+
+def test_deploy_all_accepts_launcher_build_target_cloudbuild_and_local(tmp_path: Path):
+    """Verify deploy-all.sh accepts --build-target=launcher for both Cloud Build and local runner."""
+    cb_dir = tmp_path / "cb"
+    cb_dir.mkdir()
+    res_cb, cb_args, _ = _run_deploy_all(
+        cb_dir,
+        [
+            "test-project",
+            "us-central1",
+            "--steps",
+            "build",
+            "--build-target=launcher",
+            "--image-tag=v1.0.0",
+        ],
+    )
+    assert res_cb.returncode == 0, res_cb.stderr
+    subs_raw = _flag_value(cb_args, "--substitutions")
+    assert subs_raw is not None
+    subs = _parse_substitutions_flag(subs_raw)
+    assert subs["_BUILD_TARGET"] == "launcher"
+    assert subs["_IMAGE_TAG"] == "v1.0.0"
+
+    local_dir = tmp_path / "local"
+    local_dir.mkdir()
+    res_local, local_submit, local_mocks = _run_deploy_all(
+        local_dir,
+        [
+            "test-project",
+            "us-central1",
+            "--steps",
+            "build",
+            "--runner=local",
+            "--build-target=launcher",
+            "--image-tag=v1.0.0",
+            "--skip-agent",
+        ],
+    )
+    assert res_local.returncode == 0, res_local.stderr
+    assert local_submit == []
+    docker_calls = _read_jsonl(local_mocks["docker_log"])
+    assert [c["argv"][0] for c in docker_calls] == ["pull", "build", "push"]
+    assert (
+        "us-central1-docker.pkg.dev/test-project/foldrun-repo/batch-launcher:v1.0.0"
+        in docker_calls[2]["argv"]
+    )
+
+
+def test_component_and_launcher_dockerfiles_bake_batch_runner_and_kfp_contracts():
+    """Verify batch-launcher and all 4 model component Dockerfiles bake required Phase 1 contracts."""
+    launcher_df = (FOLDRUN_ROOT / "src/batch-launcher/Dockerfile").read_text(encoding="utf-8")
+    assert "FROM python:3.13-slim@sha256:" in launcher_df
+    assert "--require-hashes" in launcher_df
+    assert "USER appuser" in launcher_df
+    assert (
+        "COPY foldrun-agent/packages/batch-runner/batch_runner "
+        "/opt/batch_runner/batch_runner" in launcher_df
+    )
+    assert "PYTHONPATH=/opt/batch_runner" in launcher_df
+    for expected in (
+        "kfp.dsl.executor_main",
+        "batch_runner.batch_launcher",
+        "batch_runner.pickle_audit",
+        "batch_runner.gcs_cache",
+        "batch_runner.af2_runner",
+        "google.cloud.batch_v1alpha",
+        "google.cloud.storage",
+        "google.cloud.logging",
+        "google.cloud.compute_v1",
+        "yaml",
+    ):
+        assert expected in launcher_df, f"batch-launcher Dockerfile missing {expected}"
+
+    for rel in (
+        "src/alphafold-components/Dockerfile",
+        "src/openfold3-components/Dockerfile",
+        "src/boltz2-components/Dockerfile",
+        "src/esmfold2-components/Dockerfile",
+    ):
+        text = (FOLDRUN_ROOT / rel).read_text(encoding="utf-8")
+        assert (
+            "COPY foldrun-agent/packages/batch-runner/batch_runner "
+            "/opt/batch_runner/batch_runner" in text
+        ), f"{rel} missing batch-runner COPY"
+        assert "/opt/batch_runner" in text and "PYTHONPATH=" in text, (
+            f"{rel} missing PYTHONPATH=/opt/batch_runner"
+        )
+        assert "batch_runner.cli" in text, f"{rel} missing batch runner contract check"
+        assert "google.cloud.storage" in text, f"{rel} missing google.cloud.storage contract check"
+        assert "python3 -m kfp.dsl.executor_main --help" in text, (
+            f"{rel} missing baked KFP executor contract check"
+        )
+
+
+def test_all_dockerfiles_run_as_non_root_without_venv_layer_bloat():
+    """Verify every Dockerfile under applications/protein-structure-prediction runs non-root cleanly."""
+    all_dockerfiles = sorted(FOLDRUN_ROOT.rglob("Dockerfile"))
+    assert len(all_dockerfiles) == 8, f"Expected 8 Dockerfiles, found {all_dockerfiles}"
+
+    for df_path in all_dockerfiles:
+        rel = df_path.relative_to(FOLDRUN_ROOT).as_posix()
+        lines = [
+            ln.strip()
+            for ln in df_path.read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.lstrip().startswith("#")
+        ]
+        user_lines = [ln for ln in lines if ln.upper().startswith("USER ")]
+        assert user_lines, f"{rel} must define a non-root USER directive"
+        final_user = user_lines[-1].split(None, 1)[1].strip().lower()
+        assert final_user not in ("root", "0", "0:0"), (
+            f"{rel} final USER must be non-root, got {final_user!r}"
+        )
+
+    for rel in (
+        "src/alphafold-components/Dockerfile",
+        "src/openfold3-components/Dockerfile",
+        "src/boltz2-components/Dockerfile",
+        "src/esmfold2-components/Dockerfile",
+    ):
+        text = (FOLDRUN_ROOT / rel).read_text(encoding="utf-8")
+        assert "--uid 10001" in text and "--gid 10001" in text, (
+            f"{rel} must create appuser at UID/GID 10001 (avoiding Ubuntu 24.04 UID 1000 collision)"
+        )
+        assert "USER appuser" in text, f"{rel} missing USER appuser"
+        assert "os.geteuid() == 10001" in text, (
+            f"{rel} build-time contract check must verify non-root UID 10001"
+        )
+        # Build-time contract checks must execute AFTER USER appuser
+        user_idx = text.index("USER appuser")
+        kfp_check_idx = text.index("python3 -m kfp.dsl.executor_main --help")
+        assert kfp_check_idx > user_idx, (
+            f"{rel} must run its build-time contract check after USER appuser"
+        )
+        # Avoid OverlayFS layer duplication from chown -R over multi-GB Python/Pixi environments
+        for big_dir in ("/opt/conda", "/opt/pixi-project", "/opt/venv"):
+            assert f"chown -R appuser:appuser {big_dir}" not in text, (
+                f"{rel} must not chown -R {big_dir} (causes multi-GB layer duplication)"
+            )
+        # Runtime writable caches must never point at root-owned /opt/pixi-project or /mnt/nfs
+        assert "TRITON_CACHE_DIR=${OF3_ENV_PREFIX}" not in text, (
+            f"{rel} TRITON_CACHE_DIR must point to a writable path, not root-owned OF3_ENV_PREFIX"
+        )
+        assert "TORCH_EXTENSIONS_DIR=${OF3_ENV_PREFIX}" not in text, (
+            f"{rel} TORCH_EXTENSIONS_DIR must point to a writable path, not root-owned OF3_ENV_PREFIX"
+        )
+        assert "HF_HOME=/mnt/nfs/" not in text, (
+            f"{rel} HF_HOME must point to a writable path, not legacy /mnt/nfs/"
+        )
+        assert ":/root/.pixi/bin:" not in text, (
+            f"{rel} runtime PATH must not include root-only /root/.pixi/bin"
+        )
+        # Ensure non-root HOME / XDG_CACHE_HOME are not set before root package-install layers
+        if "pixi install" in text:
+            assert text.index("XDG_CACHE_HOME=/tmp/cache") > text.index("useradd "), (
+                f"{rel} must set XDG_CACHE_HOME after root pixi install + useradd"
+            )
+            assert text.index("HOME=/home/appuser") > text.index("useradd "), (
+                f"{rel} must set HOME=/home/appuser after root pixi install + useradd"
+            )
+
+
+def test_dockerignore_recursively_excludes_nested_secrets_and_env_files():
+    """Root .dockerignore recursively excludes .env, keys, and credential JSONs for '.' contexts."""
+    dockerignore_lines = {
+        line.strip()
+        for line in (FOLDRUN_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    }
+    for required in (
+        "**/.env",
+        "**/.env.*",
+        "**/*.pem",
+        "**/*.key",
+        "**/service-account*.json",
+        "**/credentials*.json",
+    ):
+        assert required in dockerignore_lines, f".dockerignore missing recursive rule {required!r}"
+
+
+def test_deploy_all_and_cloudbuild_forward_storage_backend_override(tmp_path: Path):
+    """STORAGE_BACKEND override propagates through both Cloud Build and local runners."""
+    cfg = yaml.safe_load(CLOUDBUILD_YAML_PATH.read_text(encoding="utf-8"))
+    deploy_agent_step = next(s for s in cfg["steps"] if s["id"] == "deploy-agent-runtime")
+    assert "STORAGE_BACKEND=${_STORAGE_BACKEND}" in deploy_agent_step["env"]
+    assert "_STORAGE_BACKEND" in cfg["substitutions"]
+    for removed in ("_MSA_EXECUTION_BACKEND", "_PREDICT_EXECUTION_BACKEND"):
+        assert removed not in cfg["substitutions"]
+
+    override_env = {
+        "STORAGE_BACKEND": "nfs",
+    }
+
+    # 1. Default --runner=cloudbuild forwards _STORAGE_BACKEND substitution
+    cb_dir = tmp_path / "cb_backends"
+    cb_dir.mkdir()
+    res_cb, cb_args, _ = _run_deploy_all(
+        cb_dir,
+        ["test-project", "us-central1", "--steps", "build", "--build-target=agent"],
+        extra_env=override_env,
+    )
+    assert res_cb.returncode == 0, res_cb.stderr
+    subs_raw = _flag_value(cb_args, "--substitutions")
+    assert subs_raw is not None
+    subs = _parse_substitutions_flag(subs_raw)
+    assert subs["_STORAGE_BACKEND"] == "nfs"
+    assert "_MSA_EXECUTION_BACKEND" not in subs
+    assert "_PREDICT_EXECUTION_BACKEND" not in subs
+
+    # 2. --runner=local passes STORAGE_BACKEND override to deploy-agent.sh -> --update-env-vars
+    local_dir = tmp_path / "local_backends"
+    local_dir.mkdir()
+    res_local, _, local_mocks = _run_deploy_all(
+        local_dir,
+        [
+            "test-project",
+            "us-central1",
+            "--steps",
+            "build",
+            "--runner=local",
+            "--build-target=agent",
+        ],
+        extra_env=override_env,
+    )
+    assert res_local.returncode == 0, res_local.stderr
+    uvx_calls = _read_jsonl(local_mocks["uvx_log"])
+    assert uvx_calls, "Expected deploy-agent.sh to invoke uvx deploy"
+    env_flag = _flag_value(uvx_calls[0]["argv"], "--update-env-vars")
+    assert env_flag is not None
+    assert "STORAGE_BACKEND=nfs" in env_flag
+    assert "MSA_EXECUTION_BACKEND=" not in env_flag
+    assert "PREDICT_EXECUTION_BACKEND=" not in env_flag
+
+
+@pytest.mark.parametrize(
+    ("env_key", "bad_val", "err_match"),
+    [
+        ("STORAGE_BACKEND", "hyperdisk_ml", "Invalid STORAGE_BACKEND"),
+        ("STORAGE_BACKEND", "nfs,EVIL=1", "Invalid STORAGE_BACKEND"),
+    ],
+)
+def test_deploy_scripts_reject_invalid_storage_backend_env_vars(
+    tmp_path: Path, env_key: str, bad_val: str, err_match: str
+):
+    """deploy-all.sh and scripts/ci/deploy-agent.sh reject unallowlisted STORAGE_BACKEND overrides."""
+    cb_dir = tmp_path / "cb_bad"
+    cb_dir.mkdir()
+    res_cb, _, _ = _run_deploy_all(
+        cb_dir,
+        ["test-project", "us-central1", "--steps", "build", "--build-target=agent"],
+        extra_env={env_key: bad_val},
+    )
+    assert res_cb.returncode != 0
+    assert err_match in res_cb.stderr
+
+    local_dir = tmp_path / "local_bad"
+    local_dir.mkdir()
+    mocks = _setup_mock_bin(local_dir)
+    app_dir = _copy_isolated_app(local_dir)
+    env = {
+        "PATH": f"{mocks['bin_dir']}:/usr/bin:/bin",
+        "PROJECT_ID": "test-project",
+        "REGION": "us-central1",
+        "BUCKET_NAME": "test-bucket",
+        "DATABASES_BUCKET": "test-dbs-bucket",
+        "FILESTORE_ID": "test-nfs",
+        "AGENT_SA_EMAIL": "foldrun-agent-sa@test-project.iam.gserviceaccount.com",
+        "PIPELINES_SA_EMAIL": "pipelines-sa@test-project.iam.gserviceaccount.com",
+        "BUILD_TARGET": "agent",
+        "IMAGE_TAG": "latest",
+        env_key: bad_val,
+    }
+    res_agent = subprocess.run(
+        ["bash", str(app_dir / "scripts" / "ci" / "deploy-agent.sh")],
+        cwd=str(app_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_agent.returncode != 0
+    assert err_match in res_agent.stderr
+    assert _read_jsonl(mocks["uvx_log"]) == []
+
+
+def test_kfp_components_avoid_metadata_preserving_shutil_copies():
+    """KFP @dsl.component files must use shutil.copyfile, not copy2/copy/copytree/move.
+
+    Gemini Platform mounts /gcs via GCSFuse with uid=0 ownership (dir_mode=777,
+    file_mode=666). Under non-root UID 10001 containers, shutil.copy2 (utime+chmod),
+    shutil.copy (chmod), shutil.copytree (copystat), and cross-device shutil.move
+    raise PermissionError (EPERM) when writing to /gcs artifact paths.
+    """
+    forbidden_re = re.compile(r"\bshutil\.(copy2|copy|copytree|move|copystat|copymode)\s*\(")
+    agent_app = FOLDRUN_ROOT / "foldrun-agent" / "foldrun_app"
+    checked = 0
+    offenders: list[str] = []
+
+    for py_file in sorted(agent_app.rglob("*.py")):
+        text = py_file.read_text(encoding="utf-8")
+        if "@dsl.component" not in text:
+            continue
+        checked += 1
+        for m in forbidden_re.finditer(text):
+            line_no = text.count("\n", 0, m.start()) + 1
+            offenders.append(f"{py_file.relative_to(FOLDRUN_ROOT)}:{line_no}: {m.group(0)}")
+
+    assert checked >= 5, f"Expected at least 5 @dsl.component files, found {checked}"
+    assert not offenders, (
+        "Use shutil.copyfile() instead of metadata-preserving shutil calls in KFP components "
+        "(GCSFuse /gcs mounts reject utime/chmod under non-root containers):\n"
+        + "\n".join(offenders)
+    )

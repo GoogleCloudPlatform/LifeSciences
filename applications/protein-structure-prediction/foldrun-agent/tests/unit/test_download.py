@@ -739,6 +739,20 @@ class TestDatabaseSetupScripts:
         res = subprocess.run(["bash", "-e", "-c", checksum_block], capture_output=True, text=True)
         assert res.returncode != 0
 
+    def test_boltz2_cache_retains_mols_tar_for_fast_gcs_staging(self):
+        """boltz2_cache extracts mols.tar for NFS rollback while retaining mols.tar for GCS predict staging."""
+        manifest = load_manifest()
+        script = build_script(
+            "boltz2_cache", manifest["databases"]["boltz2_cache"], "/mnt/nfs/foldrun/boltz2/cache"
+        )
+        assert (
+            "tar -xf /mnt/nfs/foldrun/boltz2/cache/mols.tar --no-same-owner --no-same-permissions -C /mnt/nfs/foldrun/boltz2/cache"
+            in script
+        )
+        assert not any("rm " in line and "mols.tar" in line for line in script.splitlines()), (
+            f"boltz2_cache script must not delete mols.tar:\n{script}"
+        )
+
     def test_mmseqs2_conversion_pins_tagged_release_and_verifies_sha256(self):
         """submit_mmseqs2_conversions uses a tagged MMseqs2 release with SHA-256 verification."""
         from unittest.mock import patch
@@ -774,3 +788,78 @@ class TestDatabaseSetupScripts:
                 "rm -rf /mnt/localssd && ln -sfnT '/mnt/nfs/foldrun/uniref90/mmseqs_scratch' /mnt/localssd"
                 in script
             )
+
+    def test_tar_extractions_strip_upstream_owner_and_permissions(self):
+        """All tar-extracted databases (pdb70, uniref30, bfd, etc.) pass --no-same-owner --no-same-permissions."""
+        manifest = load_manifest()
+        for db_name in ("pdb70", "uniref30", "bfd", "alphafold_params", "boltz2_cache"):
+            script = build_script(
+                db_name, manifest["databases"][db_name], f"/mnt/nfs/foldrun/{db_name}"
+            )
+            assert "--no-same-owner --no-same-permissions" in script, (
+                f"{db_name} must strip upstream tar owner/permissions:\n{script}"
+            )
+
+    def test_submit_fix_permissions_builds_world_readable_script(self):
+        """submit_fix_permissions normalizes only non-world-readable files and skips lost+found."""
+        from unittest.mock import patch
+
+        from foldrun_app.core.download import submit_fix_permissions
+
+        with patch("foldrun_app.core.batch.submit_batch_job") as mock_submit:
+            mock_submit.return_value = {
+                "job_id": "psp-fix-nfs-perms-1",
+                "job_name": "projects/proj/locations/us-central1/jobs/psp-fix-nfs-perms-1",
+                "console_url": "http://test",
+            }
+            out = submit_fix_permissions(
+                project_id="proj",
+                region="us-central1",
+                zone="us-central1-a",
+                filestore_ip="10.0.0.1",
+                filestore_network="default",
+                nfs_share="datasets",
+                nfs_mount="/mnt/nfs/foldrun",
+                db_names=["pdb70", "uniref30"],
+            )
+            assert out["status"] == "submitted"
+            assert out["target_dirs"] == ["/mnt/nfs/foldrun/pdb70", "/mnt/nfs/foldrun/uniref30"]
+            script = mock_submit.call_args.kwargs["script"]
+            assert "-name 'lost+found' -prune" in script
+            assert "chmod a+rX /mnt/nfs/foldrun/pdb70" in script
+            assert "chmod a+rX /mnt/nfs/foldrun/uniref30" in script
+            assert mock_submit.call_args.kwargs["labels"]["task"] == "fix-nfs-permissions"
+
+            with pytest.raises(ValueError, match="Invalid nfs_mount"):
+                submit_fix_permissions(
+                    project_id="proj",
+                    region="us-central1",
+                    zone="us-central1-a",
+                    filestore_ip="10.0.0.1",
+                    filestore_network="default",
+                    nfs_share="datasets",
+                    nfs_mount="/mnt/nfs/../etc",
+                )
+
+            with pytest.raises(ValueError, match="Invalid nfs_mount"):
+                submit_fix_permissions(
+                    project_id="proj",
+                    region="us-central1",
+                    zone="us-central1-a",
+                    filestore_ip="10.0.0.1",
+                    filestore_network="default",
+                    nfs_share="datasets",
+                    nfs_mount="/mnt/nfs/foldrun\nwhoami",
+                )
+
+            skipped = submit_fix_permissions(
+                project_id="proj",
+                region="us-central1",
+                zone="us-central1-a",
+                filestore_ip="10.0.0.1",
+                filestore_network="default",
+                nfs_share="datasets",
+                nfs_mount="/mnt/nfs/foldrun",
+                db_names=["nonexistent_db"],
+            )
+            assert skipped["status"] == "skipped"

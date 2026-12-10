@@ -90,7 +90,18 @@ def test_valid_pipeline_job_id_accepted(valid_id):
 
     mock_client.list_custom_jobs.side_effect = fake_list_custom_jobs
 
-    with patch("google.cloud.aiplatform_v1.JobServiceClient", return_value=mock_client):
+    mock_batch_client = MagicMock()
+    mock_batch_client.list_jobs.return_value = []
+    mock_pipeline_client = MagicMock()
+    mock_pipeline_client.list_pipeline_jobs.return_value = []
+
+    with (
+        patch("google.cloud.aiplatform_v1.JobServiceClient", return_value=mock_client),
+        patch(
+            "google.cloud.aiplatform_v1.PipelineServiceClient", return_value=mock_pipeline_client
+        ),
+        patch("google.cloud.batch_v1alpha.BatchServiceClient", return_value=mock_batch_client),
+    ):
         result = get_actual_costs(
             project_id="test-project",
             region="us-central1",

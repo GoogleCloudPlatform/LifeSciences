@@ -390,6 +390,10 @@ class TestKFPSubmissionAndFilestoreNetwork:
         def _fake_compile(_self, pipeline_func, package_path):
             observed_env["NETWORK"] = os.environ.get("NETWORK")
             observed_env["NFS_SERVER"] = os.environ.get("NFS_SERVER")
+            observed_env["STORAGE_BACKEND"] = os.environ.get("STORAGE_BACKEND")
+            observed_env["BATCH_INSTANCE_TEMPLATE_URL"] = os.environ.get(
+                "BATCH_INSTANCE_TEMPLATE_URL"
+            )
             with open(package_path, "w", encoding="utf-8") as f:
                 f.write("{}")
 
@@ -397,8 +401,14 @@ class TestKFPSubmissionAndFilestoreNetwork:
         mock_pipeline_job.resource_name = (
             "projects/test-project/locations/us-central1/pipelineJobs/run-1"
         )
+        expected_template_url = "projects/test-project/global/instanceTemplates/foldrun-batch-n4"
 
         with (
+            patch.object(
+                tool,
+                "_prepare_batch_msa_template",
+                return_value=expected_template_url,
+            ) as mock_prepare_tmpl,
             patch("kfp.compiler.Compiler.compile", new=_fake_compile),
             patch(
                 "foldrun_app.core.kfp_tools.vertex_ai.PipelineJob",
@@ -420,7 +430,17 @@ class TestKFPSubmissionAndFilestoreNetwork:
             )
 
         assert result is mock_pipeline_job
-        assert observed_env == {"NETWORK": expected_net, "NFS_SERVER": "10.1.0.2"}
+        mock_prepare_tmpl.assert_called_once_with(
+            machine_type="n4-standard-8",
+            filestore_network=expected_net,
+            is_gpu=False,
+        )
+        assert observed_env == {
+            "NETWORK": None,
+            "NFS_SERVER": "10.1.0.2",
+            "STORAGE_BACKEND": "nfs",
+            "BATCH_INSTANCE_TEMPLATE_URL": expected_template_url,
+        }
         mock_pj_cls.assert_called_once()
         mock_pipeline_job.submit.assert_called_once_with(
             service_account="pipelines@test-project.iam.gserviceaccount.com"
@@ -478,3 +498,22 @@ class TestKFPSubmissionAndFilestoreNetwork:
 
         mock_info.assert_not_called()
         assert (ip, net) == ("10.1.0.2", "projects/123456/global/networks/foldrun-network")
+
+    def test_validate_embedded_alignment_path_fails_closed_on_missing_bucket_and_whitespace(
+        self, isolated_env, monkeypatch
+    ):
+        """Embedded alignment URI validator rejects whitespace and missing pipeline bucket."""
+        from foldrun_app.models.of3.base import OF3Tool
+
+        tool = OF3Tool({"name": "of3_test"}, OF3Config())
+        with pytest.raises(ValueError, match="must not contain whitespace"):
+            tool._validate_embedded_alignment_path(
+                "gs://test-bucket/msas/bad path.sto", field_name="main_msa_file_paths"
+            )
+
+        monkeypatch.delenv("GCS_BUCKET_NAME", raising=False)
+        empty_cfg_tool = OF3Tool({"name": "of3_test"}, MagicMock(bucket_name=""))
+        with pytest.raises(ValueError, match=r"pipeline data bucket .* is not configured"):
+            empty_cfg_tool._validate_embedded_alignment_path(
+                "gs://test-bucket/msas/a.sto", field_name="main_msa_file_paths"
+            )

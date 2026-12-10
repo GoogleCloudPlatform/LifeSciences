@@ -40,6 +40,7 @@ usage() {
   echo "                         ANY_RESERVATION, NO_RESERVATION, or SPOT."
     echo "  --build-target TARGET  With --steps build: which components to rebuild (default: all)."
     echo "                           all            - rebuild everything (default)"
+    echo "                           launcher       - batch-launcher + agent"
     echo "                           of3            - openfold3-components + agent"
     echo "                           af2            - alphafold-components + agent"
     echo "                           boltz2         - boltz2-components + agent"
@@ -364,9 +365,9 @@ fi
 IFS=',' read -ra _bt_array <<< "$BUILD_TARGET"
 for _bt in "${_bt_array[@]}"; do
     case "$_bt" in
-        all|viewer|analysis|af2|of3|boltz2|esmfold2|agent) ;;
+        all|viewer|analysis|launcher|af2|of3|boltz2|esmfold2|agent) ;;
         *)
-            echo "ERROR: Unknown --build-target token: '$_bt' (expected all, viewer, analysis, af2, of3, boltz2, esmfold2, or agent)." >&2
+            echo "ERROR: Unknown --build-target token: '$_bt' (expected all, viewer, analysis, launcher, af2, of3, boltz2, esmfold2, or agent)." >&2
             exit 1
             ;;
     esac
@@ -406,6 +407,14 @@ if ! _re_match_ascii "$CACHE_TAG" "$_image_tag_re"; then
     echo "ERROR: Invalid CACHE_TAG value: '$CACHE_TAG'" >&2
     exit 1
 fi
+
+case "${STORAGE_BACKEND:-}" in
+    ""|nfs) ;;
+    *)
+        echo "ERROR: Invalid STORAGE_BACKEND value: '${STORAGE_BACKEND}' (expected 'nfs')." >&2
+        exit 1
+        ;;
+esac
 
 CLOUDBUILD_WORKER_POOL=${CLOUDBUILD_WORKER_POOL:-""}
 if [[ "$BUILD_RUNNER" == "local" && -n "$CLOUDBUILD_WORKER_POOL" ]]; then
@@ -567,6 +576,7 @@ extract_terraform_outputs() {
     export AGENT_SA_EMAIL="${AGENT_SA_EMAIL:-foldrun-agent-sa@${PROJECT_ID}.iam.gserviceaccount.com}"
     export BUILD_SA_EMAIL="${BUILD_SA_EMAIL:-foldrun-build-sa@${PROJECT_ID}.iam.gserviceaccount.com}"
     export PIPELINES_SA_EMAIL="${PIPELINES_SA_EMAIL:-pipelines-sa@${PROJECT_ID}.iam.gserviceaccount.com}"
+    export BATCH_MSA_SA_EMAIL="${BATCH_MSA_SA_EMAIL:-batch-msa-sa@${PROJECT_ID}.iam.gserviceaccount.com}"
     export DATABASES_BUCKET="${DATABASES_BUCKET:-${PROJECT_ID}-foldrun-gdbs}"
     export SUBNET_ID="${SUBNET_ID:-}"
     export NETWORK_ID="${NETWORK_ID:-}"
@@ -612,6 +622,7 @@ EOF
             v=$(_tf agent_sa_email);         if [[ -n "$v" ]]; then echo "AGENT_SA_EMAIL=$v"; fi
             v=$(_tf build_sa_email);         if [[ -n "$v" ]]; then echo "BUILD_SA_EMAIL=$v"; fi
             v=$(_tf pipelines_sa_email);     if [[ -n "$v" ]]; then echo "PIPELINES_SA_EMAIL=$v"; fi
+            v=$(_tf batch_msa_sa_email);     if [[ -n "$v" ]]; then echo "BATCH_MSA_SA_EMAIL=$v"; fi
             v=$(_tf databases_bucket_name);  if [[ -n "$v" ]]; then echo "DATABASES_BUCKET=$v"; fi
             v=$(_tf subnet_id);              if [[ -n "$v" ]]; then echo "SUBNET_ID=$v"; fi
             v=$(_tf network_id);             if [[ -n "$v" ]]; then echo "NETWORK_ID=$v"; fi
@@ -655,6 +666,7 @@ EOF
     echo "  AGENT_SA_EMAIL=$AGENT_SA_EMAIL"
     echo "  BUILD_SA_EMAIL=$BUILD_SA_EMAIL"
     echo "  PIPELINES_SA_EMAIL=$PIPELINES_SA_EMAIL"
+    echo "  BATCH_MSA_SA_EMAIL=$BATCH_MSA_SA_EMAIL"
     echo "  SUBNET_ID=$SUBNET_ID"
     echo "  NETWORK_ID=$NETWORK_ID"
     echo "  NETWORK_PROJECT_NUMBER=$NETWORK_PROJECT_NUMBER"
@@ -774,20 +786,21 @@ if $run_build; then
         echo "  Push/Deploy:  ${PUSH:-true}"
         (
             export PROJECT_ID REGION ZONE AR_REPO DATABASES_BUCKET FILESTORE_ID
-            export FILESTORE_LOCATION AGENT_SA_EMAIL PIPELINES_SA_EMAIL
+            export FILESTORE_LOCATION AGENT_SA_EMAIL PIPELINES_SA_EMAIL BATCH_MSA_SA_EMAIL
             export NETWORK_ID SUBNET_ID NETWORK_PROJECT_NUMBER
             export MODEL_ENDPOINT_LOCATION AF3_ENDPOINT_LOCATION FOLDRUN_VIEWER_URL
             export AGENT_RUNTIME_ID GEMINI_ENTERPRISE_APP_ID
             export BUCKET_NAME="${GCS_BUCKET}"
             export AF3_ENDPOINT="${AF3_ENDPOINT:-auto}"
             export AF3_MODEL_ID="${AF3_MODEL_ID:-auto}"
+            export STORAGE_BACKEND="${STORAGE_BACKEND:-}"
             export BUILD_TARGET SKIP_AGENT IMAGE_TAG CACHE_TAG AF2_VERSION OF3_VERSION
             export PUSH="${PUSH:-true}"
             if [[ -n "${REGISTRY:-}" ]]; then
                 export REGISTRY
             fi
 
-            for _img_target in viewer analysis af2 of3 boltz2 esmfold2; do
+            for _img_target in viewer analysis launcher af2 of3 boltz2 esmfold2; do
                 sh "${_SCRIPT_DIR}/scripts/ci/build-image.sh" "$_img_target"
             done
 
@@ -811,6 +824,7 @@ if $run_build; then
         echo "  _AR_REPO=${AR_REPO}"
         echo "  _AGENT_SA_EMAIL=${AGENT_SA_EMAIL}"
         echo "  _PIPELINES_SA_EMAIL=${PIPELINES_SA_EMAIL}"
+        echo "  _BATCH_MSA_SA_EMAIL=${BATCH_MSA_SA_EMAIL}"
         echo "  _DATABASES_BUCKET=${DATABASES_BUCKET}"
         echo "  _BUILD_TARGET=${BUILD_TARGET}"
         echo "  _SKIP_AGENT=${SKIP_AGENT}"
@@ -827,7 +841,7 @@ if $run_build; then
             --config cloudbuild.yaml
             --project="$PROJECT_ID"
             --region="$CLOUDBUILD_REGION"
-            --substitutions="^;^_REGION=${REGION};_ZONE=${ZONE};_BUCKET_NAME=${GCS_BUCKET};_FILESTORE_ID=${FILESTORE_ID};_FILESTORE_LOCATION=${FILESTORE_LOCATION};_AR_REPO=${AR_REPO};_AGENT_SA_EMAIL=${AGENT_SA_EMAIL};_PIPELINES_SA_EMAIL=${PIPELINES_SA_EMAIL};_DATABASES_BUCKET=${DATABASES_BUCKET};_NETWORK_ID=${NETWORK_ID};_SUBNET_ID=${SUBNET_ID:-};_NETWORK_PROJECT_NUMBER=${NETWORK_PROJECT_NUMBER};_AF2_VERSION=${AF2_VERSION};_OF3_VERSION=${OF3_VERSION};_BUILD_TARGET=${BUILD_TARGET};_SKIP_AGENT=${SKIP_AGENT};_IMAGE_TAG=${IMAGE_TAG};_MODEL_ENDPOINT_LOCATION=${MODEL_ENDPOINT_LOCATION};_AF3_ENDPOINT_LOCATION=${AF3_ENDPOINT_LOCATION};_FOLDRUN_VIEWER_URL=${FOLDRUN_VIEWER_URL};_AGENT_RUNTIME_ID=${AGENT_RUNTIME_ID};_GEMINI_ENTERPRISE_APP_ID=${GEMINI_ENTERPRISE_APP_ID};_AF3_ENDPOINT=${AF3_ENDPOINT:-auto};_AF3_MODEL_ID=${AF3_MODEL_ID:-auto}"
+            --substitutions="^;^_REGION=${REGION};_ZONE=${ZONE};_BUCKET_NAME=${GCS_BUCKET};_FILESTORE_ID=${FILESTORE_ID};_FILESTORE_LOCATION=${FILESTORE_LOCATION};_AR_REPO=${AR_REPO};_AGENT_SA_EMAIL=${AGENT_SA_EMAIL};_PIPELINES_SA_EMAIL=${PIPELINES_SA_EMAIL};_BATCH_MSA_SA_EMAIL=${BATCH_MSA_SA_EMAIL};_DATABASES_BUCKET=${DATABASES_BUCKET};_NETWORK_ID=${NETWORK_ID};_SUBNET_ID=${SUBNET_ID:-};_NETWORK_PROJECT_NUMBER=${NETWORK_PROJECT_NUMBER};_AF2_VERSION=${AF2_VERSION};_OF3_VERSION=${OF3_VERSION};_BUILD_TARGET=${BUILD_TARGET};_SKIP_AGENT=${SKIP_AGENT};_IMAGE_TAG=${IMAGE_TAG};_MODEL_ENDPOINT_LOCATION=${MODEL_ENDPOINT_LOCATION};_AF3_ENDPOINT_LOCATION=${AF3_ENDPOINT_LOCATION};_FOLDRUN_VIEWER_URL=${FOLDRUN_VIEWER_URL};_AGENT_RUNTIME_ID=${AGENT_RUNTIME_ID};_GEMINI_ENTERPRISE_APP_ID=${GEMINI_ENTERPRISE_APP_ID};_AF3_ENDPOINT=${AF3_ENDPOINT:-auto};_AF3_MODEL_ID=${AF3_MODEL_ID:-auto};_STORAGE_BACKEND=${STORAGE_BACKEND:-}"
             --service-account="projects/${PROJECT_ID}/serviceAccounts/${BUILD_SA_EMAIL}"
         )
 

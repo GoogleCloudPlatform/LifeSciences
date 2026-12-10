@@ -37,6 +37,38 @@ UBIQUITIN_FASTA = (
 )
 
 
+def _assert_peering_free(
+    spec: dict,
+    raw_yaml: str,
+    forbidden_network: str = "projects/123/global/networks/test-net",
+) -> None:
+    """Recursively verify zero non-empty network and zero nfs_mounts in compiled KFP YAML."""
+    assert forbidden_network not in raw_yaml
+
+    def _walk(node, path="root"):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                child_path = f"{path}.{k}"
+                if k == "network":
+                    if isinstance(v, str):
+                        assert not v, f"Non-empty network string at {child_path}: {v!r}"
+                    elif isinstance(v, dict):
+                        assert not v.get("defaultValue"), (
+                            f"Non-empty network defaultValue at {child_path}: {v!r}"
+                        )
+                        assert not v.get("constant"), (
+                            f"Non-empty network constant at {child_path}: {v!r}"
+                        )
+                elif k in ("nfs_mounts", "nfsMounts"):
+                    assert not v, f"Non-empty {k} at {child_path}: {v!r}"
+                _walk(v, child_path)
+        elif isinstance(node, list):
+            for idx, item in enumerate(node):
+                _walk(item, f"{path}[{idx}]")
+
+    _walk(spec)
+
+
 class TestEsmfold2HardwareAndPipelineCompilation:
     """Tests for GPU auto-recommendation and KFP pipeline compilation (use_msa=False vs True)."""
 
@@ -54,20 +86,23 @@ class TestEsmfold2HardwareAndPipelineCompilation:
         assert ESMFOLD2Tool._recommend_gpu(2000, "full") == "A100"
         assert ESMFOLD2Tool._recommend_gpu(2001, "full") == "A100_80GB"
 
-    def test_compile_kfp_pipeline_zero_msa_vs_with_msa(self, mock_env_vars, tmp_path):
-        # 1. ESMFold2-Fast (use_msa=False): no MSA component in compiled YAML
+    def test_compile_kfp_pipeline_zero_msa_vs_with_msa(self, mock_env_vars, tmp_path, monkeypatch):
+        # 1. ESMFold2-Fast (use_msa=False): no MSA component in compiled YAML and peering-free
         fast_pipeline_fn = load_vertex_pipeline(enable_flex_start=True, use_msa=False)
         fast_yaml_path = tmp_path / "esmfold2_fast.yaml"
         compiler.Compiler().compile(
             pipeline_func=fast_pipeline_fn, package_path=str(fast_yaml_path)
         )
-        fast_spec = yaml.safe_load(fast_yaml_path.read_text(encoding="utf-8"))
+        fast_raw = fast_yaml_path.read_text(encoding="utf-8")
+        fast_spec = yaml.safe_load(fast_raw)
         fast_execs = set(fast_spec["deploymentSpec"]["executors"].keys())
         assert any("configure-seeds" in k for k in fast_execs)
         assert any("predict-esmfold2" in k for k in fast_execs)
         assert not any("msa-pipeline" in k for k in fast_execs)
+        assert not any("batch-msa-launcher" in k for k in fast_execs)
+        _assert_peering_free(fast_spec, fast_raw)
 
-        # 2. Full ESMFold2 (use_msa=True): includes shared msa_pipeline component
+        # 2. Full ESMFold2 default peering-free mode (use_msa=True): uses batch-msa-launcher
         full_pipeline_fn = load_vertex_pipeline(enable_flex_start=True, use_msa=True)
         full_yaml_path = tmp_path / "esmfold2_full.yaml"
         compiler.Compiler().compile(
@@ -77,12 +112,15 @@ class TestEsmfold2HardwareAndPipelineCompilation:
         full_spec = yaml.safe_load(full_raw)
         full_execs = set(full_spec["deploymentSpec"]["executors"].keys())
         assert any("configure-seeds" in k for k in full_execs)
-        assert any("msa-pipeline" in k for k in full_execs)
+        assert any("batch-msa-launcher" in k for k in full_execs)
         assert any("predict-esmfold2" in k for k in full_execs)
         assert "a2-highgpu-1g" in full_raw
         assert "NVIDIA_TESLA_A100" in full_raw
-        assert "hyperdisk-balanced" in full_raw
         assert "pd-ssd" in full_raw
+        assert "cache_gcs_path" in full_raw
+        assert "nfs_cache_path" not in full_raw
+        assert not any("msa-pipeline" in k for k in full_execs)
+        _assert_peering_free(full_spec, full_raw)
 
     def test_rtx_pro_6000_spillover_and_boot_disk_compilation(
         self, mock_env_vars, tmp_path, monkeypatch
@@ -148,7 +186,7 @@ class TestEsmfold2HardwareAndPipelineCompilation:
 class TestEsmfold2SubmitPrediction:
     """Tests for ESMFOLD2SubmitPredictionTool and submit_esmfold2_prediction skill wrapper."""
 
-    def test_submit_esmfold2_fast_vs_full(self, mock_env_vars):
+    def test_submit_esmfold2_fast_vs_full(self, mock_env_vars, monkeypatch):
         cfg = ESMFOLD2Config()
         tool = ESMFOLD2SubmitPredictionTool({"name": "esmfold2_submit_prediction"}, cfg)
 
@@ -166,11 +204,17 @@ class TestEsmfold2SubmitPrediction:
                 tool,
                 "_ensure_filestore_config",
                 return_value=("10.0.0.2", "projects/p/global/networks/default"),
-            ),
+            ) as mock_fs,
+            patch.object(
+                tool,
+                "_prepare_batch_msa_template",
+                return_value="projects/test-project/global/instanceTemplates/tmpl-1",
+            ) as mock_tmpl,
             patch("google.cloud.storage.Client", return_value=mock_storage),
             patch("google.cloud.aiplatform.PipelineJob", return_value=mock_pj) as mock_pj_cls,
         ):
-            # Fast variant (default): forces use_msa=False and uses esmfold2_fast_cache_path
+            # 1. Default peering-free Fast variant (use_msa=False):
+            #    uses gs:// cache URI and makes ZERO Filestore or Compute template calls!
             res_fast = tool.run({"input": UBIQUITIN_FASTA, "job_name": "ubq_fast"})
             assert res_fast["status"] == "submitted"
             assert res_fast["model_variant"] == "fast"
@@ -179,13 +223,19 @@ class TestEsmfold2SubmitPrediction:
             assert res_fast["input_info"]["use_msa"] is False
             assert "none" in res_fast["hardware"]["msa_pipeline"]
             assert "NVIDIA_TESLA_A100" in res_fast["hardware"]["prediction"]
+            mock_fs.assert_not_called()
+            mock_tmpl.assert_not_called()
 
             fast_params = mock_pj_cls.call_args.kwargs["parameter_values"]
-            assert fast_params["nfs_cache_path"] == f"{cfg.nfs_mount_point}/{cfg.fast_cache_path}"
+            assert (
+                fast_params["cache_gcs_path"]
+                == f"gs://{cfg.databases_bucket_name}/{cfg.fast_cache_path}"
+            )
             assert "network" not in mock_pj.submit.call_args.kwargs
             assert mock_pj.submit.call_args.kwargs["service_account"] == cfg.pipelines_sa_email
 
-            # Full variant: defaults use_msa=True and uses full_cache_path
+            # 2. Full variant (use_msa=True):
+            #    uses gs:// cache URI, resolves Filestore for Batch MSA, and prepares Batch template
             res_full = tool.run(
                 {"input": UBIQUITIN_FASTA, "job_name": "ubq_full", "model_variant": "full"}
             )
@@ -194,44 +244,47 @@ class TestEsmfold2SubmitPrediction:
             assert res_full["input_info"]["model_variant"] == "full"
             assert res_full["input_info"]["use_msa"] is True
             assert "n4-standard-8" in res_full["hardware"]["msa_pipeline"]
+            mock_fs.assert_called_once()
+            mock_tmpl.assert_called_once()
 
             full_params = mock_pj_cls.call_args.kwargs["parameter_values"]
-            assert full_params["nfs_cache_path"] == f"{cfg.nfs_mount_point}/{cfg.full_cache_path}"
+            assert (
+                full_params["cache_gcs_path"]
+                == f"gs://{cfg.databases_bucket_name}/{cfg.full_cache_path}"
+            )
             assert "network" not in mock_pj.submit.call_args.kwargs
             assert mock_pj.submit.call_args.kwargs["service_account"] == cfg.pipelines_sa_email
 
-    @pytest.mark.parametrize("use_msa,expected_count", [(False, 1), (True, 2)])
-    def test_compiled_pipeline_sets_explicit_network_on_nfs_tasks(
-        self, mock_env_vars, tmp_path, use_msa, expected_count
-    ):
-        """ESMFold2 CustomTrainingJobOps embed the VPC peering network URI and NFS mounts."""
+    @pytest.mark.parametrize("use_msa", [False, True])
+    def test_compiled_pipeline_is_peering_free(self, mock_env_vars, tmp_path, use_msa):
+        """Compiled ESMFold2 YAML is 100% peering-free (zero network and zero nfs_mounts)."""
         import os
 
         expected_net = "projects/123/global/networks/test-net"
-        env_overrides = {
+        base_overrides = {
             "NFS_SERVER": "10.1.0.2",
             "NFS_PATH": "/datasets",
             "NFS_MOUNT_POINT": "/mnt/nfs/foldrun",
-            "NETWORK": expected_net,
             "ESMFOLD2_COMPONENTS_IMAGE": "esmfold2-image:latest",
         }
-        with patch.dict(os.environ, env_overrides, clear=False):
-            pipeline = load_vertex_pipeline(enable_flex_start=False, use_msa=use_msa)
-            out = tmp_path / f"esmfold2_net_{use_msa}.yaml"
-            compiler.Compiler().compile(pipeline_func=pipeline, package_path=str(out))
 
-        spec = yaml.safe_load(out.read_text(encoding="utf-8"))
-        components = spec["components"]
-        custom_job_comps = [
+        with patch.dict(os.environ, base_overrides, clear=False):
+            peering_free_pipe = load_vertex_pipeline(enable_flex_start=False, use_msa=use_msa)
+            out_pf = tmp_path / f"esmfold2_peering_free_{use_msa}.yaml"
+            compiler.Compiler().compile(pipeline_func=peering_free_pipe, package_path=str(out_pf))
+        pf_raw = out_pf.read_text(encoding="utf-8")
+        pf_spec = yaml.safe_load(pf_raw)
+        _assert_peering_free(pf_spec, pf_raw, forbidden_network=expected_net)
+        pf_custom_jobs = [
             name
-            for name, comp in components.items()
+            for name, comp in pf_spec["components"].items()
             if "worker_pool_specs" in comp.get("inputDefinitions", {}).get("parameters", {})
         ]
-        assert len(custom_job_comps) == expected_count
-        for comp_name in custom_job_comps:
-            params = components[comp_name]["inputDefinitions"]["parameters"]
-            assert params["network"]["defaultValue"] == expected_net
-            assert params["worker_pool_specs"]["defaultValue"][0]["nfs_mounts"]
+        assert pf_custom_jobs == ["comp-predict-esmfold2"]
+        if use_msa:
+            assert "batch-msa-launcher" in pf_spec["root"]["dag"]["tasks"]
+        else:
+            assert "batch-msa-launcher" not in pf_spec["root"]["dag"]["tasks"]
 
     def test_skill_wrapper_forwards_to_esmfold2_submit_prediction(self):
         mock_backend = MagicMock()
@@ -421,3 +474,85 @@ class TestEsmfold2AnalysisAndCoreTools:
         ):
             listed = list_tool.run({"check_analysis": True})
         assert listed["jobs"][0]["experiment"] == "ESMFold2-Fast Monomer"
+
+    def test_whitespace_env_vars_compile_cleanly_with_defaults(
+        self, mock_env_vars, tmp_path, monkeypatch
+    ):
+        """Whitespace-only storage/NFS env vars fall back to peering-free defaults on import."""
+        for var in (
+            "STORAGE_BACKEND",
+            "GCP_ZONE",
+            "NFS_MOUNT_OPTIONS",
+            "NFS_READ_AHEAD_KB",
+        ):
+            monkeypatch.setenv(var, "   ")
+        pipe = load_vertex_pipeline(enable_flex_start=False, use_msa=True)
+        out = tmp_path / "esm_ws.yaml"
+        compiler.Compiler().compile(pipeline_func=pipe, package_path=str(out))
+        raw = out.read_text(encoding="utf-8")
+        _assert_peering_free(yaml.safe_load(raw), raw)
+
+    def test_esmfold2_submit_rejects_unauthorized_gcs_and_local_msa(
+        self, mock_env_vars, monkeypatch
+    ):
+        """ESMFold2 submission rejects cross-bucket gs:// MSAs and all local paths."""
+        import json
+
+        monkeypatch.setenv("GCS_DATABASES_BUCKET", "separate-dbs-bucket")
+        cfg = ESMFOLD2Config()
+        tool = ESMFOLD2SubmitPredictionTool({"name": "esmfold2_submit_prediction"}, cfg)
+
+        # 1. Unauthorized gs:// bucket rejected even on esmfold2_fast
+        bad_gcs = json.dumps(
+            {
+                "sequences": [
+                    {
+                        "protein": {
+                            "id": "A",
+                            "sequence": "MQIFVKTLTG",
+                            "msa": "gs://unauthorized-bucket/secret.a3m",
+                        }
+                    }
+                ]
+            }
+        )
+        with pytest.raises(ValueError, match="authorized"):
+            tool.run({"input": bad_gcs, "job_name": "bad_esm_gcs"})
+
+        # 2. Local paths rejected for both fast and full variants
+        for bad_path in (
+            "/etc/passwd",
+            "/mnt/nfs/foldrun/shared_msas_cache/protein_abc/combined.a3m",
+        ):
+            bad_local = json.dumps(
+                {
+                    "sequences": [
+                        {
+                            "protein": {
+                                "id": "A",
+                                "sequence": "MQIFVKTLTG",
+                                "msa": bad_path,
+                            }
+                        }
+                    ]
+                }
+            )
+            with pytest.raises(ValueError, match="not permitted"):
+                tool.run({"input": bad_local, "job_name": "bad_esm_local", "model_variant": "full"})
+
+        # 3. Embedded gs:// pointing to databases_bucket (outside pipeline data bucket) rejected fast
+        db_bucket_gcs = json.dumps(
+            {
+                "sequences": [
+                    {
+                        "protein": {
+                            "id": "A",
+                            "sequence": "MQIFVKTLTG",
+                            "msa": f"gs://{cfg.databases_bucket_name}/some/file.a3m",
+                        }
+                    }
+                ]
+            }
+        )
+        with pytest.raises(ValueError, match="pipeline data bucket"):
+            tool.run({"input": db_bucket_gcs, "job_name": "bad_esm_db_bkt"})

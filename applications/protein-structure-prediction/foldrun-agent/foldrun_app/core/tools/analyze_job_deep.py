@@ -356,13 +356,13 @@ class AnalyzeJobDeepTool(BaseTool):
         guidance = {"likely_causes": [], "recommended_actions": []}
 
         # Check for common failure patterns
-        if any("data-pipeline" in task for task in failed_tasks):
+        if any("data-pipeline" in task or "batch-msa-launcher" in task for task in failed_tasks):
             guidance["likely_causes"].extend(
                 [
                     "Invalid sequence format (non-standard amino acids, lowercase letters)",
                     "Sequence too short (<10 residues) or empty",
-                    "MSA generation failure (database connectivity issues)",
-                    "Template search failure (PDB/mmCIF download issues)",
+                    "Cloud Batch MSA/data-pipeline failure (Filestore NFS mount/permissions, GCS cache access, or service account actAs IAM)",
+                    "Template search failure (PDB/mmCIF database issues)",
                 ]
             )
             guidance["recommended_actions"].extend(
@@ -370,7 +370,7 @@ class AnalyzeJobDeepTool(BaseTool):
                     "Verify sequence contains only standard amino acids (ACDEFGHIKLMNPQRSTVWY)",
                     "Check sequence is properly formatted in FASTA format",
                     "Ensure sequence length is appropriate (typically >10 residues)",
-                    "Review logs in Console URL for specific error messages",
+                    "Inspect the Cloud Batch Console / Logs Explorer links and tailed worker errors in the detailed task logs",
                 ]
             )
 
@@ -393,7 +393,7 @@ class AnalyzeJobDeepTool(BaseTool):
 
         if not guidance["likely_causes"]:
             guidance["likely_causes"] = ["Unknown failure - check Console URL for detailed logs"]
-            guidance["recommended_actions"] = ["Review task logs in Agent Platform Console"]
+            guidance["recommended_actions"] = ["Review task logs in Gemini Platform Console"]
 
         return guidance
 

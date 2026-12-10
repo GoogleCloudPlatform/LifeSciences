@@ -21,6 +21,8 @@ tensorflow-cpu>=2.20.0
 jax==0.4.26
 jaxlib==0.4.26+cuda12.cudnn89
 
-# Bake kfp into the container so Vertex AI Pipelines skip runtime `pip install kfp`
-# (`install_kfp_package=False`) and work cleanly in air-gapped Shared VPCs.
+# Bake kfp and google-cloud-storage into the container so Gemini Platform Pipelines
+# skip runtime `pip install kfp` (`install_kfp_package=False`) and Cloud Batch
+# / GCS-backed tasks run cleanly in air-gapped Shared VPCs.
 kfp>=2.16.1
+google-cloud-storage>=3.0.0

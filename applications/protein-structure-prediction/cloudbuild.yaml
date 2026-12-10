@@ -19,6 +19,7 @@
 # _BUILD_TARGET controls which components are built/deployed (comma-separated):
 #   all      - build and deploy everything (default)
 #   viewer   - foldrun-viewer Cloud Run service
+#   launcher - batch-launcher container
 #   af2      - alphafold-components container
 #   of3      - openfold3-components container
 #   boltz2   - boltz2-components container
@@ -26,8 +27,8 @@
 #   agent    - Agent Runtime only (no container rebuilds)
 #   analysis - foldrun-analysis-job Cloud Run Job
 #
-# The agent is automatically included whenever viewer, af2, of3, boltz2,
-# esmfold2, or agent is in the target list unless _SKIP_AGENT=true.
+# The agent is automatically included whenever viewer, launcher, af2, of3,
+# boltz2, esmfold2, or agent is in the target list unless _SKIP_AGENT=true.
 # Examples:
 #   _BUILD_TARGET=of3                      # rebuild OF3 container + redeploy agent
 #   _BUILD_TARGET=agent                    # redeploy agent only, no container rebuilds
@@ -97,6 +98,18 @@ steps:
     waitFor: ['build-push-analysis']
 
   # 3. Pipeline Component Container Images (parallel)
+  - id: 'build-push-batch-launcher'
+    name: 'docker:29-cli'
+    entrypoint: 'sh'
+    args: ['scripts/ci/build-image.sh', 'launcher']
+    env:
+      - 'PROJECT_ID=$PROJECT_ID'
+      - 'BUILD_TARGET=${_BUILD_TARGET}'
+      - 'REGION=${_REGION}'
+      - 'AR_REPO=${_AR_REPO}'
+      - 'IMAGE_TAG=${_IMAGE_TAG}'
+    waitFor: ['-']
+
   - id: 'build-push-af2-components'
     name: 'docker:29-cli'
     entrypoint: 'sh'
@@ -168,6 +181,7 @@ steps:
       - 'AR_REPO=${_AR_REPO}'
       - 'FOLDRUN_VIEWER_URL=${_FOLDRUN_VIEWER_URL}'
       - 'PIPELINES_SA_EMAIL=${_PIPELINES_SA_EMAIL}'
+      - 'BATCH_MSA_SA_EMAIL=${_BATCH_MSA_SA_EMAIL}'
       - 'NETWORK_ID=${_NETWORK_ID}'
       - 'SUBNET_ID=${_SUBNET_ID}'
       - 'NETWORK_PROJECT_NUMBER=${_NETWORK_PROJECT_NUMBER}'
@@ -175,7 +189,9 @@ steps:
       - 'AF3_ENDPOINT=${_AF3_ENDPOINT}'
       - 'AF3_MODEL_ID=${_AF3_MODEL_ID}'
       - 'AF3_ENDPOINT_LOCATION=${_AF3_ENDPOINT_LOCATION}'
+      - 'STORAGE_BACKEND=${_STORAGE_BACKEND}'
     waitFor:
+      - 'build-push-batch-launcher'
       - 'build-push-af2-components'
       - 'build-push-of3-components'
       - 'build-push-boltz2-components'
@@ -209,6 +225,7 @@ substitutions:
   _FILESTORE_LOCATION: ""
   _AGENT_SA_EMAIL: required_sa_email
   _PIPELINES_SA_EMAIL: required_pipelines_sa_email
+  _BATCH_MSA_SA_EMAIL: ""
   # Empty defaults inherit pinned versions from scripts/ci/versions.sh.
   _AF2_VERSION: ""
   _OF3_VERSION: ""
@@ -222,6 +239,7 @@ substitutions:
   _GEMINI_ENTERPRISE_APP_ID: ""
   _AF3_ENDPOINT: "auto"
   _AF3_MODEL_ID: "auto"
+  _STORAGE_BACKEND: ""
 timeout: 3600s
 options:
   logging: CLOUD_LOGGING_ONLY

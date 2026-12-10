@@ -132,6 +132,25 @@ class ESMFOLD2SubmitPredictionTool(ESMFOLD2Tool):
         else:
             query_json_str = fasta_to_esmfold2_json(content, job_name)
 
+        # Validate ESMFold2 schema allowlist and embedded protein.msa fields at submission time.
+        from batch_runner._validation import validate_esmfold2_query_schema
+
+        _parsed_check = json.loads(query_json_str)
+        validate_esmfold2_query_schema(_parsed_check)
+        if isinstance(_parsed_check, dict):
+            for _seq_entry in _parsed_check.get("sequences", []) or []:
+                if not isinstance(_seq_entry, dict) or not isinstance(
+                    _seq_entry.get("protein"), dict
+                ):
+                    continue
+                _msa_val = _seq_entry["protein"].get("msa")
+                if _msa_val is not None:
+                    self._validate_embedded_alignment_path(
+                        _msa_val,
+                        field_name="protein.msa",
+                        allow_empty_literal=True,
+                    )
+
         num_tokens = count_tokens(query_json_str)
 
         temp_json = tempfile.NamedTemporaryFile(
@@ -145,13 +164,17 @@ class ESMFOLD2SubmitPredictionTool(ESMFOLD2Tool):
             gcs_query_path = f"gs://{self.config.bucket_name}/esmfold2_queries/{job_name}.json"
             self._upload_to_gcs(temp_json.name, gcs_query_path)
 
-            filestore_ip, filestore_network = self._ensure_filestore_config()
+            if effective_use_msa:
+                filestore_ip, filestore_network = self._ensure_filestore_config()
+            else:
+                filestore_ip, filestore_network = None, None
 
             hardware_config = self._get_hardware_config(
                 gpu_type,
                 num_tokens=num_tokens,
                 model_variant=model_variant,
             )
+            hardware_config["use_msa"] = effective_use_msa
 
             resolved_gpu = hardware_config["predict_accel"]
 
@@ -186,6 +209,10 @@ class ESMFOLD2SubmitPredictionTool(ESMFOLD2Tool):
 
             pipeline_root = f"gs://{self.config.bucket_name}/pipeline_runs/{datetime.now().strftime('%Y%m%d_%H%M%S')}"
             rel_cache_path = self.config.get_cache_path(model_variant)
+            db_bucket = self._cfg_str("databases_bucket_name", "") or self._cfg_str(
+                "bucket_name", ""
+            )
+            cache_uri = f"gs://{db_bucket}/{rel_cache_path.lstrip('/')}"
 
             job_kwargs = {
                 "display_name": job_name,
@@ -195,7 +222,7 @@ class ESMFOLD2SubmitPredictionTool(ESMFOLD2Tool):
                     "query_json_path": gcs_query_path,
                     "project": self.config.project_id,
                     "region": self.config.region,
-                    "nfs_cache_path": f"{self.config.nfs_mount_point}/{rel_cache_path}",
+                    "cache_gcs_path": cache_uri,
                     "num_model_seeds": num_model_seeds,
                     "num_diffusion_samples": num_diffusion_samples,
                     "num_loops": num_loops,

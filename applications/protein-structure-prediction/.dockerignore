@@ -28,7 +28,9 @@
 **/build/
 **/deployment_metadata.json
 terraform/
-.env
-.env.*
-*.pem
-*.key
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/service-account*.json
+**/credentials*.json

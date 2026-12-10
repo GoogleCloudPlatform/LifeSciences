@@ -228,18 +228,22 @@ def build_script(db_name: str, db_config: dict[str, Any], dest_path: str) -> str
     elif extract == "tar":
         if is_gzipped_tar:
             lines.append(
-                f"(command -v pigz >/dev/null 2>&1 && tar --use-compress-program=pigz -xf {tar_target} -C {dest_path} || tar xf {tar_target} -C {dest_path})"
+                f"(command -v pigz >/dev/null 2>&1 && tar --use-compress-program=pigz -xf {tar_target} --no-same-owner --no-same-permissions -C {dest_path} || tar xf {tar_target} --no-same-owner --no-same-permissions -C {dest_path})"
             )
         else:
-            lines.append(f"tar xf {tar_target} -C {dest_path}")
+            lines.append(
+                f"tar xf {tar_target} --no-same-owner --no-same-permissions -C {dest_path}"
+            )
         lines.append(f"rm -f {tar_target} {dest_path}/*.tar.gz {dest_path}/*.tgz {dest_path}/*.tar")
     elif extract == "tar_strip":
         if is_gzipped_tar:
             lines.append(
-                f"(command -v pigz >/dev/null 2>&1 && tar --use-compress-program=pigz -xf {tar_target} --strip-components=1 -C {dest_path} || tar xf {tar_target} --strip-components=1 -C {dest_path})"
+                f"(command -v pigz >/dev/null 2>&1 && tar --use-compress-program=pigz -xf {tar_target} --no-same-owner --no-same-permissions --strip-components=1 -C {dest_path} || tar xf {tar_target} --no-same-owner --no-same-permissions --strip-components=1 -C {dest_path})"
             )
         else:
-            lines.append(f"tar xf {tar_target} --strip-components=1 -C {dest_path}")
+            lines.append(
+                f"tar xf {tar_target} --no-same-owner --no-same-permissions --strip-components=1 -C {dest_path}"
+            )
         lines.append(f"rm -f {tar_target} {dest_path}/*.tar.gz {dest_path}/*.tgz {dest_path}/*.tar")
     elif extract != "none":
         raise ValueError(f"Unknown extract method '{extract}' for '{db_name}'")
@@ -328,6 +332,10 @@ def submit_download(
         f"echo {shlex.quote(f'=== {display_name} → NFS: {dest_path} (source: {data_source}) ===')}\n"
         f"mkdir -p {safe_dest_path}\n"
         f"{download_script}\n"
+        f"chmod a+rX {safe_dest_path}\n"
+        f"find {safe_dest_path} -mindepth 1 \\( -name 'lost+found' -prune \\) "
+        f"-o \\( -type d ! -perm -o=rx -exec chmod a+rx {{}} + \\) "
+        f"-o \\( -type f ! -perm -o=r -exec chmod a+r {{}} + \\)\n"
         f"echo '=== Download complete ==='\n"
         f"ls -lh {safe_dest_path_slash} | head -20\n"
         f"{gcs_sync}"
@@ -624,3 +632,88 @@ def submit_mmseqs2_conversions(
             + (f", {len(failed)} failed to submit" if failed else "")
         ),
     }
+
+
+def submit_fix_permissions(
+    project_id: str,
+    region: str,
+    zone: str,
+    filestore_ip: str,
+    filestore_network: str,
+    nfs_share: str,
+    nfs_mount: str,
+    db_names: list[str] | None = None,
+    manifest: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Submit a lightweight Cloud Batch job to ensure NFS reference databases are world-readable.
+
+    Upstream archives (notably ``pdb70`` and ``uniref30``) ship with restrictive ``0600``
+    modes owned by upstream numeric UIDs. Because Cloud Batch MSA/AF2 worker containers run
+    unprivileged (``--user 10001:10001 --cap-drop=ALL``), existing Filestore volumes created
+    before ``--no-same-owner --no-same-permissions`` require a one-time permission pass.
+    Only files/directories lacking world-read bits are touched (``lost+found`` is skipped).
+    """
+    if manifest is None:
+        manifest = load_manifest()
+
+    clean_nfs_mount = batch_utils._validate_mount_path(nfs_mount, label="nfs_mount")
+
+    databases_config = manifest.get("databases", {})
+    selected_names = db_names if db_names is not None else list(databases_config.keys())
+
+    target_dirs: list[str] = []
+    for name in selected_names:
+        cfg = databases_config.get(name)
+        if not cfg or not cfg.get("nfs_path"):
+            continue
+        rel = str(cfg["nfs_path"]).strip("/")
+        dest = batch_utils._validate_mount_path(
+            f"{clean_nfs_mount.rstrip('/')}/{rel}",
+            label=f"database path for '{name}'",
+        )
+        if dest not in target_dirs:
+            target_dirs.append(dest)
+
+    if not target_dirs:
+        return {"status": "skipped", "message": "No matching database directories to check."}
+
+    lines = [
+        "set -e",
+        f"echo '=== Normalizing read permissions for {len(target_dirs)} reference database path(s) ==='",
+    ]
+    for dest in target_dirs:
+        safe_dest = shlex.quote(dest)
+        lines.extend(
+            [
+                f"if [ -d {safe_dest} ]; then",
+                f"  echo {shlex.quote(f'Checking {dest}...')}",
+                f"  chmod a+rX {safe_dest}",
+                f"  find {safe_dest} -mindepth 1 \\( -name 'lost+found' -prune \\) "
+                f"-o \\( -type d ! -perm -o=rx -exec chmod a+rx {{}} + \\) "
+                f"-o \\( -type f ! -perm -o=r -exec chmod a+r {{}} + \\)",
+                "fi",
+            ]
+        )
+    lines.append("echo '=== Permission normalization complete ==='")
+
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    job_id = f"psp-fix-nfs-perms-{timestamp}"[:62].rstrip("-")
+    result = batch_utils.submit_batch_job(
+        project_id=project_id,
+        region=region,
+        zone=zone,
+        job_id=job_id,
+        script="\n".join(lines),
+        machine_type="n4-standard-2",
+        filestore_ip=filestore_ip,
+        filestore_network=filestore_network,
+        nfs_share=nfs_share,
+        nfs_mount=clean_nfs_mount,
+        labels={
+            "task": "fix-nfs-permissions",
+            "submitted-by": "foldrun",
+        },
+    )
+    result["status"] = "submitted"
+    result["target_dirs"] = target_dirs
+    return result

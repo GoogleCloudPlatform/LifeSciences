@@ -31,6 +31,7 @@ def mock_env():
         "GCS_BUCKET_NAME": "test-bucket",
         "FILESTORE_ID": "test-nfs",
         "ALPHAFOLD_COMPONENTS_IMAGE": "af2-image:latest",
+        "BATCH_LAUNCHER_IMAGE": "us-central1-docker.pkg.dev/test-project/foldrun-repo/batch-launcher:latest",
         "OPENFOLD3_COMPONENTS_IMAGE": "of3-image:stable",
         "NFS_SERVER": "10.1.0.2",
         "NFS_PATH": "/datasets",
@@ -44,6 +45,38 @@ def mock_env():
     }
     with patch.dict(os.environ, env, clear=False):
         yield
+
+
+def _assert_peering_free(
+    spec: dict,
+    raw_yaml: str,
+    forbidden_network: str = "projects/123/global/networks/test-net",
+) -> None:
+    """Recursively verify zero non-empty network and zero nfs_mounts in compiled KFP YAML."""
+    assert forbidden_network not in raw_yaml
+
+    def _walk(node, path="root"):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                child_path = f"{path}.{k}"
+                if k == "network":
+                    if isinstance(v, str):
+                        assert not v, f"Non-empty network string at {child_path}: {v!r}"
+                    elif isinstance(v, dict):
+                        assert not v.get("defaultValue"), (
+                            f"Non-empty network defaultValue at {child_path}: {v!r}"
+                        )
+                        assert not v.get("constant"), (
+                            f"Non-empty network constant at {child_path}: {v!r}"
+                        )
+                elif k in ("nfs_mounts", "nfsMounts"):
+                    assert not v, f"Non-empty {k} at {child_path}: {v!r}"
+                _walk(v, child_path)
+        elif isinstance(node, list):
+            for idx, item in enumerate(node):
+                _walk(item, f"{path}[{idx}]")
+
+    _walk(spec)
 
 
 class TestConfigModuleIsolation:
@@ -209,32 +242,78 @@ class TestOF3PipelineCompilation:
         assert "relax" not in pipeline_spec.lower()
         os.remove(output_path)
 
-    def test_compiled_pipeline_sets_explicit_network_on_nfs_tasks(self, tmp_path):
-        """Both OF3 MSA and predict CustomTrainingJobOps embed the VPC peering network URI."""
-        for key in list(sys.modules.keys()):
-            if key == "config":
-                del sys.modules[key]
-
+    def test_compiled_pipeline_is_peering_free_and_air_gapped(self, tmp_path):
+        """Compiled OF3 YAML has zero network/nfs_mounts and runs air-gapped with params_gcs_path."""
         from kfp import compiler
 
         from foldrun_app.models.of3.utils.pipeline_utils import load_vertex_pipeline
 
-        pipeline = load_vertex_pipeline(enable_flex_start=False)
-        out = tmp_path / "of3_net.yaml"
-        compiler.Compiler().compile(pipeline_func=pipeline, package_path=str(out))
-        spec = yaml.safe_load(out.read_text(encoding="utf-8"))
+        for key in list(sys.modules.keys()):
+            if key == "config":
+                del sys.modules[key]
 
-        components = spec["components"]
-        custom_job_comps = [
+        with patch.dict(os.environ, {"BATCH_LAUNCHER_IMAGE": "launcher:airgap"}, clear=False):
+            pipeline = load_vertex_pipeline(enable_flex_start=False)
+            out_default = tmp_path / "of3_peering_free.yaml"
+            compiler.Compiler().compile(pipeline_func=pipeline, package_path=str(out_default))
+        raw_default = out_default.read_text(encoding="utf-8")
+        spec_default = yaml.safe_load(raw_default)
+        _assert_peering_free(spec_default, raw_default)
+
+        components_default = spec_default["components"]
+        custom_job_default = [
             name
-            for name, comp in components.items()
+            for name, comp in components_default.items()
             if "worker_pool_specs" in comp.get("inputDefinitions", {}).get("parameters", {})
         ]
-        assert len(custom_job_comps) == 2, f"Unexpected CustomJob components: {custom_job_comps}"
-        for comp_name in custom_job_comps:
-            params = components[comp_name]["inputDefinitions"]["parameters"]
-            assert params["network"]["defaultValue"] == "projects/123/global/networks/test-net"
-            assert params["worker_pool_specs"]["defaultValue"][0]["nfs_mounts"]
+        assert custom_job_default == ["comp-predict-of3"]
+        # Predict container skips runtime pip install (air-gap parity)
+        predict_wps = components_default["comp-predict-of3"]["inputDefinitions"]["parameters"][
+            "worker_pool_specs"
+        ]["defaultValue"]
+        assert "pip install" not in " ".join(predict_wps[0]["container_spec"]["command"])
+        # Launcher & seed config use air-gapped BATCH_LAUNCHER_IMAGE with no runtime pip install
+        executors_default = spec_default["deploymentSpec"]["executors"]
+        for exec_name in ("exec-batch-msa-launcher", "exec-configure-seeds"):
+            c = executors_default[exec_name]["container"]
+            assert c["image"] == "launcher:airgap"
+            assert "pip install" not in " ".join(c.get("command", []) + c.get("args", []))
+        # db_metadata includes pdb_mmcif, template_bundle_uri is wired, and params_gcs_path is used
+        assert "pdb_mmcif" in raw_default
+        assert "template_bundle_uri" in raw_default
+        assert "template_bundle_gcs_uri" in raw_default
+        assert "params_gcs_path" in raw_default
+        assert "nfs_params_path" not in raw_default
+        assert "nfs_mmcif_dir" not in raw_default
+
+    def test_empty_string_env_vars_fall_back_to_peering_free_defaults(self, tmp_path):
+        """Empty-string env overrides fall back safely to peering-free defaults (no ValueError)."""
+        from kfp import compiler
+
+        from foldrun_app.models.of3.utils.pipeline_utils import load_vertex_pipeline
+
+        with patch.dict(
+            os.environ,
+            {
+                "NFS_READ_AHEAD_KB": "",
+                "STORAGE_BACKEND": "",
+                "GCP_ZONE": "",
+            },
+            clear=False,
+        ):
+            pipeline = load_vertex_pipeline(enable_flex_start=False)
+            from foldrun_app.models.of3.pipeline import config as of3_config
+
+            assert of3_config.NFS_READ_AHEAD_KB == 15360
+            assert of3_config.STORAGE_BACKEND == "nfs"
+            assert of3_config.GCP_ZONE == "us-central1-a"
+
+            out = tmp_path / "of3_empty_env.yaml"
+            compiler.Compiler().compile(pipeline_func=pipeline, package_path=str(out))
+
+        raw = out.read_text(encoding="utf-8")
+        spec = yaml.safe_load(raw)
+        _assert_peering_free(spec, raw)
 
 
 class TestOF3PredictComponentArgs:

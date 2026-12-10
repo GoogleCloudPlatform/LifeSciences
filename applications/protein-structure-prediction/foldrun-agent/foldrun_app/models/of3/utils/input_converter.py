@@ -120,14 +120,48 @@ def validate_of3_json(content: str) -> tuple[bool, list[str], list[str]]:
     if not isinstance(data, dict):
         return False, ["Top-level structure must be a JSON object"], []
 
+    from batch_runner._validation import (
+        OF3_ALLOWED_CHAIN_KEYS,
+        OF3_ALLOWED_QUERY_KEYS,
+        OF3_ALLOWED_TOP_LEVEL_KEYS,
+        validate_of3_query_name,
+    )
+
+    unknown_top = sorted(set(data.keys()) - OF3_ALLOWED_TOP_LEVEL_KEYS)
+    if unknown_top:
+        errors.append(
+            f"Unsupported top-level key(s): {unknown_top}. "
+            f"Valid keys: {sorted(OF3_ALLOWED_TOP_LEVEL_KEYS)}"
+        )
+
     queries = data.get("queries")
     if not isinstance(queries, dict) or not queries:
         return False, ["Missing or empty 'queries' object"], []
 
     for query_name, query_data in queries.items():
+        try:
+            validate_of3_query_name(query_name)
+        except ValueError as exc:
+            errors.append(str(exc))
+            continue
         if not isinstance(query_data, dict):
             errors.append(f"queries.{query_name}: must be a JSON object")
             continue
+        unknown_q_keys = sorted(set(query_data.keys()) - OF3_ALLOWED_QUERY_KEYS)
+        if unknown_q_keys:
+            errors.append(
+                f"queries.{query_name}: unsupported key(s) {unknown_q_keys}. "
+                f"Valid keys: {sorted(OF3_ALLOWED_QUERY_KEYS)}"
+            )
+        if "query_name" in query_data and query_data["query_name"] is not None:
+            try:
+                inner_name = validate_of3_query_name(query_data["query_name"])
+                if inner_name != query_name:
+                    errors.append(
+                        f"queries.{query_name}.query_name ({inner_name!r}) must match outer key."
+                    )
+            except ValueError as exc:
+                errors.append(str(exc))
 
         chains = query_data.get("chains")
         if not isinstance(chains, list) or not chains:
@@ -138,6 +172,12 @@ def validate_of3_json(content: str) -> tuple[bool, list[str], list[str]]:
             if not isinstance(chain, dict):
                 errors.append(f"queries.{query_name}.chains[{i}]: must be a JSON object")
                 continue
+            unknown_c_keys = sorted(set(chain.keys()) - OF3_ALLOWED_CHAIN_KEYS)
+            if unknown_c_keys:
+                errors.append(
+                    f"queries.{query_name}.chains[{i}]: unsupported key(s) {unknown_c_keys}. "
+                    f"Valid keys: {sorted(OF3_ALLOWED_CHAIN_KEYS)}"
+                )
 
             mol_type = chain.get("molecule_type")
             if not mol_type:

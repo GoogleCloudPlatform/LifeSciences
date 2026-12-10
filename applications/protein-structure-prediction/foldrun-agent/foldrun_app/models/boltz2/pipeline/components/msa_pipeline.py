@@ -11,13 +11,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""KFP component that runs MSA search for BOLTZ2."""
+"""KFP component that launches Cloud Batch MSA search for BOLTZ2."""
 
 import config as config
 
-from foldrun_app.core.msa_pipeline import create_msa_pipeline_component
+from foldrun_app.core.msa_pipeline import create_batch_msa_launcher_component
 
-msa_pipeline_boltz2 = create_msa_pipeline_component(
-    base_image=config.BOLTZ2_COMPONENTS_IMAGE,
-    install_kfp_package=False,
+batch_msa_launcher_boltz2 = (
+    create_batch_msa_launcher_component(
+        launcher_image=config.BATCH_LAUNCHER_IMAGE,
+    )
+    if config.BATCH_LAUNCHER_IMAGE
+    else None
 )

@@ -14,19 +14,18 @@
 
 """OpenFold3 Inference Pipeline with configurable FLEX_START scheduling.
 
-3-step pipeline: ConfigureSeeds → MSA (CPU, NFS) → ParallelFor[Predict(GPU)]
+3-step peering-free pipeline: ConfigureSeeds → MSA (Cloud Batch CPU) → ParallelFor[Predict(GPU, GCS)]
 
-Each seed runs on its own A100 via ParallelFor. Within each seed,
+Each seed runs on its own GPU via ParallelFor. Within each seed,
 OF3 generates num_diffusion_samples structures sequentially.
 Default: 5 seeds x 5 samples = 25 structures (AF3 paper protocol).
 
 Template support (use_templates=True, default):
-    The MSA step runs jackhmmer against pdb_seqres to generate per-chain template
-    alignment files (.sto) on NFS. The predict step reads these alignments and
-    resolves template structures from the local NFS pdb_mmcif directory.
-    Templates significantly improve prediction quality for proteins with known
-    structural homologs (e.g., Mcl-1: OF3 pLDDT 54 → expected improvement with
-    templates enabled).
+    The Cloud Batch MSA step runs jackhmmer against pdb_seqres, writes per-chain
+    template alignment files (.sto) to GCS, and bundles matched mmCIF structures
+    into a GCS templates.tar archive. The GPU predict step stages the checkpoint,
+    MSAs, and matched template CIFs from GCS into local ephemeral storage with zero
+    VPC peering or NFS mounts.
     See: https://openfold-3.readthedocs.io/en/latest/template_how_to.html
 """
 
@@ -35,11 +34,10 @@ import os
 from google_cloud_pipeline_components.v1.custom_job import create_custom_training_job_from_component
 from kfp import dsl
 
-from foldrun_app.core.pipeline_utils import resolve_boot_disk_type
+from foldrun_app.core.msa_pipeline import create_batch_msa_launcher_component
+from foldrun_app.core.pipeline_utils import get_configure_seeds_component, resolve_boot_disk_type
 
 from .. import config
-from ..components import configure_seeds_of3 as ConfigureSeedsOF3
-from ..components import msa_pipeline_of3 as MSAPipelineOF3
 from ..components import predict_of3 as PredictOF3
 
 
@@ -49,6 +47,10 @@ def create_of3_inference_pipeline(strategy: str = "STANDARD"):
     Args:
         strategy: Scheduling strategy for GPU tasks ('STANDARD' or 'FLEX_START').
     """
+    ConfigureSeedsOF3 = get_configure_seeds_component(config.BATCH_LAUNCHER_IMAGE)
+    BatchMSALauncherOF3 = create_batch_msa_launcher_component(
+        launcher_image=config.BATCH_LAUNCHER_IMAGE
+    )
 
     @dsl.pipeline(
         name="openfold3-inference-pipeline",
@@ -58,7 +60,7 @@ def create_of3_inference_pipeline(strategy: str = "STANDARD"):
         query_json_path: str,
         project: str,
         region: str,
-        nfs_params_path: str,
+        params_gcs_path: str,
         num_model_seeds: int = 5,
         num_diffusion_samples: int = 5,
         use_templates: bool = True,
@@ -67,13 +69,13 @@ def create_of3_inference_pipeline(strategy: str = "STANDARD"):
     ):
         """OpenFold3 Inference Pipeline.
 
-        ConfigureSeeds → MSA (CPU) → ParallelFor[Predict(GPU, 1 seed each)]
+        ConfigureSeeds → MSA (Cloud Batch CPU) → ParallelFor[Predict(GPU, 1 seed each)]
 
         Template support:
-            When use_templates=True (default), the MSA step generates template
-            alignment files (.sto) by searching pdb_seqres with jackhmmer. The predict
-            step resolves template structures from the local pdb_mmcif directory via a
-            runner YAML, without requiring internet access.
+            When use_templates=True (default), the Cloud Batch MSA step generates
+            template alignment files (.sto) in GCS and bundles matched mmCIF structures
+            into a GCS tarball. The predict step extracts those structures locally via
+            a runner YAML, without requiring internet access or NFS mounts.
         """
 
         # Step 1: Generate seed configs for ParallelFor
@@ -82,27 +84,12 @@ def create_of3_inference_pipeline(strategy: str = "STANDARD"):
             base_seed=base_seed,
         ).set_display_name("Configure OF3 Seeds")
 
-        # Step 2: MSA pipeline — CPU-only, NFS-mounted databases
-        MSAPipelineOp = create_custom_training_job_from_component(
-            MSAPipelineOF3,
-            display_name="OF3 MSA Pipeline",
-            machine_type=config.MSA_MACHINE_TYPE,
-            boot_disk_type=resolve_boot_disk_type(config.MSA_MACHINE_TYPE),
-            nfs_mounts=[
-                {
-                    "server": config.NFS_SERVER or os.environ.get("NFS_SERVER", "placeholder"),
-                    "path": config.NFS_PATH or os.environ.get("NFS_PATH", "/placeholder"),
-                    "mountPoint": config.NFS_MOUNT_POINT,
-                }
-            ],
-            network=config.NETWORK or os.environ.get("NETWORK", "placeholder"),
-            strategy="STANDARD",  # CPU-only, no FLEX_START needed
-        )
-
+        # Step 2: Peering-free Cloud Batch MSA pipeline
         db_metadata = {
             "uniref90": config.UNIREF90_PATH,
             "mgnify": config.MGNIFY_PATH,
             "pdb_seqres": config.PDB_SEQRES_PATH,
+            "pdb_mmcif": config.PDB_MMCIF_PATH,
             "uniprot": config.UNIPROT_PATH,
             "rfam": os.environ.get("OF3_RFAM_PATH")
             or os.environ.get("RFAM_PATH")
@@ -112,39 +99,49 @@ def create_of3_inference_pipeline(strategy: str = "STANDARD"):
             or config.RNACENTRAL_PATH,
         }
 
-        # Import query JSON from GCS
+        # Import query JSON and reference database metadata
         query_json_import = dsl.importer(
             artifact_uri=query_json_path,
             artifact_class=dsl.Artifact,
             reimport=True,
         ).set_display_name("Query JSON")
 
-        msa_task = MSAPipelineOp(
-            ref_databases=dsl.importer(
-                artifact_uri=config.NFS_MOUNT_POINT,
-                artifact_class=dsl.Dataset,
-                reimport=False,
-                metadata=db_metadata,
-            )
-            .set_display_name("Reference databases (OF3)")
-            .output,
+        ref_databases_import = dsl.importer(
+            artifact_uri=config.NFS_MOUNT_POINT,
+            artifact_class=dsl.Dataset,
+            reimport=False,
+            metadata=db_metadata,
+        ).set_display_name("Reference databases (OF3)")
+
+        msa_task = BatchMSALauncherOF3(
             query_json=query_json_import.output,
+            ref_databases=ref_databases_import.output,
+            project=project,
+            region=region,
+            zone=config.GCP_ZONE,
+            cache_bucket=config.GCS_BUCKET_NAME or "",
+            worker_image=config.OPENFOLD3_COMPONENTS_IMAGE or "",
+            machine_type=config.MSA_MACHINE_TYPE,
+            instance_template_url=config.BATCH_INSTANCE_TEMPLATE_URL or "",
+            filestore_ip=config.NFS_SERVER or "",
+            nfs_share=config.NFS_PATH or "",
+            nfs_mount=config.NFS_MOUNT_POINT,
+            nfs_mount_options=config.NFS_MOUNT_OPTIONS,
+            nfs_read_ahead_kb=config.NFS_READ_AHEAD_KB,
             model_format="of3",
             use_templates=use_templates,
-        ).set_retry(
+            batch_msa_sa_email=config.BATCH_MSA_SA_EMAIL or "",
+        ).set_display_name("OF3 MSA Pipeline")
+
+        msa_task.set_retry(
             num_retries=2,
             backoff_duration="60s",
             backoff_factor=2.0,
         )
 
-        # Step 3: Predict — ParallelFor over seeds, each on its own A100
+        # Step 3: Predict — ParallelFor over seeds, each on its own GPU (GCS-backed, peering-free)
         flex_wait_secs = config.DWS_MAX_WAIT_HOURS * 3600
         max_wait = f"{flex_wait_secs}s" if strategy == "FLEX_START" else "86400s"
-
-        # NFS path to pdb_mmcif CIF files for template structure featurization.
-        # This is passed as a string (not a KFP artifact) since it's just a path
-        # on the NFS that the predict task already has mounted.
-        nfs_mmcif_dir = f"{config.NFS_MOUNT_POINT}/{config.PDB_MMCIF_PATH}"
 
         predict_machine_type = os.environ.get("PREDICT_MACHINE_TYPE", "a2-highgpu-1g")
         JobPredictOp = create_custom_training_job_from_component(
@@ -154,14 +151,6 @@ def create_of3_inference_pipeline(strategy: str = "STANDARD"):
             boot_disk_type=resolve_boot_disk_type(predict_machine_type),
             accelerator_type=os.environ.get("PREDICT_ACCELERATOR_TYPE", "NVIDIA_TESLA_A100"),
             accelerator_count=int(os.environ.get("PREDICT_ACCELERATOR_COUNT", "1")),
-            nfs_mounts=[
-                {
-                    "server": config.NFS_SERVER or os.environ.get("NFS_SERVER", "placeholder"),
-                    "path": config.NFS_PATH or os.environ.get("NFS_PATH", "/placeholder"),
-                    "mountPoint": config.NFS_MOUNT_POINT,
-                }
-            ],
-            network=config.NETWORK or os.environ.get("NETWORK", "placeholder"),
             strategy=strategy,
             max_wait_duration=max_wait,
         )
@@ -175,10 +164,11 @@ def create_of3_inference_pipeline(strategy: str = "STANDARD"):
                 updated_query_json=msa_task.outputs["updated_query_json"],
                 seed_value=seed_config.seed_value,  # type: ignore
                 num_diffusion_samples=num_diffusion_samples,
-                nfs_params_path=nfs_params_path,
+                params_gcs_path=params_gcs_path,
                 use_templates=use_templates,
-                nfs_mmcif_dir=nfs_mmcif_dir,
                 use_cueq_triangle_kernels=use_cueq_triangle_kernels,
+                template_bundle_gcs_uri=msa_task.outputs["template_bundle_uri"],
+                authorized_weights_bucket=config.GCS_DATABASES_BUCKET,
             ).set_retry(
                 num_retries=2,
                 backoff_duration="60s",
@@ -188,5 +178,7 @@ def create_of3_inference_pipeline(strategy: str = "STANDARD"):
     return of3_inference_pipeline
 
 
-# Default pipeline with STANDARD strategy
-of3_inference_pipeline = create_of3_inference_pipeline("STANDARD")
+# Default pipeline with STANDARD strategy (only pre-instantiated when launcher image is set)
+of3_inference_pipeline = (
+    create_of3_inference_pipeline("STANDARD") if config.BATCH_LAUNCHER_IMAGE else None
+)

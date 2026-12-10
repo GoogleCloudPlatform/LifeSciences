@@ -49,7 +49,6 @@ kalign-python = "*"
 pyyaml = "*"
 ijson = "*"
 memory_profiler = "*"
-wandb = "*"
 func_timeout = "*"
 tqdm = "*"
 typing-extensions = "*"
@@ -85,6 +84,11 @@ virtualenv = ">=21.14.9"
 
 [feature.openfold3-base.pypi-dependencies]
 mypy-baseline = "*"
+google-cloud-storage = ">=3.0.0"
+kfp = ">=2.16.1"
+# Resolved via PyPI alongside kfp so Python protobuf (6.x, required by kfp)
+# stays decoupled from conda's C++ libprotobuf (7.x, required by libtorch).
+wandb = "*"
 
 [feature.openfold3-base.target.linux-64.dependencies]
 mkl = "*"

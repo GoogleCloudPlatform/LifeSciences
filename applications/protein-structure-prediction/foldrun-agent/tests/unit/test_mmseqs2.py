@@ -675,6 +675,11 @@ class TestSubmitToolMMseqs2Validation:
                 "_get_filestore_info",
                 return_value=("10.0.0.1", "projects/123/global/networks/default"),
             ),
+            patch.object(
+                tool,
+                "_prepare_batch_msa_template",
+                return_value="projects/123/global/instanceTemplates/tmpl-1",
+            ),
             patch("google.cloud.aiplatform.PipelineJob") as mock_pj,
             patch(
                 "foldrun_app.models.af2.utils.pipeline_utils.load_vertex_pipeline",
@@ -746,6 +751,67 @@ class TestSubmitToolMMseqs2Validation:
 
         call_kwargs = mock_pj.call_args[1]
         assert call_kwargs["labels"]["msa_method"] == "mmseqs2"
+
+    def test_monomer_mmseqs2_prepares_gpu_flex_start_batch_template(self, mock_env_vars):
+        """Monomer: msa_method='mmseqs2' prepares GPU g2-standard-12 L4 template honoring enable_flex_start."""
+        tool = self._make_monomer_tool(mock_env_vars)
+        with (
+            patch.object(tool, "_upload_to_gcs"),
+            patch.object(
+                tool,
+                "_get_filestore_info",
+                return_value=("10.0.0.1", "projects/123/global/networks/default"),
+            ),
+            patch.object(
+                tool,
+                "_prepare_batch_msa_template",
+                return_value="projects/123/global/instanceTemplates/gpu-flex",
+            ) as mock_tmpl,
+            patch("google.cloud.aiplatform.PipelineJob") as mock_pj,
+            patch(
+                "foldrun_app.models.af2.utils.pipeline_utils.load_vertex_pipeline",
+                return_value=MagicMock(),
+            ),
+            patch("kfp.compiler.Compiler"),
+            patch("os.remove"),
+        ):
+            mock_pj.return_value.resource_name = (
+                "projects/123/locations/us-central1/pipelineJobs/test-job"
+            )
+            tool.run(
+                {
+                    "sequence": ">test\nMKTIALSYIF",
+                    "msa_method": "mmseqs2",
+                    "use_small_bfd": True,
+                    "enable_flex_start": True,
+                }
+            )
+            mock_tmpl.assert_called_once_with(
+                machine_type="g2-standard-12",
+                filestore_network="projects/123/global/networks/default",
+                is_gpu=True,
+                accelerator_type="NVIDIA_L4",
+                accelerator_count=1,
+                enable_flex_start=True,
+            )
+
+            mock_tmpl.reset_mock()
+            tool.run(
+                {
+                    "sequence": ">test\nMKTIALSYIF",
+                    "msa_method": "mmseqs2",
+                    "use_small_bfd": True,
+                    "enable_flex_start": False,
+                }
+            )
+            mock_tmpl.assert_called_once_with(
+                machine_type="g2-standard-12",
+                filestore_network="projects/123/global/networks/default",
+                is_gpu=True,
+                accelerator_type="NVIDIA_L4",
+                accelerator_count=1,
+                enable_flex_start=False,
+            )
 
 
 # ------------------------------------------------------------------ #

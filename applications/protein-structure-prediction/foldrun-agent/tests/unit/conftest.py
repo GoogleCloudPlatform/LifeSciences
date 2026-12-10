@@ -25,6 +25,11 @@ def pytest_configure(config):
     os.environ["GCS_BUCKET_NAME"] = "test-bucket"
     os.environ["FILESTORE_ID"] = "test-filestore"
 
+    # Shared Cloud Batch launcher image
+    os.environ["BATCH_LAUNCHER_IMAGE"] = (
+        "us-central1-docker.pkg.dev/test-project/foldrun-repo/batch-launcher:latest"
+    )
+
     # AF2 required variables
     os.environ["ALPHAFOLD_COMPONENTS_IMAGE"] = "test-af2-image"
 

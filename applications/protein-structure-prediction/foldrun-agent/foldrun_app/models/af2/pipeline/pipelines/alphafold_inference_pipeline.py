@@ -22,9 +22,9 @@ from kfp import dsl
 from foldrun_app.core.pipeline_utils import resolve_boot_disk_type
 
 from .. import config
-from ..components import configure_run as ConfigureRunOp
-from ..components import data_pipeline
 from ..components import predict as PredictOp
+from ..components.batch_data_pipeline import create_af2_batch_data_pipeline_component
+from ..components.configure_run import create_configure_run_component
 
 
 def create_alphafold_inference_pipeline(strategy: str = "STANDARD", msa_method: str = "jackhmmer"):
@@ -38,18 +38,15 @@ def create_alphafold_inference_pipeline(strategy: str = "STANDARD", msa_method: 
         msa_method: MSA search method - 'jackhmmer' (CPU) or 'mmseqs2' (GPU).
                     When 'mmseqs2', data pipeline gets an L4 GPU for acceleration.
     """
+    ConfigureRunOp = create_configure_run_component(config.BATCH_LAUNCHER_IMAGE)
+    batch_data_pipeline = create_af2_batch_data_pipeline_component(config.BATCH_LAUNCHER_IMAGE)
 
     # Configure data pipeline hardware based on MSA method
-    if msa_method == "mmseqs2":
-        dp_machine_type = config.MMSEQS2_DATA_PIPELINE_MACHINE_TYPE
-        dp_accel_type = config.MMSEQS2_ACCELERATOR_TYPE
-        dp_accel_count = config.MMSEQS2_ACCELERATOR_COUNT
-        dp_strategy = strategy  # GPU jobs can use FLEX_START
-    else:
-        dp_machine_type = config.DATA_PIPELINE_MACHINE_TYPE
-        dp_accel_type = None
-        dp_accel_count = 0
-        dp_strategy = "STANDARD"  # CPU-only jobs cannot use FLEX_START
+    dp_machine_type = (
+        config.MMSEQS2_DATA_PIPELINE_MACHINE_TYPE
+        if msa_method == "mmseqs2"
+        else config.DATA_PIPELINE_MACHINE_TYPE
+    )
 
     @dsl.pipeline(
         name="alphafold2-inference-pipeline",
@@ -89,30 +86,6 @@ def create_alphafold_inference_pipeline(strategy: str = "STANDARD", msa_method: 
             )
         )
 
-        # Data pipeline: CPU-only for jackhmmer, GPU for mmseqs2.
-        # Consumes sequence_import + model_preset directly so MSA search launches
-        # immediately in parallel with ConfigureRunOp.
-        DataPipelineOp = create_custom_training_job_from_component(
-            data_pipeline,
-            display_name="AF2 Data Pipeline",
-            machine_type=dp_machine_type,
-            boot_disk_type=resolve_boot_disk_type(dp_machine_type),
-            nfs_mounts=[
-                {
-                    "server": config.NFS_SERVER or os.environ.get("NFS_SERVER", "placeholder"),
-                    "path": config.NFS_PATH or os.environ.get("NFS_PATH", "/placeholder"),
-                    "mountPoint": config.NFS_MOUNT_POINT,
-                }
-            ],
-            network=config.NETWORK or os.environ.get("NETWORK", "placeholder"),
-            strategy=dp_strategy,
-            **(
-                {"accelerator_type": dp_accel_type, "accelerator_count": dp_accel_count}
-                if dp_accel_type and dp_accel_count > 0
-                else {}
-            ),
-        )
-
         # Include MMseqs2 database paths in metadata
         db_metadata = {
             "uniref90": config.UNIREF90_PATH,
@@ -130,21 +103,42 @@ def create_alphafold_inference_pipeline(strategy: str = "STANDARD", msa_method: 
             "small_bfd_mmseqs": config.SMALL_BFD_MMSEQS_PATH,
         }
 
-        data_pipeline_task = DataPipelineOp(
-            ref_databases=dsl.importer(
-                artifact_uri=config.NFS_MOUNT_POINT,
-                artifact_class=dsl.Dataset,
-                reimport=False,
-                metadata=db_metadata,
-            )
-            .set_display_name("AF2 Reference Databases")
-            .output,
+        ref_databases_import = dsl.importer(
+            artifact_uri=config.NFS_MOUNT_POINT,
+            artifact_class=dsl.Dataset,
+            reimport=False,
+            metadata=db_metadata,
+        ).set_display_name("AF2 Reference Databases")
+
+        # Data pipeline: CPU-only for jackhmmer, GPU for mmseqs2 on Cloud Batch.
+        # Consumes sequence_import + model_preset directly so MSA search launches
+        # immediately in parallel with ConfigureRunOp.
+        data_pipeline_task = batch_data_pipeline(
             sequence=sequence_import.output,
-            max_template_date=max_template_date,
-            model_preset=model_preset,
+            ref_databases=ref_databases_import.output,
+            project=project,
+            region=region,
+            zone=config.GCP_ZONE,
+            cache_bucket=config.GCS_BUCKET_NAME or "",
+            worker_image=config.ALPHAFOLD_COMPONENTS_IMAGE or "",
+            machine_type=dp_machine_type,
+            instance_template_url=config.BATCH_INSTANCE_TEMPLATE_URL or "",
+            filestore_ip=config.NFS_SERVER or "",
+            nfs_share=config.NFS_PATH or "",
+            nfs_mount=config.NFS_MOUNT_POINT,
+            nfs_mount_options=config.NFS_MOUNT_OPTIONS,
+            nfs_read_ahead_kb=config.NFS_READ_AHEAD_KB,
             use_small_bfd=use_small_bfd,
+            max_template_date=max_template_date,
             msa_method=msa_method,
-        ).set_retry(
+            model_preset=model_preset,
+            is_gpu=(msa_method == "mmseqs2"),
+            enable_flex_start=(strategy == "FLEX_START" and msa_method == "mmseqs2"),
+            batch_msa_sa_email=config.BATCH_MSA_SA_EMAIL or "",
+            dws_max_wait_hours=config.DWS_MAX_WAIT_HOURS,
+        ).set_display_name("AF2 Data Pipeline")
+
+        data_pipeline_task.set_retry(
             num_retries=2,
             backoff_duration="60s",
             backoff_factor=2.0,
@@ -203,5 +197,7 @@ def create_alphafold_inference_pipeline(strategy: str = "STANDARD", msa_method: 
     return alphafold_inference_pipeline
 
 
-# For backward compatibility, create default pipeline with STANDARD strategy
-alphafold_inference_pipeline = create_alphafold_inference_pipeline("STANDARD")
+# Create default pipeline with STANDARD strategy when launcher image is configured
+alphafold_inference_pipeline = (
+    create_alphafold_inference_pipeline("STANDARD") if config.BATCH_LAUNCHER_IMAGE else None
+)

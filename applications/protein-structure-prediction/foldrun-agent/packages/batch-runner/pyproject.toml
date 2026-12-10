@@ -1,0 +1,36 @@
+[project]
+name = "batch-runner"
+version = "0.1.0"
+description = "Shared GCS cache and Cloud Batch worker runner for Protein Structure Prediction pipelines"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.13"
+dependencies = [
+    "google-cloud-storage>=3.0.0",
+    "pyyaml>=6.0.2",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "C", "B", "UP", "RUF"]
+ignore = ["E501", "C901", "B006", "RUF001", "B905"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["batch_runner"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["batch_runner"]
+
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = "batch_runner/**/*.py" }]
+
+[[tool.uv.index]]
+url = "https://pypi.org/simple"
+default = true

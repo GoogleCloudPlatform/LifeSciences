@@ -50,6 +50,7 @@ from foldrun_app.core.download import (
     get_databases_for_models,
     load_manifest,
     submit_downloads,
+    submit_fix_permissions,
 )
 
 _DEFAULT_ENV_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".env"))
@@ -219,6 +220,12 @@ def main():
         action="store_true",
         help="Check which databases exist in GCS and exit.",
     )
+    parser.add_argument(
+        "--fix-permissions",
+        action="store_true",
+        help="Submit a lightweight Cloud Batch job to ensure existing NFS database files "
+        "(such as pdb70 and uniref30) are world-readable by unprivileged workers.",
+    )
     args = parser.parse_args()
 
     manifest = load_manifest()
@@ -229,6 +236,29 @@ def main():
 
     if args.status:
         show_status(manifest)
+        return
+
+    if args.fix_permissions:
+        config = (
+            CoreConfig(env_path=_DEFAULT_ENV_PATH)
+            if os.path.exists(_DEFAULT_ENV_PATH)
+            else CoreConfig()
+        )
+        infra = get_infra_params(config)
+        infra.pop("gcs_bucket", None)
+        db_filter = [d.strip() for d in args.db.split(",") if d.strip()] if args.db else None
+        result = submit_fix_permissions(
+            db_names=db_filter,
+            manifest=manifest,
+            **infra,
+        )
+        if result.get("status") != "submitted":
+            print(result.get("message", "No permission-fix job submitted."), file=sys.stderr)
+            sys.exit(1)
+        print(f"Submitted permission-fix Batch job: {result.get('job_id')}")
+        print(
+            f"Monitor: gcloud batch jobs list --project={config.project_id} --location={config.region}"
+        )
         return
 
     if not args.models and not args.db:

@@ -338,6 +338,17 @@ resource "google_storage_bucket" "foldrun_bucket" {
     }
   }
 
+  # Reap ephemeral Cloud Batch MSA/AF2 scratch payloads and failed-job debris under batch_msa_jobs/.
+  lifecycle_rule {
+    action {
+      type = "Delete"
+    }
+    condition {
+      age            = 7
+      matches_prefix = ["batch_msa_jobs/"]
+    }
+  }
+
   dynamic "lifecycle_rule" {
     for_each = var.gcs_nearline_age_days > 0 ? [1] : []
     content {

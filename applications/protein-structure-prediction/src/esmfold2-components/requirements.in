@@ -8,7 +8,9 @@ accelerate>=1.2.0
 safetensors>=0.4.5
 huggingface-hub>=0.28.0
 pyyaml>=6.0.2
-# Bake kfp into the container so Vertex AI Pipelines run in air-gapped Shared
-# VPC environments (`install_kfp_package=False`) without runtime PyPI access.
+# Bake kfp and google-cloud-storage into the container so Gemini Platform Pipelines
+# and Cloud Batch workers run in air-gapped Shared VPC environments
+# (`install_kfp_package=False`) without runtime PyPI access.
 kfp>=2.16.1
+google-cloud-storage>=3.0.0
 pip>=26.2.2

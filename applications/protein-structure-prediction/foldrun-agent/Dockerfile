@@ -21,6 +21,7 @@ WORKDIR /code
 
 COPY ./pyproject.toml ./README.md ./uv.lock* ./
 COPY ./packages/foldrun-common ./packages/foldrun-common
+COPY ./packages/batch-runner ./packages/batch-runner
 
 COPY ./databases.yaml /code/databases.yaml
 COPY ./foldrun_app ./foldrun_app

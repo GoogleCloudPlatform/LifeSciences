@@ -17,7 +17,7 @@
 # inline registry layer caching.
 #
 # Usage:
-#   sh scripts/ci/build-image.sh <viewer|analysis|af2|of3|boltz2|esmfold2>
+#   sh scripts/ci/build-image.sh <viewer|analysis|launcher|af2|of3|boltz2|esmfold2>
 #
 # Environment variables:
 #   PROJECT_ID, REGION, AR_REPO (default: foldrun-repo) — or REGISTRY override
@@ -31,7 +31,7 @@
 set -eu
 
 if [ "$#" -ne 1 ]; then
-    echo "Usage: $0 <viewer|analysis|af2|of3|boltz2|esmfold2>" >&2
+    echo "Usage: $0 <viewer|analysis|launcher|af2|of3|boltz2|esmfold2>" >&2
     exit 1
 fi
 
@@ -56,31 +56,36 @@ case "$TARGET" in
         _dockerfile="src/foldrun-analysis-job/Dockerfile"
         _context="."
         ;;
+    launcher)
+        _image_name="batch-launcher"
+        _dockerfile="src/batch-launcher/Dockerfile"
+        _context="."
+        ;;
     af2)
         _image_name="alphafold-components"
         _dockerfile="src/alphafold-components/Dockerfile"
-        _context="src/alphafold-components"
+        _context="."
         _version_arg="AF2_VERSION=${AF2_VERSION}"
         ;;
     of3)
         _image_name="openfold3-components"
         _dockerfile="src/openfold3-components/Dockerfile"
-        _context="src/openfold3-components"
+        _context="."
         _version_arg="OF3_VERSION=${OF3_VERSION}"
         ;;
     boltz2)
         _image_name="boltz2-components"
         _dockerfile="src/boltz2-components/Dockerfile"
-        _context="src/boltz2-components"
+        _context="."
         ;;
     esmfold2)
         _image_name="esmfold2-components"
         _dockerfile="src/esmfold2-components/Dockerfile"
-        _context="src/esmfold2-components"
+        _context="."
         ;;
     *)
         echo "ERROR: Unknown build target '${TARGET}'." >&2
-        echo "Supported targets: viewer, analysis, af2, of3, boltz2, esmfold2" >&2
+        echo "Supported targets: viewer, analysis, launcher, af2, of3, boltz2, esmfold2" >&2
         exit 1
         ;;
 esac

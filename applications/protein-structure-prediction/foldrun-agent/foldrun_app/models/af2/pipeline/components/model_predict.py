@@ -137,7 +137,7 @@ def predict(
             "pLDDT and PAE scores are unaffected."
         )
         logging.warning(f"RELAX_FALLBACK: {warning}")
-        shutil.copy(unrelaxed_protein.path, relaxed_protein.path)
+        shutil.copyfile(unrelaxed_protein.path, relaxed_protein.path)
         relaxed_protein.metadata["relax_failed"] = True
         relaxed_protein.metadata["relax_warning"] = warning
 

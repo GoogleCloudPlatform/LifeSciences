@@ -129,6 +129,37 @@ class OF3SubmitPredictionTool(OF3Tool):
             # Treat as FASTA and convert (fasta_to_of3_json raises on invalid input)
             query_json = fasta_to_of3_json(content, job_name)
 
+        # Validate OpenFold 3 query_name keys, Query/Chain key allowlists (rejects
+        # paired_msa_file_paths, sdf_file_path, and path-traversal query names), and
+        # all embedded MSA/template alignment fields across ALL chains.
+        from batch_runner._validation import validate_of3_query_schema
+
+        validate_of3_query_schema(query_json)
+        for _q_entry in query_json.get("queries", {}).values():
+            if not isinstance(_q_entry, dict):
+                continue
+            for _chain in _q_entry.get("chains", []) or []:
+                if not isinstance(_chain, dict):
+                    continue
+                _raw_msa_paths = _chain.get("main_msa_file_paths")
+                if _raw_msa_paths is not None:
+                    if not isinstance(_raw_msa_paths, list):
+                        raise ValueError(
+                            "Invalid main_msa_file_paths: expected a list of strings, "
+                            f"got {type(_raw_msa_paths).__name__}."
+                        )
+                    for _msa_p in _raw_msa_paths:
+                        self._validate_embedded_alignment_path(
+                            _msa_p,
+                            field_name="main_msa_file_paths",
+                        )
+                _tpl_p = _chain.get("template_alignment_file_path")
+                if _tpl_p is not None:
+                    self._validate_embedded_alignment_path(
+                        _tpl_p,
+                        field_name="template_alignment_file_path",
+                    )
+
         # Count tokens for GPU auto-selection
         num_tokens = count_tokens(query_json)
 
@@ -182,6 +213,9 @@ class OF3SubmitPredictionTool(OF3Tool):
 
             # Submit pipeline job
             pipeline_root = f"gs://{self.config.bucket_name}/pipeline_runs/{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+            params_uri = (
+                f"gs://{self.config.databases_bucket_name}/{self.config.params_path.lstrip('/')}"
+            )
 
             job_kwargs = {
                 "display_name": job_name,
@@ -191,7 +225,7 @@ class OF3SubmitPredictionTool(OF3Tool):
                     "query_json_path": gcs_query_path,
                     "project": self.config.project_id,
                     "region": self.config.region,
-                    "nfs_params_path": f"{self.config.nfs_mount_point}/{self.config.params_path}",
+                    "params_gcs_path": params_uri,
                     "num_model_seeds": num_model_seeds,
                     "num_diffusion_samples": num_diffusion_samples,
                     "use_templates": use_templates,

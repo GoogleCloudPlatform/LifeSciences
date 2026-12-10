@@ -79,10 +79,12 @@ class TestAF2PipelineSource:
         src = _read_pipeline_source()
         assert src.count(".set_retry(") >= 2
 
-    def test_pipeline_nfs_mounts(self):
-        """AF2 uses NFS mounts for the data pipeline step.
-        Predict/relax use custom training jobs which handle NFS differently."""
-        assert _read_pipeline_source().count("nfs_mounts=") >= 1
+    def test_pipeline_peering_free_zero_nfs_mounts(self):
+        """AF2 KFP pipeline tasks are peering-free (zero nfs_mounts= and zero network=)."""
+        src = _read_pipeline_source()
+        assert "nfs_mounts=" not in src
+        assert "network=" not in src
+        assert "batch_data_pipeline" in src
 
     def test_pipeline_accepts_model_preset(self):
         """Pipeline accepts model_preset parameter (monomer/multimer)."""
@@ -141,15 +143,16 @@ class TestAF2ComponentSources:
         assert "TF_FORCE_UNIFIED_MEMORY" in src
         assert "XLA_PYTHON_CLIENT_MEM_FRACTION" in src
 
-    def test_data_pipeline_uses_jackhmmer(self):
-        """data_pipeline component uses Jackhmmer for protein MSA."""
-        src = _read_component("data_pipeline")
-        assert "jackhmmer" in src.lower()
+    def test_batch_data_pipeline_uses_af2_runner(self):
+        """batch_data_pipeline dispatches AF2 data generation via batch_launcher to batch_runner."""
+        import inspect
 
-    def test_data_pipeline_uses_hhblits(self):
-        """data_pipeline uses HHblits for BFD search."""
-        src = _read_component("data_pipeline")
-        assert "hhblits" in src.lower() or "hhsearch" in src.lower() or "bfd" in src.lower()
+        from batch_runner import batch_launcher
+
+        src = _read_component("batch_data_pipeline")
+        assert "run_container_batch_job" in src
+        assert 'mode="af2"' in src
+        assert "batch_runner.cli" in inspect.getsource(batch_launcher)
 
     def test_configure_run_sets_model_preset(self):
         """configure_run uses model_preset to select monomer vs multimer models."""
@@ -164,27 +167,70 @@ class TestAF2ComponentSources:
         assert len(src) > 0
 
 
-class TestDataPipelineNumAlignments:
-    """Verify safe integer conversion of features_dict["num_alignments"] in multimer mode."""
+class TestAF2RunnerNumAlignments:
+    """Verify safe integer conversion of features_dict["num_alignments"] and fallback isolation in af2_runner."""
 
-    def _run_data_pipeline_with_num_alignments(self, tmp_path, num_alignments_val):
+    @staticmethod
+    def _make_in_memory_gcs():
+        class _Blob:
+            def __init__(self, store: dict[str, bytes], key: str):
+                self._store = store
+                self.name = key
+
+            @property
+            def size(self) -> int:
+                data = self._store.get(self.name)
+                return len(data) if data is not None else 0
+
+            def exists(self) -> bool:
+                return self.name in self._store
+
+            def download_to_filename(self, path: str) -> None:
+                os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+                with open(path, "wb") as f:
+                    f.write(self._store[self.name])
+
+            def upload_from_filename(
+                self, path: str, content_type=None, if_generation_match=None
+            ) -> None:
+                if if_generation_match == 0 and self.name in self._store:
+                    from google.api_core import exceptions as gexc
+
+                    raise gexc.PreconditionFailed("exists")
+                with open(path, "rb") as f:
+                    self._store[self.name] = f.read()
+
+        class _Bucket:
+            def __init__(self, store: dict[str, bytes], name: str):
+                self._store = store
+                self.name = name
+
+            def blob(self, blob_name: str) -> _Blob:
+                return _Blob(self._store, f"{self.name}/{blob_name}")
+
+            def get_blob(self, blob_name: str):
+                key = f"{self.name}/{blob_name}"
+                return _Blob(self._store, key) if key in self._store else None
+
+            def copy_blob(self, src_blob, dst_bucket, dst_name):
+                self._store[f"{dst_bucket.name}/{dst_name}"] = self._store[src_blob.name]
+
+        class _Client:
+            def __init__(self):
+                self.store: dict[str, bytes] = {}
+
+            def bucket(self, name: str) -> _Bucket:
+                return _Bucket(self.store, name)
+
+        return _Client()
+
+    def _run_af2_runner_with_num_alignments(self, tmp_path, num_alignments_val):
         import sys
-        from types import ModuleType, SimpleNamespace
+        from types import ModuleType
         from unittest.mock import patch
 
-        pipeline_dir = os.path.normpath(
-            os.path.join(
-                os.path.dirname(__file__),
-                "..",
-                "..",
-                "..",
-                "..",
-                "foldrun_app",
-                "models",
-                "af2",
-                "pipeline",
-            )
-        )
+        from batch_runner.af2_runner import run_af2_request
+
         fake_alphafold_utils = ModuleType("alphafold_utils")
 
         def _fake_run_data_pipeline(**kwargs):
@@ -195,109 +241,64 @@ class TestDataPipelineNumAlignments:
         fake_alphafold_utils.run_data_pipeline = _fake_run_data_pipeline
         fake_alphafold_utils.run_mmseqs2_data_pipeline = _fake_run_data_pipeline
 
-        seq_file = tmp_path / "seq.fasta"
-        seq_file.write_text(">chainA\nACDEFG\n>chainB\nACDEFG\n")
-        nfs_dir = tmp_path / "nfs"
-        nfs_dir.mkdir()
-        msas_dir = tmp_path / "msas"
-        features_file = tmp_path / "features.pkl"
+        db_dir = tmp_path / "db"
+        db_dir.mkdir()
+        client = self._make_in_memory_gcs()
+        client.store["test-bucket/runs/r1/seq.fasta"] = b">chainA\nACDEFG\n>chainB\nACDEFG\n"
 
-        sequence = SimpleNamespace(path=str(seq_file))
-        ref_databases = SimpleNamespace(
-            uri=str(nfs_dir),
-            metadata={
-                "uniref90": "uniref90",
-                "mgnify": "mgnify",
-                "uniref30": "uniref30",
-                "bfd": "bfd",
-                "small_bfd": "small_bfd",
-                "uniprot": "uniprot",
-                "pdb70": "pdb70",
-                "pdb_obsolete": "pdb_obsolete",
-                "pdb_seqres": "pdb_seqres",
-                "pdb_mmcif": "pdb_mmcif",
-            },
-        )
-        msas = SimpleNamespace(path=str(msas_dir), metadata={})
-        features = SimpleNamespace(path=str(features_file), metadata={})
-
-        env = {
-            "GCP_PROJECT_ID": "test-project",
-            "GCP_REGION": "us-central1",
-            "GCS_BUCKET_NAME": "test-bucket",
-            "FILESTORE_ID": "test-nfs",
-            "ALPHAFOLD_COMPONENTS_IMAGE": "af2-image:latest",
-            "BOLTZ2_COMPONENTS_IMAGE": "boltz2-image:stable",
-            "OPENFOLD3_COMPONENTS_IMAGE": "of3-image:latest",
-            "NFS_SERVER": "10.1.0.2",
-            "NFS_PATH": "/datasets",
-            "NFS_MOUNT_POINT": "/mnt/nfs/foldrun",
-            "NETWORK": "projects/123/global/networks/test-net",
-            "DATA_PIPELINE_MACHINE_TYPE": "n4-standard-8",
-            "PREDICT_MACHINE_TYPE": "a2-highgpu-1g",
-            "PREDICT_ACCELERATOR_TYPE": "NVIDIA_TESLA_A100",
-            "PREDICT_ACCELERATOR_COUNT": "1",
-            "RELAX_MACHINE_TYPE": "a2-highgpu-1g",
-            "RELAX_ACCELERATOR_TYPE": "NVIDIA_TESLA_A100",
-            "RELAX_ACCELERATOR_COUNT": "1",
-            "PARALLELISM": "5",
-            "DWS_MAX_WAIT_HOURS": "168",
-            "MODEL_PARAMS_GCS_LOCATION": "gs://test-bucket/alphafold2",
-            "GOOGLE_CLOUD_PROJECT": "test-project",
-            "GOOGLE_CLOUD_LOCATION": "global",
-        }
-        with (
-            patch.dict(os.environ, env, clear=False),
-            patch.dict(sys.modules, {"alphafold_utils": fake_alphafold_utils}),
-        ):
-            if pipeline_dir not in sys.path:
-                sys.path.insert(0, pipeline_dir)
-            from foldrun_app.models.af2.pipeline.components.data_pipeline import data_pipeline
-
-            data_pipeline.python_func(
-                sequence=sequence,
-                ref_databases=ref_databases,
-                run_multimer_system=True,
-                use_small_bfd=True,
-                max_template_date="2022-01-01",
-                msa_method="jackhmmer",
-                msas=msas,
-                features=features,
+        with patch.dict(sys.modules, {"alphafold_utils": fake_alphafold_utils}):
+            resp = run_af2_request(
+                {
+                    "sequence_gcs_uri": "gs://test-bucket/runs/r1/seq.fasta",
+                    "features_gcs_uri": "gs://test-bucket/runs/r1/features",
+                    "msas_gcs_uri": "gs://test-bucket/runs/r1/msas",
+                    "response_gcs_uri": "gs://test-bucket/runs/r1/response.json",
+                    "cache_bucket": "test-bucket",
+                    "db_mount_path": str(db_dir),
+                    "db_paths": {
+                        "uniref90": "uniref90",
+                        "mgnify": "mgnify",
+                        "uniref30": "uniref30",
+                        "bfd": "bfd",
+                        "small_bfd": "small_bfd",
+                        "uniprot": "uniprot",
+                        "pdb70": "pdb70",
+                        "pdb_obsolete": "pdb_obsolete",
+                        "pdb_seqres": "pdb_seqres",
+                        "pdb_mmcif": "pdb_mmcif",
+                    },
+                    "model_preset": "multimer",
+                    "run_multimer_system": True,
+                    "use_small_bfd": True,
+                    "max_template_date": "2022-01-01",
+                    "msa_method": "jackhmmer",
+                    "work_dir": str(tmp_path / "work"),
+                },
+                storage_client=client,
             )
-        return features.metadata["final_dedup_msa_size"]
+        return resp["features_metadata"]["final_dedup_msa_size"]
 
     def test_multimer_num_alignments_1d_numpy_array(self, tmp_path):
         import numpy as np
 
         arr = np.array([128, 128, 128], dtype=np.int32)
-        result = self._run_data_pipeline_with_num_alignments(tmp_path, arr)
+        result = self._run_af2_runner_with_num_alignments(tmp_path, arr)
         assert result == 128
         assert isinstance(result, int)
 
     def test_multimer_num_alignments_scalar(self, tmp_path):
-        result = self._run_data_pipeline_with_num_alignments(tmp_path, 256)
+        result = self._run_af2_runner_with_num_alignments(tmp_path, 256)
         assert result == 256
         assert isinstance(result, int)
 
     def test_single_sequence_fallback_skips_af2_features_cache_promotion(self, tmp_path):
-        """Fallback runs set single_sequence_fallback=True and skip af2_features_cache promotion."""
+        """Fallback runs set single_sequence_fallback=True and skip GCS af2_features_cache promotion."""
         import sys
-        from types import ModuleType, SimpleNamespace
+        from types import ModuleType
         from unittest.mock import patch
 
-        pipeline_dir = os.path.normpath(
-            os.path.join(
-                os.path.dirname(__file__),
-                "..",
-                "..",
-                "..",
-                "..",
-                "foldrun_app",
-                "models",
-                "af2",
-                "pipeline",
-            )
-        )
+        from batch_runner.af2_runner import run_af2_request
+
         fake_alphafold_utils = ModuleType("alphafold_utils")
 
         def _fake_fallback_pipeline(**kwargs):
@@ -311,52 +312,46 @@ class TestDataPipelineNumAlignments:
         fake_alphafold_utils.run_data_pipeline = _fake_fallback_pipeline
         fake_alphafold_utils.run_mmseqs2_data_pipeline = _fake_fallback_pipeline
 
-        seq_file = tmp_path / "seq_fb.fasta"
-        seq_file.write_text(">chainA\nACDEFG\n>chainB\nACDEFG\n")
-        nfs_dir = tmp_path / "nfs_fb"
-        nfs_dir.mkdir()
-        msas_dir = tmp_path / "msas_fb"
-        features_file = tmp_path / "features_fb.pkl"
-
-        sequence = SimpleNamespace(path=str(seq_file))
-        ref_databases = SimpleNamespace(
-            uri=str(nfs_dir),
-            metadata={
-                "uniref90": "uniref90",
-                "mgnify": "mgnify",
-                "uniref30": "uniref30",
-                "bfd": "bfd",
-                "small_bfd": "small_bfd",
-                "uniprot": "uniprot",
-                "pdb70": "pdb70",
-                "pdb_obsolete": "pdb_obsolete",
-                "pdb_seqres": "pdb_seqres",
-                "pdb_mmcif": "pdb_mmcif",
-            },
-        )
-        msas = SimpleNamespace(path=str(msas_dir), metadata={})
-        features = SimpleNamespace(path=str(features_file), metadata={})
+        db_dir = tmp_path / "db"
+        db_dir.mkdir()
+        client = self._make_in_memory_gcs()
+        client.store["test-bucket/runs/r_fb/seq.fasta"] = b">chainA\nACDEFG\n>chainB\nACDEFG\n"
 
         with patch.dict(sys.modules, {"alphafold_utils": fake_alphafold_utils}):
-            if pipeline_dir not in sys.path:
-                sys.path.insert(0, pipeline_dir)
-            from foldrun_app.models.af2.pipeline.components.data_pipeline import data_pipeline
-
-            data_pipeline.python_func(
-                sequence=sequence,
-                ref_databases=ref_databases,
-                run_multimer_system=True,
-                use_small_bfd=True,
-                max_template_date="2022-01-01",
-                msa_method="jackhmmer",
-                msas=msas,
-                features=features,
+            resp = run_af2_request(
+                {
+                    "sequence_gcs_uri": "gs://test-bucket/runs/r_fb/seq.fasta",
+                    "features_gcs_uri": "gs://test-bucket/runs/r_fb/features",
+                    "msas_gcs_uri": "gs://test-bucket/runs/r_fb/msas",
+                    "response_gcs_uri": "gs://test-bucket/runs/r_fb/response.json",
+                    "cache_bucket": "test-bucket",
+                    "db_mount_path": str(db_dir),
+                    "db_paths": {
+                        "uniref90": "uniref90",
+                        "mgnify": "mgnify",
+                        "uniref30": "uniref30",
+                        "bfd": "bfd",
+                        "small_bfd": "small_bfd",
+                        "uniprot": "uniprot",
+                        "pdb70": "pdb70",
+                        "pdb_obsolete": "pdb_obsolete",
+                        "pdb_seqres": "pdb_seqres",
+                        "pdb_mmcif": "pdb_mmcif",
+                    },
+                    "model_preset": "multimer",
+                    "run_multimer_system": True,
+                    "use_small_bfd": True,
+                    "max_template_date": "2022-01-01",
+                    "msa_method": "jackhmmer",
+                    "work_dir": str(tmp_path / "work"),
+                },
+                storage_client=client,
             )
 
-        assert features.metadata["single_sequence_fallback"] is True
-        assert "single_sequence_fallback" not in msas.metadata
-        assert msas.metadata == {"msas/uniref90_hits.sto": 1}
-        assert list((nfs_dir / "af2_features_cache").iterdir()) == []
+        assert resp["features_metadata"]["single_sequence_fallback"] is True
+        assert "single_sequence_fallback" not in resp["msas_metadata"]
+        assert resp["msas_metadata"] == {"msas/uniref90_hits.sto": 1}
+        assert not any(k.startswith("test-bucket/caches/af2_features_cache/") for k in client.store)
 
 
 class TestAF2PerformanceOptimizations:
@@ -364,14 +359,15 @@ class TestAF2PerformanceOptimizations:
 
     def test_configure_run_uses_slim_python_image_and_no_pip_packages(self):
         src = _read_component("configure_run")
-        assert 'base_image="python:3.13-slim"' in src
+        assert "python:3.13-slim@sha256:" in src
+        assert "BATCH_LAUNCHER_IMAGE" in src
+        assert "install_kfp_package=install_kfp" in src
         assert "packages_to_install" not in src
         assert "google.cloud" not in src
         assert "from alphafold" not in src
 
     def test_af2_image_components_skip_runtime_kfp_install(self):
         for comp in (
-            "data_pipeline",
             "model_predict",
             "relax_protein",
             "predict_relax",
@@ -386,11 +382,15 @@ class TestAF2PerformanceOptimizations:
                 f"{comp}.py missing install_kfp_package=False"
             )
 
-    def test_configure_run_python_func_monomer_and_multimer(self, tmp_path):
+    def test_configure_run_python_func_monomer_and_multimer(self, tmp_path, monkeypatch):
+        import sys
         from types import SimpleNamespace
 
         import pytest
 
+        from foldrun_app.models.af2.pipeline import config as af2_config
+
+        monkeypatch.setitem(sys.modules, "config", af2_config)
         from foldrun_app.models.af2.pipeline.components.configure_run import configure_run
 
         mono_fasta = tmp_path / "mono.fasta"
@@ -429,27 +429,16 @@ class TestAF2PerformanceOptimizations:
                 model_preset="monomer",
             )
 
-    def test_data_pipeline_normalizes_feature_cache_key_across_headers_and_passes_shared_cache(
+    def test_af2_runner_normalizes_feature_cache_key_across_headers_and_passes_shared_cache(
         self, tmp_path
     ):
-        """Identical sequences with different FASTA headers/casing hit af2_features_cache."""
+        """Identical sequences with different FASTA headers/casing hit GCS af2_features_cache."""
         import sys
-        from types import ModuleType, SimpleNamespace
+        from types import ModuleType
         from unittest.mock import patch
 
-        pipeline_dir = os.path.normpath(
-            os.path.join(
-                os.path.dirname(__file__),
-                "..",
-                "..",
-                "..",
-                "..",
-                "foldrun_app",
-                "models",
-                "af2",
-                "pipeline",
-            )
-        )
+        from batch_runner.af2_runner import run_af2_request
+
         calls: list[dict] = []
         fake_alphafold_utils = ModuleType("alphafold_utils")
 
@@ -470,69 +459,75 @@ class TestAF2PerformanceOptimizations:
         fake_alphafold_utils.run_data_pipeline = _fake_run_data_pipeline
         fake_alphafold_utils.run_mmseqs2_data_pipeline = _fake_run_data_pipeline
 
-        nfs_dir = tmp_path / "nfs"
-        nfs_dir.mkdir()
-        ref_databases = SimpleNamespace(
-            uri=str(nfs_dir),
-            metadata={
-                "uniref90": "uniref90",
-                "mgnify": "mgnify",
-                "uniref30": "uniref30",
-                "bfd": "bfd",
-                "small_bfd": "small_bfd",
-                "uniprot": "uniprot",
-                "pdb70": "pdb70",
-                "pdb_obsolete": "pdb_obsolete",
-                "pdb_seqres": "pdb_seqres",
-                "pdb_mmcif": "pdb_mmcif",
-            },
+        db_dir = tmp_path / "db"
+        db_dir.mkdir()
+        client = TestAF2RunnerNumAlignments._make_in_memory_gcs()
+        client.store["test-bucket/runs/r1/seq1.fasta"] = (
+            b">sequence\nTTCCPSIVARSNFNVCRLPGTPEAICATYTGCIIIPGATCPGDYAN\n"
         )
-
-        seq1 = tmp_path / "seq1.fasta"
-        seq1.write_text(">sequence\nTTCCPSIVARSNFNVCRLPGTPEAICATYTGCIIIPGATCPGDYAN\n")
-        seq2 = tmp_path / "seq2.fasta"
-        seq2.write_text(">crambin\nttccpsivarsnfnvcrlpgtpeaicatytgciiipgatcpgdyan\n")
+        client.store["test-bucket/runs/r2/seq2.fasta"] = (
+            b">crambin\nttccpsivarsnfnvcrlpgtpeaicatytgciiipgatcpgdyan\n"
+        )
+        db_paths = {
+            "uniref90": "uniref90",
+            "mgnify": "mgnify",
+            "uniref30": "uniref30",
+            "bfd": "bfd",
+            "small_bfd": "small_bfd",
+            "uniprot": "uniprot",
+            "pdb70": "pdb70",
+            "pdb_obsolete": "pdb_obsolete",
+            "pdb_seqres": "pdb_seqres",
+            "pdb_mmcif": "pdb_mmcif",
+        }
 
         with patch.dict(sys.modules, {"alphafold_utils": fake_alphafold_utils}):
-            if pipeline_dir not in sys.path:
-                sys.path.insert(0, pipeline_dir)
-            from foldrun_app.models.af2.pipeline.components.data_pipeline import data_pipeline
-
-            feat1 = SimpleNamespace(path=str(tmp_path / "feat1.pkl"), metadata={})
-            msas1 = SimpleNamespace(path=str(tmp_path / "msas1"), metadata={})
-            data_pipeline.python_func(
-                sequence=SimpleNamespace(path=str(seq1)),
-                ref_databases=ref_databases,
-                use_small_bfd=True,
-                max_template_date="2025-04-01",
-                msa_method="jackhmmer",
-                msas=msas1,
-                features=feat1,
-                model_preset="monomer",
+            run_af2_request(
+                {
+                    "sequence_gcs_uri": "gs://test-bucket/runs/r1/seq1.fasta",
+                    "features_gcs_uri": "gs://test-bucket/runs/r1/features",
+                    "msas_gcs_uri": "gs://test-bucket/runs/r1/msas",
+                    "response_gcs_uri": "gs://test-bucket/runs/r1/response.json",
+                    "cache_bucket": "test-bucket",
+                    "db_mount_path": str(db_dir),
+                    "db_paths": db_paths,
+                    "model_preset": "monomer",
+                    "run_multimer_system": False,
+                    "use_small_bfd": True,
+                    "max_template_date": "2025-04-01",
+                    "msa_method": "jackhmmer",
+                    "work_dir": str(tmp_path / "work"),
+                },
+                storage_client=client,
             )
             assert len(calls) == 1
-            assert calls[0]["shared_msa_cache_dir"] == os.path.join(
-                str(nfs_dir), "shared_msas_cache"
-            )
-            assert calls[0]["shared_msa_tmp_dir"] == os.path.join(str(nfs_dir), "shared_msas_tmp")
+            assert calls[0]["shared_msa_cache_dir"].endswith("shared_msas_cache")
+            assert calls[0]["shared_msa_tmp_dir"].endswith("shared_msas_tmp")
             assert calls[0]["run_multimer_system"] is False
 
-            # Second call with different header and lowercase sequence -> cache HIT (0 calls)
-            feat2 = SimpleNamespace(path=str(tmp_path / "feat2.pkl"), metadata={})
-            msas2 = SimpleNamespace(path=str(tmp_path / "msas2"), metadata={})
-            data_pipeline.python_func(
-                sequence=SimpleNamespace(path=str(seq2)),
-                ref_databases=ref_databases,
-                use_small_bfd=True,
-                max_template_date="2025-04-01",
-                msa_method="jackhmmer",
-                msas=msas2,
-                features=feat2,
-                model_preset="monomer",
+            # Second call with different header and lowercase sequence -> GCS cache HIT (0 calls)
+            resp2 = run_af2_request(
+                {
+                    "sequence_gcs_uri": "gs://test-bucket/runs/r2/seq2.fasta",
+                    "features_gcs_uri": "gs://test-bucket/runs/r2/features",
+                    "msas_gcs_uri": "gs://test-bucket/runs/r2/msas",
+                    "response_gcs_uri": "gs://test-bucket/runs/r2/response.json",
+                    "cache_bucket": "test-bucket",
+                    "db_mount_path": str(db_dir),
+                    "db_paths": db_paths,
+                    "model_preset": "monomer",
+                    "run_multimer_system": False,
+                    "use_small_bfd": True,
+                    "max_template_date": "2025-04-01",
+                    "msa_method": "jackhmmer",
+                    "work_dir": str(tmp_path / "work"),
+                },
+                storage_client=client,
             )
             assert len(calls) == 1
-            assert (tmp_path / "feat2.pkl").read_bytes() == b"cached_features_payload"
-            assert feat2.metadata["final_dedup_msa_size"] == 42
+            assert resp2["cache_hit"] is True
+            assert client.store["test-bucket/runs/r2/features"] == b"cached_features_payload"
+            assert resp2["features_metadata"]["final_dedup_msa_size"] == 42
 
     def test_predict_inline_relax_skip_and_fallback(self, tmp_path):
         """predict runs subprocess-isolated inference + inline relax, handles skip & RELAX_FALLBACK."""
@@ -712,14 +707,17 @@ class TestAF2PerformanceOptimizations:
                 assert "CUDA platform init failed" in legacy_rel.metadata["relax_warning"]
                 assert open(legacy_rel.path).read() == "UNRELAXED_PDB\n"
 
-    def test_configure_run_and_data_pipeline_reject_invalid_inputs(self, tmp_path):
+    def test_configure_run_and_af2_runner_reject_invalid_inputs(self, tmp_path, monkeypatch):
         """Reject non-positive multimer prediction counts, empty FASTA records, and headerless input."""
         import sys
-        from types import ModuleType, SimpleNamespace
-        from unittest.mock import patch
+        from types import SimpleNamespace
 
         import pytest
 
+        from foldrun_app.models.af2.pipeline import config as af2_config
+
+        monkeypatch.setitem(sys.modules, "config", af2_config)
+        from batch_runner.af2_runner import parse_fasta_sequences
         from foldrun_app.models.af2.pipeline.components.configure_run import configure_run
 
         valid_multi = tmp_path / "valid_multi.fasta"
@@ -749,58 +747,5 @@ class TestAF2PerformanceOptimizations:
                     sequence=SimpleNamespace(path=str(path)),
                     model_preset="monomer",
                 )
-
-        pipeline_dir = os.path.normpath(
-            os.path.join(
-                os.path.dirname(__file__),
-                "..",
-                "..",
-                "..",
-                "..",
-                "foldrun_app",
-                "models",
-                "af2",
-                "pipeline",
-            )
-        )
-        fake_alphafold_utils = ModuleType("alphafold_utils")
-        fake_alphafold_utils.run_data_pipeline = lambda **kw: None
-        fake_alphafold_utils.run_mmseqs2_data_pipeline = lambda **kw: None
-        nfs_dir = tmp_path / "nfs_inv"
-        nfs_dir.mkdir()
-        ref_databases = SimpleNamespace(
-            uri=str(nfs_dir),
-            metadata={
-                "uniref90": "u",
-                "mgnify": "m",
-                "uniref30": "u30",
-                "bfd": "b",
-                "small_bfd": "sb",
-                "uniprot": "up",
-                "pdb70": "p70",
-                "pdb_obsolete": "po",
-                "pdb_seqres": "ps",
-                "pdb_mmcif": "pm",
-            },
-        )
-        with patch.dict(sys.modules, {"alphafold_utils": fake_alphafold_utils}):
-            if pipeline_dir not in sys.path:
-                sys.path.insert(0, pipeline_dir)
-            from foldrun_app.models.af2.pipeline.components.data_pipeline import data_pipeline
-
-            for path, pattern in (
-                (empty_rec, "Empty FASTA record"),
-                (trailing_empty, "Empty FASTA record"),
-                (headerless, "must start with '>' header"),
-            ):
-                with pytest.raises(ValueError, match=pattern):
-                    data_pipeline.python_func(
-                        sequence=SimpleNamespace(path=str(path)),
-                        ref_databases=ref_databases,
-                        use_small_bfd=True,
-                        max_template_date="2025-04-01",
-                        msa_method="jackhmmer",
-                        msas=SimpleNamespace(path=str(tmp_path / "m_err"), metadata={}),
-                        features=SimpleNamespace(path=str(tmp_path / "f_err.pkl"), metadata={}),
-                        model_preset="monomer",
-                    )
+            with pytest.raises(ValueError, match=pattern):
+                parse_fasta_sequences(path.read_text(encoding="utf-8"))

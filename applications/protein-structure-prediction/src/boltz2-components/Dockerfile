@@ -31,29 +31,44 @@ ENV VIRTUAL_ENV=/opt/venv \
     PATH="/opt/venv/bin:$PATH"
 
 # Upgrade pip to >=26.2.2 with hash verification (vendors patched certifi >=2026.10.19)
-COPY requirements-pip.txt .
+COPY src/boltz2-components/requirements-pip.txt .
 RUN pip3 install --no-cache-dir --require-hashes -r requirements-pip.txt
 
 # Install locked dependencies (including boltz and kfp) with strict hash verification.
 # --no-deps is used because overrides.txt upgrades exact pins declared in upstream
 # boltz==2.2.1 metadata to patched versions already resolved in requirements.lock.
-COPY requirements.lock .
+COPY src/boltz2-components/requirements.lock .
 RUN pip3 install --no-cache-dir --require-hashes --no-deps \
     --extra-index-url https://download.pytorch.org/whl/cu126 \
     -r requirements.lock
 
 # Allowlist OmegaConf config nodes in boltz so PyTorch weights_only=True loads
 # boltz2_conf.ckpt and boltz2_aff.ckpt safely without disabling WeightsUnpickler.
-COPY patches/register_checkpoint_safe_globals.py /tmp/register_checkpoint_safe_globals.py
+COPY src/boltz2-components/patches/register_checkpoint_safe_globals.py /tmp/register_checkpoint_safe_globals.py
 RUN python3 /tmp/register_checkpoint_safe_globals.py && rm /tmp/register_checkpoint_safe_globals.py
 
-# Build-time contract check for Boltz-2 CLI, KFP executor, and patched CA bundle
+COPY foldrun-agent/packages/batch-runner/batch_runner /opt/batch_runner/batch_runner
+ENV PYTHONPATH=/opt/batch_runner \
+    HOME=/home/appuser \
+    XDG_CACHE_HOME=/tmp/cache \
+    TRITON_CACHE_DIR=/tmp/triton_cache \
+    TORCH_EXTENSIONS_DIR=/tmp/torch_extensions \
+    NUMBA_CACHE_DIR=/tmp/numba_cache \
+    MPLCONFIGDIR=/tmp/matplotlib-cache \
+    CUDA_CACHE_PATH=/tmp/cuda_cache
+
+# Use UID/GID 10001 (Ubuntu 24.04 reserves UID 1000 for the built-in ubuntu user).
+RUN groupadd --gid 10001 appuser \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin appuser
+
+WORKDIR /home/appuser
+USER appuser
+
+# Build-time contract check (executed as non-root appuser): verify Boltz-2 CLI,
+# KFP executor, batch runner, GCS client, writable cwd, and patched CA bundle.
 RUN boltz predict --help >/dev/null \
     && python3 -m kfp.dsl.executor_main --help >/dev/null \
-    && python3 -c "import boltz, certifi, kfp, torch; assert tuple(int(x) for x in certifi.__version__.split('.')) >= (2026, 10, 19)"
+    && python3 -c "import os, boltz, certifi, batch_runner.cli, google.cloud.storage, kfp, torch; assert os.geteuid() == 10001; assert os.access(os.getcwd(), os.W_OK); assert tuple(int(x) for x in certifi.__version__.split('.')) >= (2026, 10, 19)"
 
-# No GCS libraries needed — all I/O via NFS mounts and KFP artifacts,
-# consistent with the AF2 container.
-
-# Do NOT bake in weights — they come from NFS at runtime
-# Do NOT bake in databases — they come from NFS
+# Do NOT bake in weights — they are staged from GCS or NFS at runtime
+# Do NOT bake in databases — they are mounted read-only via NFS at runtime
