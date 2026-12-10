@@ -167,6 +167,16 @@ def _snapshot_tree(root: Path) -> dict[str, bytes | str]:
     return snap
 
 
+def _try_symlink(target: Path | str, link: Path) -> bool:
+    try:
+        os.symlink(target, link)
+        return True
+    except OSError as exc:
+        if si._is_symlink_unavailable(exc):
+            return False
+        raise
+
+
 # ===========================================================================
 # 1. tools/oase_cli.py
 # ===========================================================================
@@ -377,7 +387,7 @@ class TestOaseDoctor:
         monkeypatch.setenv("SCION_BEARER_TOKEN", "test-tok")
         monkeypatch.setenv("SCION_GCP_PROJECT_ID", "demo-proj")
 
-        ag = isolated_env / ".gemini" / "antigravity"
+        ag = isolated_env / ".gemini" / "config"
         (ag / "skills" / "scion").mkdir(parents=True)
         (ag / "skills" / "scion" / "SKILL.md").write_text("# s\n", encoding="utf-8")
         (ag / "rules").mkdir(parents=True)
@@ -444,6 +454,7 @@ class TestOaseDoctor:
 
         surfaces = by_name["surfaces"]["surfaces"]
         assert surfaces["antigravity"]["detected"] is True
+        assert surfaces["antigravity"]["config_dir"] == str(ag)
         assert surfaces["antigravity"]["mcp_configured"] is True
         assert surfaces["antigravity"]["governance_rule"] is True
         assert surfaces["gemini_agent"]["detected"] is True
@@ -466,6 +477,339 @@ class TestOaseDoctor:
             "live_hub_connectivity",
         }
         assert len(rep["remediations"]) >= 2
+
+    def test_doctor_antigravity_precedence_and_mcp_has_scion_edge_cases(
+        self, isolated_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        # _mcp_has_scion returns False on 0-byte, whitespace, BOM-only, and non-dict JSON
+        for idx, raw in enumerate(
+            (b"", b"   \n\t ", b"\xef\xbb\xbf", b"\xef\xbb\xbf  \n", b"null", b"[]")
+        ):
+            p = tmp_path / f"empty_{idx}.json"
+            p.write_bytes(raw)
+            assert oase_cli._mcp_has_scion(p) is False
+
+        # _mcp_has_scion returns True on non-empty UTF-8 BOM JSON containing scion
+        bom_scion = tmp_path / "bom_scion.json"
+        bom_scion.write_bytes(
+            b'\xef\xbb\xbf{"mcpServers": {"scion": {"command": "python3"}}}'
+        )
+        assert oase_cli._mcp_has_scion(bom_scion) is True
+
+        # Fallback to ~/.gemini/antigravity when ~/.gemini/config does not exist
+        legacy_ag = isolated_env / ".gemini" / "antigravity"
+        (legacy_ag / "skills" / "scion").mkdir(parents=True)
+        (legacy_ag / "skills" / "scion" / "SKILL.md").write_text(
+            "# s\n", encoding="utf-8"
+        )
+        (legacy_ag / "rules").mkdir(parents=True)
+        (legacy_ag / "rules" / "oase-surface-governance.md").write_text(
+            "# r\n", encoding="utf-8"
+        )
+        (legacy_ag / "mcp_config.json").write_text(
+            json.dumps({"mcpServers": {"scion": {"command": "python3"}}}),
+            encoding="utf-8",
+        )
+
+        monkeypatch.setattr(oase_cli.shutil, "which", lambda _cmd, **_kw: None)
+        monkeypatch.setattr(scion_mcp_server, "_has_scion_cli", lambda _h: False)
+
+        rep_legacy = oase_cli.run_oase_doctor(live=False)
+        ag_legacy_rep = next(
+            c for c in rep_legacy["checks"] if c["check"] == "surfaces"
+        )["surfaces"]["antigravity"]
+        assert ag_legacy_rep["detected"] is True
+        assert ag_legacy_rep["config_dir"] == str(legacy_ag)
+        assert ag_legacy_rep["scion_skill"] is True
+        assert ag_legacy_rep["mcp_configured"] is True
+        assert ag_legacy_rep["governance_rule"] is True
+
+        # When ~/.gemini/config also exists, doctor prefers ~/.gemini/config
+        cfg_ag = isolated_env / ".gemini" / "config"
+        cfg_ag.mkdir(parents=True)
+        (cfg_ag / "mcp_config.json").write_bytes(b"")
+        rep_cfg = oase_cli.run_oase_doctor(live=False)
+        ag_cfg_rep = next(c for c in rep_cfg["checks"] if c["check"] == "surfaces")[
+            "surfaces"
+        ]["antigravity"]
+        assert ag_cfg_rep["detected"] is True
+        assert ag_cfg_rep["config_dir"] == str(cfg_ag)
+        assert ag_cfg_rep["scion_skill"] is False
+        assert ag_cfg_rep["mcp_configured"] is False
+        assert ag_cfg_rep["governance_rule"] is False
+
+    def test_doctor_invalid_antigravity_home_and_corrupt_mcp_configs(
+        self,
+        isolated_env: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ):
+        monkeypatch.setenv("SCION_HUB_URL", "https://hub.example.org")
+        monkeypatch.setenv("SCION_BEARER_TOKEN", "test-tok")
+        monkeypatch.setattr(oase_cli.shutil, "which", lambda _cmd, **_kw: None)
+        monkeypatch.setattr(scion_mcp_server, "_has_scion_cli", lambda _h: False)
+
+        # 1. Invalid OASE_ANTIGRAVITY_HOME surfaces as unhealthy with remediation
+        bad_file = tmp_path / "not_a_dir"
+        bad_file.write_text("file", encoding="utf-8")
+        for bad_val in (str(bad_file), "~oase_nonexistent_user_xyz/ag"):
+            monkeypatch.setenv("OASE_ANTIGRAVITY_HOME", bad_val)
+            rep_bad = oase_cli.run_oase_doctor(live=False)
+            assert rep_bad["healthy"] is False
+            assert "surfaces" in rep_bad["failed_checks"]
+            surf_chk = next(c for c in rep_bad["checks"] if c["check"] == "surfaces")
+            assert surf_chk["ok"] is False
+            assert "OASE_ANTIGRAVITY_HOME" in surf_chk["error"]
+            assert surf_chk["errors"]
+            ag_rep = surf_chk["surfaces"]["antigravity"]
+            assert ag_rep["detected"] is False
+            assert ag_rep["config_dir"] is None
+            assert "OASE_ANTIGRAVITY_HOME" in ag_rep["error"]
+            assert any("OASE_ANTIGRAVITY_HOME" in r for r in rep_bad["remediations"])
+
+        # Human-readable `oase-bridge doctor` text output prints [FAIL] surfaces + error:
+        rc_txt = oase_cli.main(["doctor"])
+        assert rc_txt == 2
+        doc_txt = capsys.readouterr().out
+        assert "[FAIL] surfaces" in doc_txt
+        assert "error:" in doc_txt
+        assert "OASE_ANTIGRAVITY_HOME" in doc_txt
+
+        # 2. Corrupt / non-object / broken-symlink MCP configs in detected surfaces
+        monkeypatch.delenv("OASE_ANTIGRAVITY_HOME", raising=False)
+        cfg_ag = isolated_env / ".gemini" / "config"
+        cfg_ag.mkdir(parents=True)
+        ga_agent_dir = isolated_env / "gemini-agent-workspace" / ".gemini-agent"
+        ga_agent_dir.mkdir(parents=True)
+
+        ag_mcp = cfg_ag / "mcp_config.json"
+        ga_mcp = ga_agent_dir / "mcp_servers.json"
+
+        for bad_payload in ("{bad", "[]", "null"):
+            ag_mcp.write_text(bad_payload, encoding="utf-8")
+            ga_mcp.write_text(bad_payload, encoding="utf-8")
+            rep_corrupt = oase_cli.run_oase_doctor(live=False)
+            assert rep_corrupt["healthy"] is False
+            assert "surfaces" in rep_corrupt["failed_checks"]
+            surf_chk = next(
+                c for c in rep_corrupt["checks"] if c["check"] == "surfaces"
+            )
+            assert surf_chk["ok"] is False
+            assert surf_chk["error"]
+            assert surf_chk["surfaces"]["antigravity"]["mcp_configured"] is False
+            assert surf_chk["surfaces"]["antigravity"]["mcp_config_error"]
+            assert surf_chk["surfaces"]["gemini_agent"]["mcp_configured"] is False
+            assert surf_chk["surfaces"]["gemini_agent"]["mcp_config_error"]
+            assert any(str(ag_mcp) in r for r in rep_corrupt["remediations"])
+            assert any(str(ga_mcp) in r for r in rep_corrupt["remediations"])
+
+        # Broken symlink in Antigravity mcp_config.json also fails closed
+        ag_mcp.unlink()
+        ga_mcp.unlink()
+        if _try_symlink(tmp_path / "missing_mcp_target.json", ag_mcp):
+            rep_sym = oase_cli.run_oase_doctor(live=False)
+            assert rep_sym["healthy"] is False
+            surf_sym = next(c for c in rep_sym["checks"] if c["check"] == "surfaces")
+            assert surf_sym["ok"] is False
+            assert surf_sym["surfaces"]["antigravity"]["mcp_configured"] is False
+            assert (
+                "broken symlink"
+                in surf_sym["surfaces"]["antigravity"]["mcp_config_error"]
+            )
+            assert any(str(ag_mcp) in r for r in rep_sym["remediations"])
+            ag_mcp.unlink()
+
+        # 3. PermissionError on lstat or symlink target stat surfaces cleanly
+        perm_path = cfg_ag / "mcp_config.json"
+        orig_lstat = os.lstat
+        orig_stat = os.stat
+        with monkeypatch.context() as perm_ctx:
+            perm_ctx.setattr(
+                os,
+                "lstat",
+                lambda p, *a, **kw: (
+                    (_ for _ in ()).throw(
+                        PermissionError(errno.EACCES, "Permission denied", str(p))
+                    )
+                    if Path(p) == perm_path
+                    else orig_lstat(p, *a, **kw)
+                ),
+            )
+            ok_perm, err_perm = oase_cli._inspect_mcp_config(perm_path)
+            assert ok_perm is False
+            assert err_perm is not None and "Permission denied" in err_perm
+
+        fake_lnk = os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        with monkeypatch.context() as sym_perm_ctx:
+            sym_perm_ctx.setattr(
+                os,
+                "lstat",
+                lambda p, *a, **kw: (
+                    fake_lnk if Path(p) == perm_path else orig_lstat(p, *a, **kw)
+                ),
+            )
+            sym_perm_ctx.setattr(
+                os,
+                "stat",
+                lambda p, *a, **kw: (
+                    (_ for _ in ()).throw(
+                        PermissionError(errno.EACCES, "Permission denied", str(p))
+                    )
+                    if Path(p) == perm_path
+                    else orig_stat(p, *a, **kw)
+                ),
+            )
+            ok_sym_perm, err_sym_perm = oase_cli._inspect_mcp_config(perm_path)
+            assert ok_sym_perm is False
+            assert err_sym_perm is not None
+            assert "Permission denied" in err_sym_perm
+            assert "broken symlink" not in err_sym_perm
+
+        # 4. Unreadable directories/files (PermissionError) in run_oase_doctor fail closed
+        #    without misleading OASE_ANTIGRAVITY_HOME remediation when unset.
+        monkeypatch.delenv("OASE_ANTIGRAVITY_HOME", raising=False)
+        (cfg_ag / "skills" / "scion").mkdir(parents=True)
+        ag_skill_md = cfg_ag / "skills" / "scion" / "SKILL.md"
+        ag_skill_md.write_text("# s\n", encoding="utf-8")
+        orig_is_dir = Path.is_dir
+        orig_is_file = Path.is_file
+
+        with monkeypatch.context() as dir_perm_ctx:
+            dir_perm_ctx.setattr(
+                Path,
+                "is_dir",
+                lambda self: (
+                    (_ for _ in ()).throw(
+                        PermissionError(errno.EACCES, "Permission denied", str(self))
+                    )
+                    if self == cfg_ag
+                    else orig_is_dir(self)
+                ),
+            )
+            rep_dir_perm = oase_cli.run_oase_doctor(live=False)
+            assert rep_dir_perm["healthy"] is False
+            assert "surfaces" in rep_dir_perm["failed_checks"]
+            surf_dir = next(
+                c for c in rep_dir_perm["checks"] if c["check"] == "surfaces"
+            )
+            assert surf_dir["ok"] is False
+            assert "Permission denied" in surf_dir["error"]
+            assert surf_dir["errors"]
+            assert "Permission denied" in surf_dir["surfaces"]["antigravity"]["error"]
+            assert not any(
+                "OASE_ANTIGRAVITY_HOME" in r for r in rep_dir_perm["remediations"]
+            )
+            assert any("Permission denied" in r for r in rep_dir_perm["remediations"])
+
+        with monkeypatch.context() as file_perm_ctx:
+            file_perm_ctx.setattr(
+                Path,
+                "is_file",
+                lambda self: (
+                    (_ for _ in ()).throw(
+                        PermissionError(errno.EACCES, "Permission denied", str(self))
+                    )
+                    if self == ag_skill_md
+                    else orig_is_file(self)
+                ),
+            )
+            rep_file_perm = oase_cli.run_oase_doctor(live=False)
+            assert rep_file_perm["healthy"] is False
+            surf_file = next(
+                c for c in rep_file_perm["checks"] if c["check"] == "surfaces"
+            )
+            assert surf_file["ok"] is False
+            assert "Permission denied" in surf_file["surfaces"]["antigravity"]["error"]
+            assert not any(
+                "OASE_ANTIGRAVITY_HOME" in r for r in rep_file_perm["remediations"]
+            )
+
+        # Unreadable policies.jsonl / 0o600 .gemini-agent directory fails closed without crashing
+        ga_policy = ga_agent_dir / "policies.jsonl"
+        with monkeypatch.context() as pol_perm_ctx:
+            pol_perm_ctx.setattr(
+                Path,
+                "is_file",
+                lambda self: (
+                    (_ for _ in ()).throw(
+                        PermissionError(errno.EACCES, "Permission denied", str(self))
+                    )
+                    if self == ga_policy
+                    else orig_is_file(self)
+                ),
+            )
+            assert oase_cli._gemini_agent_policy_allows_scion(ga_policy) is False
+            rep_pol_perm = oase_cli.run_oase_doctor(live=False)
+            assert rep_pol_perm["healthy"] is False
+            assert "surfaces" in rep_pol_perm["failed_checks"]
+            surf_pol = next(
+                c for c in rep_pol_perm["checks"] if c["check"] == "surfaces"
+            )
+            assert surf_pol["ok"] is False
+            ga_pol_rep = surf_pol["surfaces"]["gemini_agent"]
+            assert ga_pol_rep["detected"] is True
+            assert ga_pol_rep["cold_cache_policy_allowlisted"] is False
+            assert "Permission denied" in ga_pol_rep["error"]
+            assert str(ga_policy) in ga_pol_rep["error"]
+            assert any(str(ga_policy) in r for r in rep_pol_perm["remediations"])
+
+        if os.name != "nt" and getattr(os, "geteuid", lambda: 0)() != 0:
+            os.chmod(ga_agent_dir, 0o600)
+            try:
+                assert oase_cli._gemini_agent_policy_allows_scion(ga_policy) is False
+                rep_ga_0600 = oase_cli.run_oase_doctor(live=False)
+                assert rep_ga_0600["healthy"] is False
+                assert "surfaces" in rep_ga_0600["failed_checks"]
+                surf_ga_0600 = next(
+                    c for c in rep_ga_0600["checks"] if c["check"] == "surfaces"
+                )
+                assert surf_ga_0600["ok"] is False
+                ga_0600_rep = surf_ga_0600["surfaces"]["gemini_agent"]
+                assert ga_0600_rep["detected"] is True
+                assert ga_0600_rep["cold_cache_policy_allowlisted"] is False
+                assert "Permission denied" in ga_0600_rep["error"]
+                assert "Permission denied" in ga_0600_rep["mcp_config_error"]
+            finally:
+                os.chmod(ga_agent_dir, 0o755)
+
+        # 5. OASE_WORKBENCH_MCP_CONFIG diagnostics in run_oase_doctor
+        wb_skills = tmp_path / "wb_doc" / "skills"
+        wb_skills.mkdir(parents=True)
+        wb_mcp = tmp_path / "wb_doc" / "wb_mcp.json"
+        monkeypatch.setenv("OASE_WORKBENCH_SKILLS_DIR", str(wb_skills))
+        monkeypatch.setenv("OASE_WORKBENCH_MCP_CONFIG", str(wb_mcp))
+
+        wb_mcp.write_text("{corrupt", encoding="utf-8")
+        rep_wb_bad = oase_cli.run_oase_doctor(live=False)
+        assert rep_wb_bad["healthy"] is False
+        surf_wb_bad = next(c for c in rep_wb_bad["checks"] if c["check"] == "surfaces")
+        assert surf_wb_bad["ok"] is False
+        assert surf_wb_bad["surfaces"]["workbench"]["mcp_configured"] is False
+        assert surf_wb_bad["surfaces"]["workbench"]["mcp_config_error"]
+        assert any(str(wb_mcp) in r for r in rep_wb_bad["remediations"])
+
+        wb_mcp.write_text(json.dumps(["not-a-dict"]), encoding="utf-8")
+        rep_wb_list = oase_cli.run_oase_doctor(live=False)
+        assert rep_wb_list["healthy"] is False
+        surf_wb_list = next(
+            c for c in rep_wb_list["checks"] if c["check"] == "surfaces"
+        )
+        assert surf_wb_list["surfaces"]["workbench"]["mcp_configured"] is False
+        assert (
+            "expected JSON object"
+            in (surf_wb_list["surfaces"]["workbench"]["mcp_config_error"])
+        )
+
+        wb_mcp.write_text(
+            json.dumps({"mcpServers": {"scion": {"command": "python3"}}}),
+            encoding="utf-8",
+        )
+        rep_wb_ok = oase_cli.run_oase_doctor(live=False)
+        surf_wb_ok = next(c for c in rep_wb_ok["checks"] if c["check"] == "surfaces")
+        assert surf_wb_ok["ok"] is True
+        assert surf_wb_ok["surfaces"]["workbench"]["mcp_configured"] is True
+        assert "mcp_config_error" not in surf_wb_ok["surfaces"]["workbench"]
 
     def test_doctor_gcloud_bin_override_validation(
         self, isolated_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1396,8 +1740,8 @@ class TestSurfaceInstallTargetsAndFiles:
         assert si.detect_surfaces() == []
         assert si.workbench_artifacts_dir() is None
 
-        # Antigravity via default ~/.gemini/antigravity and copy mode override
-        ag_dir = isolated_env / ".gemini" / "antigravity"
+        # Antigravity via default ~/.gemini/config and copy mode override
+        ag_dir = isolated_env / ".gemini" / "config"
         ag_dir.mkdir(parents=True)
         t_ag = si.resolve_target("antigravity")
         assert t_ag.mode == "symlink"
@@ -1458,6 +1802,229 @@ class TestSurfaceInstallTargetsAndFiles:
 
         with pytest.raises(ValueError, match="unknown surface"):
             si.resolve_target("nonexistent")
+
+    def test_antigravity_home_and_detect_surfaces_precedence(
+        self, isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        cfg_dir = isolated_env / ".gemini" / "config"
+        legacy_dir = isolated_env / ".gemini" / "antigravity"
+
+        # 1. Neither directory exists -> defaults to ~/.gemini/config, not detected
+        assert si.antigravity_home() == cfg_dir
+        assert oase_cli._antigravity_home(isolated_env) == cfg_dir
+        assert si.detect_surfaces() == []
+
+        # 2. Legacy ~/.gemini/antigravity only -> falls back to legacy & detected
+        legacy_dir.mkdir(parents=True)
+        assert si.antigravity_home() == legacy_dir
+        assert oase_cli._antigravity_home(isolated_env) == legacy_dir
+        assert si.detect_surfaces() == ["antigravity"]
+
+        # 3. Both ~/.gemini/config and ~/.gemini/antigravity exist -> prefers ~/.gemini/config
+        cfg_dir.mkdir(parents=True)
+        assert si.antigravity_home() == cfg_dir
+        assert oase_cli._antigravity_home(isolated_env) == cfg_dir
+        assert si.detect_surfaces() == ["antigravity"]
+
+        # 4. ~/.gemini/config only -> resolves to ~/.gemini/config & detected
+        legacy_dir.rmdir()
+        assert si.antigravity_home() == cfg_dir
+        assert oase_cli._antigravity_home(isolated_env) == cfg_dir
+        assert si.detect_surfaces() == ["antigravity"]
+
+        # 5. OASE_ANTIGRAVITY_HOME override: strips whitespace, expands ~, ignores blank
+        cfg_dir.rmdir()
+        monkeypatch.setenv("OASE_ANTIGRAVITY_HOME", "   ")
+        assert si.antigravity_home() == cfg_dir
+        assert oase_cli._antigravity_home(isolated_env) == cfg_dir
+        assert si.detect_surfaces() == []
+
+        monkeypatch.setenv("OASE_ANTIGRAVITY_HOME", "  ~/custom-ag  ")
+        expected_custom = isolated_env / "custom-ag"
+        assert si.antigravity_home() == expected_custom
+        assert oase_cli._antigravity_home(isolated_env) == expected_custom
+        assert si.detect_surfaces() == ["antigravity"]
+
+    def test_antigravity_home_windows_parity_and_validation(
+        self,
+        isolated_env: Path,
+        fake_repo: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        # Custom home parameter expands ~, ~/, ~\ relative to passed home
+        custom_home = tmp_path / "custom_user_home"
+        custom_home.mkdir()
+        for raw, expected in (
+            ("~/custom-ag", custom_home / "custom-ag"),
+            (r"~\custom-ag", custom_home / "custom-ag"),
+            ("~", custom_home),
+        ):
+            monkeypatch.setenv("OASE_ANTIGRAVITY_HOME", raw)
+            assert si.antigravity_home(custom_home) == expected
+            assert oase_cli._antigravity_home(custom_home) == expected
+
+        # Drive-prefixed suffix after ~/ is rejected on all platforms
+        monkeypatch.setenv("OASE_ANTIGRAVITY_HOME", "~/C:/other")
+        with pytest.raises(ValueError, match="OASE_ANTIGRAVITY_HOME"):
+            si.antigravity_home(custom_home)
+        with pytest.raises(ValueError, match="OASE_ANTIGRAVITY_HOME"):
+            oase_cli._antigravity_home(custom_home)
+
+        # Simulate Windows HOME != USERPROFILE where Path.home() uses USERPROFILE
+        monkeypatch.delenv("OASE_ANTIGRAVITY_HOME", raising=False)
+        git_bash_home = tmp_path / "git_bash_home"
+        win_profile = tmp_path / "win_profile"
+        git_bash_home.mkdir()
+        win_profile.mkdir()
+        monkeypatch.setenv("HOME", str(git_bash_home))
+        monkeypatch.setenv("USERPROFILE", str(win_profile))
+        monkeypatch.setenv("USERNAME", win_profile.name)
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: win_profile))
+
+        expected_win_ag = win_profile / ".gemini" / "config"
+        assert si.antigravity_home() == expected_win_ag
+        assert oase_cli._antigravity_home() == expected_win_ag
+        rep = oase_cli.run_oase_doctor(live=False)
+        ag_rep = next(c for c in rep["checks"] if c["check"] == "surfaces")["surfaces"][
+            "antigravity"
+        ]
+        assert ag_rep["config_dir"] == str(expected_win_ag)
+
+        # Windows ntpath.expanduser fallback when ~nosuchuser returns non-existent directory
+        with monkeypatch.context() as nt_ctx:
+            nt_ctx.setattr(si.os, "name", "nt")
+            nt_ctx.setattr(oase_cli.os, "name", "nt")
+
+            def _fake_nt_expanduser(p: Path) -> Path:
+                posix = p.as_posix().replace("\\", "/")
+                if posix == "~nosuchuser":
+                    return tmp_path / "Users" / "nosuchuser"
+                if posix.startswith("~nosuchuser/"):
+                    return tmp_path / "Users" / "nosuchuser" / posix.split("/", 1)[1]
+                return p
+
+            nt_ctx.setattr(Path, "expanduser", _fake_nt_expanduser)
+            nt_ctx.setenv("OASE_ANTIGRAVITY_HOME", "~nosuchuser/ag")
+            with pytest.raises(
+                ValueError, match="could not resolve home directory for '~nosuchuser'"
+            ):
+                si.antigravity_home()
+            with pytest.raises(
+                ValueError, match="could not resolve home directory for '~nosuchuser'"
+            ):
+                oase_cli._antigravity_home()
+
+            # PermissionError on user_home.is_dir() under os.name == "nt" fails closed
+            orig_is_dir = Path.is_dir
+            nt_ctx.setattr(
+                Path,
+                "is_dir",
+                lambda self: (
+                    (_ for _ in ()).throw(
+                        PermissionError(errno.EACCES, "Permission denied", str(self))
+                    )
+                    if self == (tmp_path / "Users" / "nosuchuser")
+                    else orig_is_dir(self)
+                ),
+            )
+            with pytest.raises(ValueError, match="OASE_ANTIGRAVITY_HOME"):
+                si.antigravity_home()
+            with pytest.raises(ValueError, match="OASE_ANTIGRAVITY_HOME"):
+                oase_cli._antigravity_home()
+
+        # Lazy Path.home() and HOME fallback when Path.home() raises RuntimeError
+        with monkeypatch.context() as nohome_ctx:
+            nohome_ctx.setattr(
+                Path,
+                "home",
+                classmethod(
+                    lambda cls: (_ for _ in ()).throw(
+                        RuntimeError("Could not determine home directory.")
+                    )
+                ),
+            )
+            nohome_ctx.setenv("SCION_HUB_URL", "https://hub.example.org")
+            nohome_ctx.setenv("SCION_BEARER_TOKEN", "test-tok")
+            nohome_ctx.setattr(oase_cli.shutil, "which", lambda _cmd, **_kw: None)
+            nohome_ctx.setattr(scion_mcp_server, "_has_scion_cli", lambda _h: False)
+
+            # A. HOME set (simulates subprocess with HOME and no USERPROFILE):
+            #    both helpers fall back cleanly to Path(HOME) / ".gemini" / "config".
+            sub_home = tmp_path / "sub_home"
+            sub_home.mkdir()
+            nohome_ctx.setenv("HOME", str(sub_home))
+            nohome_ctx.delenv("OASE_ANTIGRAVITY_HOME", raising=False)
+            assert si.antigravity_home() == sub_home / ".gemini" / "config"
+            assert oase_cli._antigravity_home() == sub_home / ".gemini" / "config"
+
+            # B. HOME unset + OASE_ANTIGRAVITY_HOME unset:
+            #    doctor reports antigravity undetected without error; detect_surfaces still finds workbench;
+            #    explicit antigravity_home / sync_oase_surface fails closed.
+            nohome_ctx.delenv("HOME", raising=False)
+            wb_nohome = tmp_path / "wb_nohome_skills"
+            wb_nohome.mkdir()
+            nohome_ctx.setenv("OASE_WORKBENCH_SKILLS_DIR", str(wb_nohome))
+            assert oase_cli._antigravity_home() is None
+            assert si.detect_surfaces() == ["workbench"]
+            rep_undetected = oase_cli.run_oase_doctor(live=False)
+            surf_undet = next(
+                c for c in rep_undetected["checks"] if c["check"] == "surfaces"
+            )
+            assert surf_undet["ok"] is True
+            assert surf_undet["surfaces"]["antigravity"]["detected"] is False
+            assert surf_undet["surfaces"]["antigravity"]["config_dir"] is None
+            assert "error" not in surf_undet["surfaces"]["antigravity"]
+            assert not any(
+                "OASE_ANTIGRAVITY_HOME" in r for r in rep_undetected["remediations"]
+            )
+            with pytest.raises(ValueError, match="OASE_ANTIGRAVITY_HOME"):
+                si.antigravity_home()
+            res_unset_nohome = install_oase.sync_oase_surface("antigravity", fake_repo)
+            assert res_unset_nohome.status == si.STATUS_FAILED
+            assert any("OASE_ANTIGRAVITY_HOME" in e for e in res_unset_nohome.errors)
+            nohome_ctx.delenv("OASE_WORKBENCH_SKILLS_DIR", raising=False)
+
+            # C. Absolute OASE_ANTIGRAVITY_HOME succeeds even if Path.home() fails & HOME is unset
+            abs_ag = tmp_path / "abs_ag"
+            nohome_ctx.setenv("OASE_ANTIGRAVITY_HOME", str(abs_ag))
+            assert si.antigravity_home() == abs_ag
+            assert oase_cli._antigravity_home() == abs_ag
+
+            # D. `~/...` when both Path.home() fails and HOME is unset -> fail-closed ValueError
+            nohome_ctx.setenv("OASE_ANTIGRAVITY_HOME", "~/custom-ag")
+            with pytest.raises(ValueError, match="OASE_ANTIGRAVITY_HOME"):
+                si.antigravity_home()
+            with pytest.raises(ValueError, match="OASE_ANTIGRAVITY_HOME"):
+                oase_cli._antigravity_home()
+            rep_nohome = oase_cli.run_oase_doctor(live=False)
+            assert rep_nohome["healthy"] is False
+            assert (
+                "OASE_ANTIGRAVITY_HOME"
+                in (
+                    next(c for c in rep_nohome["checks"] if c["check"] == "surfaces")[
+                        "surfaces"
+                    ]["antigravity"]["error"]
+                )
+            )
+            res_nohome = install_oase.sync_oase_surface("antigravity", fake_repo)
+            assert res_nohome.status == si.STATUS_FAILED
+            assert any("OASE_ANTIGRAVITY_HOME" in e for e in res_nohome.errors)
+
+        # Invalid OASE_ANTIGRAVITY_HOME values fail closed in both helpers
+        existing_file = tmp_path / "regular_file"
+        existing_file.write_text("x", encoding="utf-8")
+        bad_vals = ["~oase_nonexistent_user_xyz/ag", str(existing_file)]
+        broken_link = tmp_path / "broken_ag_link"
+        if _try_symlink(tmp_path / "missing_ag_dir", broken_link):
+            bad_vals.append(str(broken_link))
+
+        for bad_val in bad_vals:
+            monkeypatch.setenv("OASE_ANTIGRAVITY_HOME", bad_val)
+            with pytest.raises(ValueError, match="OASE_ANTIGRAVITY_HOME"):
+                si.antigravity_home()
+            with pytest.raises(ValueError, match="OASE_ANTIGRAVITY_HOME"):
+                oase_cli._antigravity_home()
 
     def test_kebab_frontmatter_place_owned_and_manifest(
         self, fake_repo: Path, tmp_path: Path
@@ -1684,6 +2251,159 @@ class TestSurfaceInstallTargetsAndFiles:
         si._upsert_mcp_servers_map(bad_map, "python3", [])
         assert "scion" in json.loads(bad_map.read_text(encoding="utf-8"))["mcpServers"]
 
+        # Empty, whitespace-only, and UTF-8 BOM configs are treated as {}
+        for idx, raw in enumerate(
+            (b"", b"  \n\t ", b"\xef\xbb\xbf", b"\xef\xbb\xbf \n")
+        ):
+            empty_map = tmp_path / f"empty_map_{idx}.json"
+            empty_map.write_bytes(raw)
+            si._upsert_mcp_servers_map(empty_map, "python3", ["/path/to/scion.py"])
+            parsed_empty = json.loads(empty_map.read_text(encoding="utf-8"))
+            assert parsed_empty["mcpServers"]["scion"]["args"] == ["/path/to/scion.py"]
+
+            empty_srv = tmp_path / f"empty_srv_{idx}.json"
+            empty_srv.write_bytes(raw)
+            si._upsert_servers_list(empty_srv, "/bin/scion")
+            parsed_empty_srv = json.loads(empty_srv.read_text(encoding="utf-8"))
+            assert parsed_empty_srv["servers"][0]["name"] == "scion"
+
+        # Malformed or non-object JSON fails closed without overwriting original file
+        for idx, corrupt in enumerate(("{bad json", "null", "[]", '"str"')):
+            corrupt_map = tmp_path / f"corrupt_map_{idx}.json"
+            corrupt_map.write_text(corrupt, encoding="utf-8")
+            with pytest.raises(ValueError):
+                si._upsert_mcp_servers_map(corrupt_map, "python3", [])
+            assert corrupt_map.read_text(encoding="utf-8") == corrupt
+
+            corrupt_srv = tmp_path / f"corrupt_srv_{idx}.json"
+            corrupt_srv.write_text(corrupt, encoding="utf-8")
+            with pytest.raises(ValueError):
+                si._upsert_servers_list(corrupt_srv, "/bin/scion")
+            assert corrupt_srv.read_text(encoding="utf-8") == corrupt
+
+        # Non-empty UTF-8 BOM JSON strips BOM and preserves existing entries
+        bom_map = tmp_path / "bom_map.json"
+        bom_map.write_bytes(
+            b'\xef\xbb\xbf{"mcpServers": {"other": {"command": "node"}}}'
+        )
+        si._upsert_mcp_servers_map(bom_map, "python3", ["/path/to/scion.py"])
+        parsed_bom = json.loads(bom_map.read_text(encoding="utf-8"))
+        assert parsed_bom["mcpServers"]["other"] == {"command": "node"}
+        assert parsed_bom["mcpServers"]["scion"]["args"] == ["/path/to/scion.py"]
+
+        # Broken symlink fails closed without unlinking or clobbering
+        broken_cfg = tmp_path / "broken_mcp_config.json"
+        if _try_symlink(tmp_path / "missing_target.json", broken_cfg):
+            for fn, args in (
+                (si._load_json_dict, (broken_cfg,)),
+                (si._upsert_mcp_servers_map, (broken_cfg, "python3", [])),
+                (si._upsert_servers_list, (broken_cfg, "/bin/scion")),
+            ):
+                with pytest.raises(ValueError, match="broken symlink"):
+                    fn(*args)
+                assert broken_cfg.is_symlink()
+
+        # Existing directory fails closed without leaving an orphaned .tmp file
+        dir_cfg = tmp_path / "dir_mcp_config.json"
+        dir_cfg.mkdir()
+        for fn, args in (
+            (si._load_json_dict, (dir_cfg,)),
+            (si._upsert_mcp_servers_map, (dir_cfg, "python3", [])),
+            (si._upsert_servers_list, (dir_cfg, "/bin/scion")),
+        ):
+            with pytest.raises(ValueError, match="non-file"):
+                fn(*args)
+            assert dir_cfg.is_dir()
+            assert not (tmp_path / "dir_mcp_config.json.tmp").exists()
+
+        # PermissionError on lstat or symlink target stat propagates cleanly
+        perm_cfg = tmp_path / "perm_mcp_config.json"
+        orig_lstat = os.lstat
+        orig_stat = os.stat
+        with monkeypatch.context() as perm_ctx:
+            perm_ctx.setattr(
+                os,
+                "lstat",
+                lambda p, *a, **kw: (
+                    (_ for _ in ()).throw(
+                        PermissionError(errno.EACCES, "Permission denied", str(p))
+                    )
+                    if Path(p) == perm_cfg
+                    else orig_lstat(p, *a, **kw)
+                ),
+            )
+            with pytest.raises(PermissionError, match="Permission denied"):
+                si._load_json_dict(perm_cfg)
+
+        fake_lnk = os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        with monkeypatch.context() as sym_perm_ctx:
+            sym_perm_ctx.setattr(
+                os,
+                "lstat",
+                lambda p, *a, **kw: (
+                    fake_lnk if Path(p) == perm_cfg else orig_lstat(p, *a, **kw)
+                ),
+            )
+            sym_perm_ctx.setattr(
+                os,
+                "stat",
+                lambda p, *a, **kw: (
+                    (_ for _ in ()).throw(
+                        PermissionError(errno.EACCES, "Permission denied", str(p))
+                    )
+                    if Path(p) == perm_cfg
+                    else orig_stat(p, *a, **kw)
+                ),
+            )
+            with pytest.raises(PermissionError, match="Permission denied"):
+                si._load_json_dict(perm_cfg)
+
+        # _sync_mcp captures broken symlink, directory, and PermissionError errors cleanly
+        broken_ag = tmp_path / "broken_ag_home"
+        broken_ag.mkdir()
+        if _try_symlink(
+            tmp_path / "missing_ag_mcp.json", broken_ag / "mcp_config.json"
+        ):
+            monkeypatch.setenv("OASE_ANTIGRAVITY_HOME", str(broken_ag))
+            r_ag_broken = si.TargetResult(
+                "antigravity", si.STATUS_OK, str(broken_ag / "skills")
+            )
+            si._sync_mcp("antigravity", fake_repo, r_ag_broken)
+            assert any("broken symlink" in e for e in r_ag_broken.errors)
+            assert (broken_ag / "mcp_config.json").is_symlink()
+
+        perm_ag = tmp_path / "perm_ag_home"
+        perm_ag.mkdir()
+        monkeypatch.setenv("OASE_ANTIGRAVITY_HOME", str(perm_ag))
+        with monkeypatch.context() as ag_perm_ctx:
+            ag_perm_ctx.setattr(
+                os,
+                "lstat",
+                lambda p, *a, **kw: (
+                    (_ for _ in ()).throw(
+                        PermissionError(errno.EACCES, "Permission denied", str(p))
+                    )
+                    if Path(p) == (perm_ag / "mcp_config.json")
+                    else orig_lstat(p, *a, **kw)
+                ),
+            )
+            r_ag_perm = si.TargetResult(
+                "antigravity", si.STATUS_OK, str(perm_ag / "skills")
+            )
+            si._sync_mcp("antigravity", fake_repo, r_ag_perm)
+            assert any("Permission denied" in e for e in r_ag_perm.errors)
+
+        dir_ag = tmp_path / "dir_ag_home"
+        dir_ag.mkdir()
+        (dir_ag / "mcp_config.json").mkdir()
+        monkeypatch.setenv("OASE_ANTIGRAVITY_HOME", str(dir_ag))
+        r_ag_dir = si.TargetResult("antigravity", si.STATUS_OK, str(dir_ag / "skills"))
+        si._sync_mcp("antigravity", fake_repo, r_ag_dir)
+        assert any("non-file" in e for e in r_ag_dir.errors)
+        assert (dir_ag / "mcp_config.json").is_dir()
+        assert not (dir_ag / "mcp_config.json.tmp").exists()
+        monkeypatch.delenv("OASE_ANTIGRAVITY_HOME", raising=False)
+
         # upsert_gemini_agent_scion_policy preserves existing rules & stays idempotent
         ga_ws = tmp_path / "ga_policy_ws"
         (ga_ws / ".gemini-agent").mkdir(parents=True)
@@ -1727,13 +2447,20 @@ class TestSurfaceInstallTargetsAndFiles:
         si._sync_mcp("antigravity", empty_repo, r_missing)
         assert any("missing Scion MCP server script" in e for e in r_missing.errors)
 
-        ag_home = isolated_env / ".gemini" / "antigravity"
+        ag_home = isolated_env / ".gemini" / "config"
         ag_home.mkdir(parents=True)
+        (ag_home / "mcp_config.json").write_bytes(b"")
         monkeypatch.setenv("OASE_ANTIGRAVITY_HOME", str(ag_home))
         r_ag = si.TargetResult("antigravity", si.STATUS_OK, str(ag_home / "skills"))
         si._sync_mcp("antigravity", fake_repo, r_ag)
         assert r_ag.errors == []
         assert (ag_home / "mcp_config.json").is_file()
+        assert (
+            "scion"
+            in json.loads((ag_home / "mcp_config.json").read_text(encoding="utf-8"))[
+                "mcpServers"
+            ]
+        )
 
         monkeypatch.setenv("OASE_GEMINI_AGENT_WORKSPACE", str(ga_ws))
         r_ga = si.TargetResult("gemini_agent", si.STATUS_OK, str(ga_ws / "skills"))
@@ -1762,6 +2489,30 @@ class TestSurfaceInstallTargetsAndFiles:
             json.loads(wb_mcp_list.read_text(encoding="utf-8"))["servers"][0]["name"]
             == "scion"
         )
+
+        # Workbench OASE_WORKBENCH_MCP_CONFIG handles 0-byte file cleanly
+        wb_mcp_empty = tmp_path / "wb_mcp" / "mcp_empty.json"
+        wb_mcp_empty.write_bytes(b"")
+        monkeypatch.setenv("OASE_WORKBENCH_MCP_CONFIG", str(wb_mcp_empty))
+        r_wb3 = si.TargetResult("workbench", si.STATUS_OK, str(wb_skills))
+        si._sync_mcp("workbench", fake_repo, r_wb3)
+        assert r_wb3.errors == []
+        assert (
+            "scion"
+            in json.loads(wb_mcp_empty.read_text(encoding="utf-8"))["mcpServers"]
+        )
+
+        # Whitespace-only OASE_WORKBENCH_MCP_CONFIG is ignored (no file created in CWD)
+        wb_cwd = tmp_path / "wb_cwd_check"
+        wb_cwd.mkdir()
+        with monkeypatch.context() as wb_ws_ctx:
+            wb_ws_ctx.chdir(wb_cwd)
+            wb_ws_ctx.setenv("OASE_WORKBENCH_MCP_CONFIG", "   ")
+            r_wb_ws = si.TargetResult("workbench", si.STATUS_OK, str(wb_skills))
+            si._sync_mcp("workbench", fake_repo, r_wb_ws)
+            assert r_wb_ws.errors == []
+            assert r_wb_ws.mcp_config is None
+            assert list(wb_cwd.iterdir()) == []
 
         # _sync_mcp error capture when staging fails
         bad_repo = tmp_path / "bad_mcp_repo"
@@ -2759,7 +3510,7 @@ class TestInstallOaseSurfacesPluginAndMain:
         assert win_written2 == win_written
 
         # 4. Antigravity sync + full run_oase_install succeed without WinError 1314
-        ag_home = isolated_env / ".gemini" / "antigravity"
+        ag_home = isolated_env / ".gemini" / "config"
         ag_home.mkdir(parents=True)
         monkeypatch.setattr(install_oase, "REPO_ROOT", fake_repo)
         monkeypatch.setattr(scion_mcp_server, "run_self_test", lambda: 0)
@@ -2857,7 +3608,7 @@ class TestInstallOaseSurfacesPluginAndMain:
         assert r_unconf.status == si.STATUS_UNCONFIGURED
 
         # 3. sync_oase_surface: missing SKILL.md in repo
-        ag_home = isolated_env / ".gemini" / "antigravity"
+        ag_home = isolated_env / ".gemini" / "config"
         ag_home.mkdir(parents=True)
         empty_repo = tmp_path / "empty_repo"
         empty_repo.mkdir()
@@ -2976,7 +3727,7 @@ class TestInstallOaseSurfacesPluginAndMain:
         assert any("NO_SURFACE_FOUND" in e for e in payload_none["errors"])
 
         # 2. Happy path via main() with auto-detected hub URL, antigravity + plugin + dry-run registry + json
-        ag_home = isolated_env / ".gemini" / "antigravity"
+        ag_home = isolated_env / ".gemini" / "config"
         ag_home.mkdir(parents=True)
         monkeypatch.setattr(
             install_oase,
@@ -3110,3 +3861,76 @@ class TestInstallOaseSurfacesPluginAndMain:
         )
         assert rc_esc == si.EXIT_ESCALATION
         assert si.ESCALATION_REQUIRED in capsys.readouterr().out
+
+    def test_issue_276_both_dirs_and_zero_byte_mcp_config_end_to_end(
+        self,
+        isolated_env: Path,
+        fake_repo: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ):
+        cfg_dir = isolated_env / ".gemini" / "config"
+        legacy_dir = isolated_env / ".gemini" / "antigravity"
+        cfg_dir.mkdir(parents=True)
+        legacy_dir.mkdir(parents=True)
+        # Antigravity can create an empty 0-byte mcp_config.json
+        (cfg_dir / "mcp_config.json").write_bytes(b"")
+
+        monkeypatch.setattr(install_oase, "REPO_ROOT", fake_repo)
+        monkeypatch.setattr(scion_mcp_server, "run_self_test", lambda: 0)
+        monkeypatch.setattr(
+            install_oase, "_auto_detect_hub_url_from_scion_cli", lambda: None
+        )
+        monkeypatch.setattr(oase_cli.shutil, "which", lambda _cmd, **_kw: None)
+        monkeypatch.setattr(scion_mcp_server, "_has_scion_cli", lambda _h: False)
+
+        # Auto-detect surfaces (surfaces=None) when both directories exist
+        rc = install_oase.run_oase_install(
+            surfaces=None,
+            hub_url="https://hub.example.org",
+            gcp_project="demo-proj",
+            install_relay=False,
+            as_json=True,
+        )
+        assert rc == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["status"] == "OK"
+        assert payload["errors"] == []
+        assert payload["surfaces"] == ["antigravity"]
+
+        assert (cfg_dir / "skills" / "scion" / "SKILL.md").is_file()
+        assert (cfg_dir / "rules" / install_oase.OASE_RULE_FILENAME).is_file()
+        mcp_cfg = json.loads((cfg_dir / "mcp_config.json").read_text(encoding="utf-8"))
+        assert "scion" in mcp_cfg["mcpServers"]
+
+        # Legacy ~/.gemini/antigravity must remain completely untouched
+        assert list(legacy_dir.iterdir()) == []
+
+        # Doctor immediately reports Antigravity healthy at ~/.gemini/config
+        rep = oase_cli.run_oase_doctor(live=False)
+        ag_rep = next(c for c in rep["checks"] if c["check"] == "surfaces")["surfaces"][
+            "antigravity"
+        ]
+        assert ag_rep["detected"] is True
+        assert ag_rep["config_dir"] == str(cfg_dir)
+        assert ag_rep["scion_skill"] is True
+        assert ag_rep["mcp_configured"] is True
+        assert ag_rep["governance_rule"] is True
+        assert "mcp_config_error" not in ag_rep
+
+        # Unresolvable ~user in OASE_ANTIGRAVITY_HOME fails closed without creating ./~user
+        cwd_dir = tmp_path / "cwd_check"
+        cwd_dir.mkdir()
+        monkeypatch.chdir(cwd_dir)
+        monkeypatch.setenv("OASE_ANTIGRAVITY_HOME", "~oase_nonexistent_user_xyz/ag")
+        rc_bad = install_oase.run_oase_install(
+            surfaces=None,
+            install_relay=False,
+            as_json=True,
+        )
+        assert rc_bad == 2
+        bad_payload = json.loads(capsys.readouterr().out)
+        assert bad_payload["status"] == "FAILED"
+        assert any("OASE_ANTIGRAVITY_HOME" in e for e in bad_payload["errors"])
+        assert not (cwd_dir / "~oase_nonexistent_user_xyz").exists()

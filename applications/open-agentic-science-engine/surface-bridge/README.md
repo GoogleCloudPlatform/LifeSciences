@@ -144,10 +144,16 @@ oase-bridge doctor --live
 ## 4. Harness-Specific Setup
 
 ### A. Antigravity
+
 Configured automatically by `install_oase.py --surface antigravity`:
-- `~/.gemini/antigravity/skills/scion` (`SKILL.md`)
-- `~/.gemini/antigravity/rules/oase-surface-governance.md`
-- `~/.gemini/antigravity/mcp_config.json` (`mcpServers.scion`)
+
+-   `~/.gemini/config/skills/scion` (`SKILL.md`)
+-   `~/.gemini/config/rules/oase-surface-governance.md`
+-   `~/.gemini/config/mcp_config.json` (`mcpServers.scion`)
+
+*(Falls back automatically to `~/.gemini/antigravity` if `~/.gemini/config` does
+not exist and `~/.gemini/antigravity` is present; override explicitly with
+`OASE_ANTIGRAVITY_HOME`.)*
 
 ### B. Gemini Agent
 Configured automatically by `install_oase.py --surface gemini_agent`:

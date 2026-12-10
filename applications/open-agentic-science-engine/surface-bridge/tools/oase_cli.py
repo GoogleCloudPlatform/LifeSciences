@@ -31,6 +31,7 @@ Gemini Agent, Science Workbench, and any MCP-compatible harness for:
 from __future__ import annotations
 
 import argparse
+import errno
 import getpass
 import importlib
 import importlib.util
@@ -39,6 +40,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -250,26 +252,182 @@ def upsert_oase_config(
     }
 
 
-def _mcp_has_scion(path: Path) -> bool:
-    if not path.is_file():
-        return False
+def _default_home_dir() -> Path | None:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
+        return Path.home()
+    except RuntimeError:
+        env_home = os.environ.get("HOME", "").strip()
+        return Path(env_home) if env_home else None
+
+
+def _expand_home_relative(raw: str, home: Path | None, env_name: str) -> Path:
+    if raw == "~" or raw.startswith(("~/", "~\\")):
+        if home is None:
+            base = _default_home_dir()
+            if base is None:
+                raise ValueError(
+                    f"{env_name}={raw!r} could not expand home directory '~'"
+                )
+        else:
+            base = home
+        if raw == "~":
+            return base
+        rel = raw[2:].lstrip("/\\")
+        if not rel:
+            return base
+        rel_path = Path(rel)
+        if (
+            rel_path.is_absolute()
+            or rel_path.drive
+            or (len(rel) >= 2 and rel[1] == ":" and rel[0].isalpha())
+        ):
+            raise ValueError(
+                f"{env_name}={raw!r} contains an absolute or drive-prefixed path after '~/'"
+            )
+        return base / rel_path
+    if raw.startswith("~"):
+        sep_idx = min(
+            (i for i in (raw.find("/"), raw.find("\\")) if i != -1),
+            default=len(raw),
+        )
+        tilde_user = raw[:sep_idx]
+        try:
+            user_home = Path(tilde_user).expanduser()
+            expanded = Path(raw).expanduser()
+        except RuntimeError as exc:
+            raise ValueError(
+                f"{env_name}={raw!r} could not expand home directory '~': {exc}"
+            ) from exc
+        if str(expanded).startswith("~") or str(user_home).startswith("~"):
+            raise ValueError(f"{env_name}={raw!r} could not expand home directory '~'")
+        if os.name == "nt":
+            try:
+                is_dir = user_home.is_dir()
+            except OSError as exc:
+                raise ValueError(f"{env_name}={raw!r}: {exc}") from exc
+            if not is_dir:
+                raise ValueError(
+                    f"{env_name}={raw!r} could not resolve home directory for {tilde_user!r}"
+                )
+        return expanded
+    return Path(raw)
+
+
+def _antigravity_home(home: Path | None = None) -> Path | None:
+    """Resolve the Antigravity global configuration directory.
+
+    Precedence:
+      1. ``$OASE_ANTIGRAVITY_HOME`` (stripped and ``~``-expanded) if non-empty.
+      2. ``<home>/.gemini/config`` if that directory exists.
+      3. Legacy ``<home>/.gemini/antigravity`` if that directory exists.
+      4. ``<home>/.gemini/config`` otherwise (or ``None`` if home cannot be determined).
+    """
+    env = os.environ.get("OASE_ANTIGRAVITY_HOME", "").strip()
+    if env:
+        p = _expand_home_relative(env, home, "OASE_ANTIGRAVITY_HOME")
+        try:
+            lst = os.lstat(p)
+        except FileNotFoundError:
+            return p
+        except OSError as exc:
+            raise ValueError(f"OASE_ANTIGRAVITY_HOME={env!r}: {exc}") from exc
+        if stat.S_ISLNK(lst.st_mode):
+            try:
+                st = os.stat(p)
+            except OSError as exc:
+                if isinstance(exc, FileNotFoundError) or exc.errno == errno.ELOOP:
+                    raise ValueError(
+                        f"OASE_ANTIGRAVITY_HOME={env!r} points to a broken symlink ({p})"
+                    ) from exc
+                raise ValueError(f"OASE_ANTIGRAVITY_HOME={env!r}: {exc}") from exc
+            if not stat.S_ISDIR(st.st_mode):
+                raise ValueError(
+                    f"OASE_ANTIGRAVITY_HOME={env!r} points to an existing non-directory ({p})"
+                )
+        elif not stat.S_ISDIR(lst.st_mode):
+            raise ValueError(
+                f"OASE_ANTIGRAVITY_HOME={env!r} points to an existing non-directory ({p})"
+            )
+        return p
+    base = _default_home_dir() if home is None else home
+    if base is None:
+        return None
+    config_dir = base / ".gemini" / "config"
+    legacy_dir = base / ".gemini" / "antigravity"
+    try:
+        if config_dir.is_dir():
+            return config_dir
+        if legacy_dir.is_dir():
+            return legacy_dir
+    except OSError as exc:
+        raise ValueError(
+            f"cannot inspect Antigravity config directory under {base / '.gemini'}: {exc}"
+        ) from exc
+    return config_dir
+
+
+def _safe_is_file(path: Path) -> tuple[bool, str | None]:
+    try:
+        return path.is_file(), None
+    except OSError as exc:
+        return False, f"{path}: {exc}"
+
+
+def _safe_is_dir(path: Path) -> tuple[bool, str | None]:
+    try:
+        return path.is_dir(), None
+    except OSError as exc:
+        return False, f"{path}: {exc}"
+
+
+def _inspect_mcp_config(path: Path) -> tuple[bool, str | None]:
+    try:
+        lst = os.lstat(path)
+    except FileNotFoundError:
+        return False, None
+    except OSError as exc:
+        return False, f"{path}: {exc}"
+    if stat.S_ISLNK(lst.st_mode):
+        try:
+            st = os.stat(path)
+        except OSError as exc:
+            if isinstance(exc, FileNotFoundError) or exc.errno == errno.ELOOP:
+                return False, f"{path}: broken symlink"
+            return False, f"{path}: {exc}"
+        if not stat.S_ISREG(st.st_mode):
+            return False, f"{path}: expected a regular JSON file, got non-file path"
+    elif not stat.S_ISREG(lst.st_mode):
+        return False, f"{path}: expected a regular JSON file, got non-file path"
+    try:
+        raw = path.read_text(encoding="utf-8-sig")
+    except (OSError, ValueError) as exc:
+        return False, f"{path}: {exc}"
+    if not raw.strip():
+        return False, None
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        return False, f"{path}: invalid JSON ({exc})"
+    if not isinstance(data, dict):
+        return False, f"{path}: expected JSON object, got {type(data).__name__}"
     if isinstance(data.get("mcpServers"), dict) and "scion" in data["mcpServers"]:
-        return True
+        return True, None
     if isinstance(data.get("servers"), list):
-        return any(
+        has_scion = any(
             isinstance(s, dict) and s.get("name") == "scion" for s in data["servers"]
         )
-    return False
+        return has_scion, None
+    return False, None
+
+
+def _mcp_has_scion(path: Path) -> bool:
+    return _inspect_mcp_config(path)[0]
 
 
 def _gemini_agent_policy_allows_scion(path: Path) -> bool:
-    if not path.is_file():
-        return False
     try:
+        if not path.is_file():
+            return False
         for line in path.read_text(encoding="utf-8").splitlines():
             s = line.strip()
             if not s:
@@ -413,74 +571,194 @@ def run_oase_doctor(*, live: bool = False) -> dict[str, Any]:
             "without IAP, run `gcloud auth application-default login` or set `SCION_BEARER_TOKEN`."
         )
 
-    ag_home = Path(
-        os.environ.get("OASE_ANTIGRAVITY_HOME") or (home / ".gemini" / "antigravity")
-    )
+    surface_errors: list[str] = []
+    ag_home: Path | None = None
+    ag_probe_errors: list[str] = []
+    try:
+        ag_home = _antigravity_home()
+    except ValueError as exc:
+        ag_err = str(exc)
+        ag_probe_errors.append(ag_err)
+        surface_errors.append(ag_err)
+        if os.environ.get("OASE_ANTIGRAVITY_HOME", "").strip():
+            remediations.append(
+                f"Fix `OASE_ANTIGRAVITY_HOME`: {ag_err}. "
+                "Unset `OASE_ANTIGRAVITY_HOME` or point it to your Antigravity configuration directory."
+            )
+        else:
+            remediations.append(
+                f"Fix Antigravity config directory permissions: {ag_err}."
+            )
+
     ga_ws = Path(
         os.environ.get("OASE_GEMINI_AGENT_WORKSPACE")
         or os.environ.get("WORKSPACE_DIR")
         or (home / "gemini-agent-workspace")
     )
     wb_dir_raw = os.environ.get("OASE_WORKBENCH_SKILLS_DIR", "").strip()
-    wb_skills = (
-        Path(wb_dir_raw)
-        if wb_dir_raw
-        else (
-            Path("/workspace/skills")
-            if Path("/workspace/skills").is_dir()
-            else (
-                Path("/home/sandbox/skills")
-                if Path("/home/sandbox/skills").is_dir()
-                else None
+    wb_probe_errors: list[str] = []
+    wb_skills: Path | None = None
+    wb_detected = False
+    if wb_dir_raw:
+        wb_skills = Path(wb_dir_raw)
+        wb_detected, wb_dir_err = _safe_is_dir(wb_skills)
+        if wb_dir_err:
+            wb_probe_errors.append(wb_dir_err)
+            surface_errors.append(wb_dir_err)
+            remediations.append(
+                f"Fix Science Workbench directory permissions ({wb_dir_err})."
             )
+    else:
+        for cand in (Path("/workspace/skills"), Path("/home/sandbox/skills")):
+            cand_ok, _ = _safe_is_dir(cand)
+            if cand_ok:
+                wb_skills = cand
+                wb_detected = True
+                break
+
+    if ag_home is not None:
+        ag_detected, ag_dir_err = _safe_is_dir(ag_home)
+        if ag_dir_err:
+            ag_probe_errors.append(ag_dir_err)
+            surface_errors.append(ag_dir_err)
+            remediations.append(
+                f"Fix Antigravity config directory permissions: {ag_dir_err}."
+            )
+    else:
+        ag_detected = False
+
+    if ag_detected and ag_home is not None:
+        ag_skill, ag_skill_err = _safe_is_file(
+            ag_home / "skills" / "scion" / "SKILL.md"
         )
-    )
-    surfaces_report: dict[str, Any] = {
-        "antigravity": {
-            "detected": ag_home.is_dir(),
-            "scion_skill": (ag_home / "skills" / "scion" / "SKILL.md").is_file(),
-            "mcp_configured": _mcp_has_scion(ag_home / "mcp_config.json"),
-            "governance_rule": (
-                ag_home / "rules" / "oase-surface-governance.md"
-            ).is_file(),
-        },
-        "gemini_agent": {
-            "detected": (ga_ws / ".gemini-agent").is_dir(),
-            "scion_skill": (ga_ws / "skills" / "scion" / "SKILL.md").is_file(),
-            "mcp_configured": _mcp_has_scion(
-                ga_ws / ".gemini-agent" / "mcp_servers.json"
-            ),
-            "standalone_scicore_staged": (
-                ga_ws
-                / ".gemini-agent"
-                / "bin"
-                / "scicore_pkg"
-                / "scicore"
-                / "__init__.py"
-            ).is_file(),
-            "cold_cache_policy_allowlisted": _gemini_agent_policy_allows_scion(
-                ga_ws / ".gemini-agent" / "policies.jsonl"
-            ),
-        },
-        "workbench": {
-            "detected": wb_skills is not None and wb_skills.is_dir(),
-            "skills_dir": str(wb_skills) if wb_skills is not None else None,
-            "scion_skill": bool(
-                wb_skills and (wb_skills / "scion" / "SKILL.md").is_file()
-            ),
-            "standalone_mcp_bin": bool(
-                wb_skills and (wb_skills.parent / "bin" / "scion_mcp_server").is_file()
-            ),
-        },
+        ag_rule, ag_rule_err = _safe_is_file(
+            ag_home / "rules" / "oase-surface-governance.md"
+        )
+        for err in (ag_skill_err, ag_rule_err):
+            if err:
+                ag_probe_errors.append(err)
+                surface_errors.append(err)
+                remediations.append(
+                    f"Fix Antigravity config directory permissions ({err})."
+                )
+        ag_mcp_configured, ag_mcp_err = _inspect_mcp_config(ag_home / "mcp_config.json")
+    else:
+        ag_skill = False
+        ag_rule = False
+        ag_mcp_configured = False
+        ag_mcp_err = None
+    if ag_mcp_err:
+        surface_errors.append(ag_mcp_err)
+        remediations.append(f"Fix Antigravity MCP config ({ag_mcp_err}).")
+
+    ga_probe_errors: list[str] = []
+    ga_detected, ga_dir_err = _safe_is_dir(ga_ws / ".gemini-agent")
+    if ga_dir_err:
+        ga_probe_errors.append(ga_dir_err)
+        surface_errors.append(ga_dir_err)
+        remediations.append(f"Fix Gemini Agent workspace permissions ({ga_dir_err}).")
+    if ga_detected:
+        ga_skill, ga_skill_err = _safe_is_file(ga_ws / "skills" / "scion" / "SKILL.md")
+        ga_scicore, ga_scicore_err = _safe_is_file(
+            ga_ws / ".gemini-agent" / "bin" / "scicore_pkg" / "scicore" / "__init__.py"
+        )
+        ga_policy_path = ga_ws / ".gemini-agent" / "policies.jsonl"
+        ga_policy_exists, ga_policy_err = _safe_is_file(ga_policy_path)
+        for err in (ga_skill_err, ga_scicore_err, ga_policy_err):
+            if err:
+                ga_probe_errors.append(err)
+                surface_errors.append(err)
+                remediations.append(f"Fix Gemini Agent workspace permissions ({err}).")
+        ga_mcp_configured, ga_mcp_err = _inspect_mcp_config(
+            ga_ws / ".gemini-agent" / "mcp_servers.json"
+        )
+        ga_policy_allowlisted = (
+            _gemini_agent_policy_allows_scion(ga_policy_path)
+            if ga_policy_exists
+            else False
+        )
+    else:
+        ga_skill = False
+        ga_scicore = False
+        ga_mcp_configured = False
+        ga_mcp_err = None
+        ga_policy_allowlisted = False
+    if ga_mcp_err:
+        surface_errors.append(ga_mcp_err)
+        remediations.append(f"Fix Gemini Agent MCP config ({ga_mcp_err}).")
+
+    ag_report: dict[str, Any] = {
+        "detected": ag_detected,
+        "config_dir": str(ag_home) if ag_home is not None else None,
+        "scion_skill": ag_skill,
+        "mcp_configured": ag_mcp_configured,
+        "governance_rule": ag_rule,
     }
-    checks.append(
-        {
-            "check": "surfaces",
-            "ok": True,
-            "capability_state": "LOCAL_DETERMINISTIC",
-            "surfaces": surfaces_report,
-        }
-    )
+    if ag_probe_errors:
+        ag_report["error"] = "; ".join(ag_probe_errors)
+    if ag_mcp_err:
+        ag_report["mcp_config_error"] = ag_mcp_err
+
+    ga_report: dict[str, Any] = {
+        "detected": ga_detected,
+        "scion_skill": ga_skill,
+        "mcp_configured": ga_mcp_configured,
+        "standalone_scicore_staged": ga_scicore,
+        "cold_cache_policy_allowlisted": ga_policy_allowlisted,
+    }
+    if ga_probe_errors:
+        ga_report["error"] = "; ".join(ga_probe_errors)
+    if ga_mcp_err:
+        ga_report["mcp_config_error"] = ga_mcp_err
+
+    if wb_detected and wb_skills is not None:
+        wb_skill, wb_skill_err = _safe_is_file(wb_skills / "scion" / "SKILL.md")
+        wb_mcp_bin, wb_mcp_bin_err = _safe_is_file(
+            wb_skills.parent / "bin" / "scion_mcp_server"
+        )
+        for err in (wb_skill_err, wb_mcp_bin_err):
+            if err:
+                wb_probe_errors.append(err)
+                surface_errors.append(err)
+                remediations.append(
+                    f"Fix Science Workbench directory permissions ({err})."
+                )
+    else:
+        wb_skill = False
+        wb_mcp_bin = False
+
+    wb_report: dict[str, Any] = {
+        "detected": wb_detected,
+        "skills_dir": str(wb_skills) if wb_skills is not None else None,
+        "scion_skill": wb_skill,
+        "standalone_mcp_bin": wb_mcp_bin,
+    }
+    wb_mcp_raw = os.environ.get("OASE_WORKBENCH_MCP_CONFIG", "").strip()
+    if wb_mcp_raw:
+        wb_mcp_configured, wb_mcp_err = _inspect_mcp_config(Path(wb_mcp_raw))
+        wb_report["mcp_configured"] = wb_mcp_configured
+        if wb_mcp_err:
+            wb_report["mcp_config_error"] = wb_mcp_err
+            surface_errors.append(wb_mcp_err)
+            remediations.append(f"Fix Workbench MCP config ({wb_mcp_err}).")
+    if wb_probe_errors:
+        wb_report["error"] = "; ".join(wb_probe_errors)
+
+    surfaces_report: dict[str, Any] = {
+        "antigravity": ag_report,
+        "gemini_agent": ga_report,
+        "workbench": wb_report,
+    }
+    surfaces_check: dict[str, Any] = {
+        "check": "surfaces",
+        "ok": len(surface_errors) == 0,
+        "capability_state": "LOCAL_DETERMINISTIC",
+        "surfaces": surfaces_report,
+    }
+    if surface_errors:
+        surfaces_check["error"] = "; ".join(surface_errors)
+        surfaces_check["errors"] = surface_errors
+    checks.append(surfaces_check)
 
     if live:
         if not hub_url:

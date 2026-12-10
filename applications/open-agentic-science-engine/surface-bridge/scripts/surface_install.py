@@ -16,7 +16,7 @@
 """Surface-aware skill, rule, MCP server, and Agent Registry sync for OASE.
 
 Supported public agent harnesses:
-  antigravity   ~/.gemini/antigravity/{skills,rules,mcp_config.json}  (symlinks or copy)
+  antigravity   ~/.gemini/config/{skills,rules,mcp_config.json}  (symlinks or copy; legacy fallback: ~/.gemini/antigravity)
   gemini_agent  <workspace>/{skills,rules,.gemini-agent/bin,.gemini-agent/mcp_servers.json,.gemini-agent/policies.jsonl} (copies)
   workbench     $OASE_WORKBENCH_SKILLS_DIR or /workspace/skills or /home/sandbox/skills (copies)
 
@@ -145,12 +145,120 @@ def gemini_agent_workspace() -> Path:
     return Path.home() / "gemini-agent-workspace"
 
 
-def antigravity_home() -> Path:
-    """Resolve the Antigravity global configuration directory."""
-    env = os.environ.get("OASE_ANTIGRAVITY_HOME")
+def _default_home_dir() -> Path | None:
+    try:
+        return Path.home()
+    except RuntimeError:
+        env_home = os.environ.get("HOME", "").strip()
+        return Path(env_home) if env_home else None
+
+
+def _expand_home_relative(raw: str, home: Path | None, env_name: str) -> Path:
+    if raw == "~" or raw.startswith(("~/", "~\\")):
+        if home is None:
+            base = _default_home_dir()
+            if base is None:
+                raise ValueError(
+                    f"{env_name}={raw!r} could not expand home directory '~'"
+                )
+        else:
+            base = home
+        if raw == "~":
+            return base
+        rel = raw[2:].lstrip("/\\")
+        if not rel:
+            return base
+        rel_path = Path(rel)
+        if (
+            rel_path.is_absolute()
+            or rel_path.drive
+            or (len(rel) >= 2 and rel[1] == ":" and rel[0].isalpha())
+        ):
+            raise ValueError(
+                f"{env_name}={raw!r} contains an absolute or drive-prefixed path after '~/'"
+            )
+        return base / rel_path
+    if raw.startswith("~"):
+        sep_idx = min(
+            (i for i in (raw.find("/"), raw.find("\\")) if i != -1),
+            default=len(raw),
+        )
+        tilde_user = raw[:sep_idx]
+        try:
+            user_home = Path(tilde_user).expanduser()
+            expanded = Path(raw).expanduser()
+        except RuntimeError as exc:
+            raise ValueError(
+                f"{env_name}={raw!r} could not expand home directory '~': {exc}"
+            ) from exc
+        if str(expanded).startswith("~") or str(user_home).startswith("~"):
+            raise ValueError(f"{env_name}={raw!r} could not expand home directory '~'")
+        if os.name == "nt":
+            try:
+                is_dir = user_home.is_dir()
+            except OSError as exc:
+                raise ValueError(f"{env_name}={raw!r}: {exc}") from exc
+            if not is_dir:
+                raise ValueError(
+                    f"{env_name}={raw!r} could not resolve home directory for {tilde_user!r}"
+                )
+        return expanded
+    return Path(raw)
+
+
+def antigravity_home(home: Path | None = None) -> Path:
+    """Resolve the Antigravity global configuration directory.
+
+    Precedence:
+      1. ``$OASE_ANTIGRAVITY_HOME`` (stripped and ``~``-expanded) if non-empty.
+      2. ``~/.gemini/config`` if that directory exists.
+      3. Legacy ``~/.gemini/antigravity`` if that directory exists.
+      4. ``~/.gemini/config`` otherwise.
+    """
+    env = os.environ.get("OASE_ANTIGRAVITY_HOME", "").strip()
     if env:
-        return Path(env)
-    return Path.home() / ".gemini" / "antigravity"
+        p = _expand_home_relative(env, home, "OASE_ANTIGRAVITY_HOME")
+        try:
+            lst = os.lstat(p)
+        except FileNotFoundError:
+            return p
+        except OSError as exc:
+            raise ValueError(f"OASE_ANTIGRAVITY_HOME={env!r}: {exc}") from exc
+        if stat.S_ISLNK(lst.st_mode):
+            try:
+                st = os.stat(p)
+            except OSError as exc:
+                if isinstance(exc, FileNotFoundError) or exc.errno == errno.ELOOP:
+                    raise ValueError(
+                        f"OASE_ANTIGRAVITY_HOME={env!r} points to a broken symlink ({p})"
+                    ) from exc
+                raise ValueError(f"OASE_ANTIGRAVITY_HOME={env!r}: {exc}") from exc
+            if not stat.S_ISDIR(st.st_mode):
+                raise ValueError(
+                    f"OASE_ANTIGRAVITY_HOME={env!r} points to an existing non-directory ({p})"
+                )
+        elif not stat.S_ISDIR(lst.st_mode):
+            raise ValueError(
+                f"OASE_ANTIGRAVITY_HOME={env!r} points to an existing non-directory ({p})"
+            )
+        return p
+    base = _default_home_dir() if home is None else home
+    if base is None:
+        raise ValueError(
+            "cannot determine home directory for Antigravity; set OASE_ANTIGRAVITY_HOME"
+        )
+    config_dir = base / ".gemini" / "config"
+    legacy_dir = base / ".gemini" / "antigravity"
+    try:
+        if config_dir.is_dir():
+            return config_dir
+        if legacy_dir.is_dir():
+            return legacy_dir
+    except OSError as exc:
+        raise ValueError(
+            f"cannot inspect Antigravity config directory under {base / '.gemini'}: {exc}"
+        ) from exc
+    return config_dir
 
 
 def workbench_skills_dir() -> Path | None:
@@ -188,7 +296,7 @@ def resolve_target(surface: str) -> Target:
             ag_home / "skills",
             ag_home / "agents",
             mode,
-            note="Antigravity global skills/rules (~/.gemini/antigravity) + mcp_config.json",
+            note=f"Antigravity global skills/rules ({ag_home}) + mcp_config.json",
         )
     if surface == "gemini_agent":
         ws = gemini_agent_workspace()
@@ -232,13 +340,19 @@ def resolve_target(surface: str) -> Target:
 def detect_surfaces() -> list[str]:
     """Return agent harnesses detected on this host."""
     found = []
-    if (
-        os.environ.get("OASE_ANTIGRAVITY_HOME")
-        or (Path.home() / ".gemini" / "antigravity").is_dir()
-    ):
+    if os.environ.get("OASE_ANTIGRAVITY_HOME", "").strip():
         found.append("antigravity")
-    if (gemini_agent_workspace() / ".gemini-agent").is_dir():
-        found.append("gemini_agent")
+    else:
+        try:
+            if antigravity_home().is_dir():
+                found.append("antigravity")
+        except (ValueError, OSError):
+            pass
+    try:
+        if (gemini_agent_workspace() / ".gemini-agent").is_dir():
+            found.append("gemini_agent")
+    except (RuntimeError, OSError):
+        pass
     if workbench_skills_dir() is not None:
         found.append("workbench")
     return found
@@ -405,10 +519,40 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
     os.replace(tmp, path)
 
 
-def _upsert_servers_list(cfg_path: Path, command: str) -> None:
-    data: dict = {}
-    if cfg_path.is_file():
-        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+def _load_json_dict(cfg_path: Path) -> dict:
+    """Load a JSON object from ``cfg_path``, treating missing or empty files as ``{}``."""
+    try:
+        lst = os.lstat(cfg_path)
+    except FileNotFoundError:
+        return {}
+    if stat.S_ISLNK(lst.st_mode):
+        try:
+            st = os.stat(cfg_path)
+        except OSError as exc:
+            if isinstance(exc, FileNotFoundError) or exc.errno == errno.ELOOP:
+                raise ValueError(
+                    f"{cfg_path}: broken symlink; refusing to overwrite"
+                ) from exc
+            raise
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(
+                f"{cfg_path}: expected a regular JSON file, got non-file path"
+            )
+    elif not stat.S_ISREG(lst.st_mode):
+        raise ValueError(f"{cfg_path}: expected a regular JSON file, got non-file path")
+    raw = cfg_path.read_text(encoding="utf-8-sig")
+    if not raw.strip():
+        return {}
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError(f"{cfg_path}: expected JSON object, got {type(data).__name__}")
+    return data
+
+
+def _upsert_servers_list(
+    cfg_path: Path, command: str, *, _data: dict | None = None
+) -> None:
+    data = _load_json_dict(cfg_path) if _data is None else _data
     servers = data.get("servers")
     if not isinstance(servers, list):
         servers = []
@@ -434,10 +578,10 @@ def _upsert_servers_list(cfg_path: Path, command: str) -> None:
     _atomic_write_json(cfg_path, data)
 
 
-def _upsert_mcp_servers_map(cfg_path: Path, command: str, args: list[str]) -> None:
-    data: dict = {}
-    if cfg_path.is_file():
-        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+def _upsert_mcp_servers_map(
+    cfg_path: Path, command: str, args: list[str], *, _data: dict | None = None
+) -> None:
+    data = _load_json_dict(cfg_path) if _data is None else _data
     mcp_servers = data.get("mcpServers")
     if not isinstance(mcp_servers, dict):
         mcp_servers = {}
@@ -577,18 +721,14 @@ def _sync_mcp(surface: str, repo_root: Path, result: TargetResult) -> None:
             _stage_scicore_pkg(repo_root, dst_bin.parent)
             _stage_tools_pkg(repo_root, dst_bin.parent)
             result.mcp_server = str(dst_bin)
-            wb_mcp = os.environ.get("OASE_WORKBENCH_MCP_CONFIG")
+            wb_mcp = os.environ.get("OASE_WORKBENCH_MCP_CONFIG", "").strip()
             if wb_mcp:
                 cfg_path = Path(wb_mcp)
-                existing = (
-                    json.loads(cfg_path.read_text(encoding="utf-8"))
-                    if cfg_path.is_file()
-                    else {}
-                )
+                existing = _load_json_dict(cfg_path)
                 if isinstance(existing.get("servers"), list):
-                    _upsert_servers_list(cfg_path, str(dst_bin))
+                    _upsert_servers_list(cfg_path, str(dst_bin), _data=existing)
                 else:
-                    _upsert_mcp_servers_map(cfg_path, str(dst_bin), [])
+                    _upsert_mcp_servers_map(cfg_path, str(dst_bin), [], _data=existing)
                 result.mcp_config = str(cfg_path)
     except (OSError, ValueError) as e:
         result.errors.append(f"mcp ({surface}): {e}")

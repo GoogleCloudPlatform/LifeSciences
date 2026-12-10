@@ -74,7 +74,7 @@ def test_zero_hardcoded_hub_urls_homes_or_private_hosts():
 def test_scion_mcp_server_protocol_and_copied_binary(tmp_path):
     env = dict(os.environ)
     home = tmp_path / "home"
-    (home / ".gemini" / "antigravity").mkdir(parents=True)
+    (home / ".gemini" / "config").mkdir(parents=True)
     ga_ws = home / "gemini-agent-workspace"
     (ga_ws / ".gemini-agent").mkdir(parents=True)
     (ga_ws / ".gemini-agent" / "policies.jsonl").write_text(
@@ -94,7 +94,7 @@ def test_scion_mcp_server_protocol_and_copied_binary(tmp_path):
         {
             "HOME": str(home),
             "XDG_CONFIG_HOME": str(home / ".config"),
-            "OASE_ANTIGRAVITY_HOME": str(home / ".gemini" / "antigravity"),
+            "OASE_ANTIGRAVITY_HOME": str(home / ".gemini" / "config"),
             "OASE_GEMINI_AGENT_WORKSPACE": str(ga_ws),
             "OASE_WORKBENCH_SKILLS_DIR": str(wb_skills),
         }

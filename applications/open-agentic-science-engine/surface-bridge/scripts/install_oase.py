@@ -17,7 +17,7 @@
 
 Provisions what a user needs to connect external agent harnesses to an OASE
 deployment running on Scion Hub:
-  1. Antigravity (`antigravity`)   — `~/.gemini/antigravity/{skills/scion,rules,mcp_config.json}`
+  1. Antigravity (`antigravity`)   — `~/.gemini/config/{skills/scion,rules,mcp_config.json}` (legacy fallback: `~/.gemini/antigravity`)
   2. Gemini Agent (`gemini_agent`) — `<workspace>/{skills/scion,rules,.gemini-agent/bin,.gemini-agent/mcp_servers.json,.gemini-agent/policies.jsonl}`
   3. Science Workbench (`workbench`) — `<workbench_skills>/scion` (with embedded stdlib runtime),
      `../bin/{scion_mcp_server,oase-bridge}`, `../workflows/oase-drug-discovery.md`, plus optional
@@ -148,7 +148,12 @@ def _sync_additive_entry(
 
 def sync_oase_surface(surface: str, repo_root: Path) -> si.TargetResult:
     """Provision the OASE `scion` skill, governance rule, MCP server, and Workbench assets."""
-    t = si.resolve_target(surface)
+    if surface not in si.SURFACES:
+        raise ValueError(f"unknown surface {surface!r}; expected one of {si.SURFACES}")
+    try:
+        t = si.resolve_target(surface)
+    except ValueError as exc:
+        return si.TargetResult(surface, si.STATUS_FAILED, errors=[str(exc)])
     res = si.TargetResult(
         surface,
         si.STATUS_OK,
@@ -713,7 +718,7 @@ def run_oase_install(
         publish_registry or dry_run_registry or export_scion_plugin_dir
     ):
         errors.append(
-            "NO_SURFACE_FOUND: no ~/.gemini/antigravity (Antigravity), "
+            "NO_SURFACE_FOUND: no ~/.gemini/config or ~/.gemini/antigravity (Antigravity), "
             "~/gemini-agent-workspace/.gemini-agent (Gemini Agent), or $OASE_WORKBENCH_SKILLS_DIR (Science Workbench)"
         )
 
