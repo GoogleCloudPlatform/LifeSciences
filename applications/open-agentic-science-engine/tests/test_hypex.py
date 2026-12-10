@@ -1251,6 +1251,248 @@ def test_converged_run_no_run_not_converged_relay():
 
 
 # ---------------------------------------------------------------------------
+# Tests: Unsupported citations pass-through (#215)
+# ---------------------------------------------------------------------------
+
+
+def test_unsupported_citations_relay_registered():
+    """hypex.unsupported_citations_present must be registered in RELAY_CODES."""
+    assert "hypex.unsupported_citations_present" in provenance.RELAY_CODES
+
+
+def test_ingest_and_analyze_unsupported_citations():
+    """hypex ingest preserves citations.unsupported separately and analyze flags it."""
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        project = _make_project(base)
+        run_dir = _make_run_dir(
+            base,
+            n_hypotheses=2,
+            include_pacing=True,
+            termination_reason="converged",
+            elos=[1600.0, 1500.0],
+        )
+        citations_dir = run_dir / "citations"
+        citations_dir.mkdir()
+        (citations_dir / "H-0001.json").write_text(
+            json.dumps(
+                {
+                    "schema": "oase.citation-manifest.v1",
+                    "summary": {
+                        "total": 3,
+                        "verified": 1,
+                        "suspect": 0,
+                        "unsupported": 2,
+                        "phantom": 0,
+                        "unverified": 0,
+                        "all_verified": False,
+                    },
+                    "citations": [
+                        {"raw_id": "PMID:1", "status": "verified"},
+                        {"raw_id": "PMID:2", "status": "unsupported-claim"},
+                        {"raw_id": "PMID:3", "status": "unsupported-claim"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Legacy manifest without "unsupported" key must default to 0.
+        (citations_dir / "H-0002.json").write_text(
+            json.dumps(
+                {
+                    "schema": "oase.citation-manifest.v1",
+                    "summary": {
+                        "total": 1,
+                        "verified": 1,
+                        "suspect": 0,
+                        "phantom": 0,
+                        "unverified": 0,
+                        "all_verified": True,
+                    },
+                    "citations": [{"raw_id": "PMID:4", "status": "verified"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        runner = CliRunner()
+        res_in = _run_ingest(runner, project, run_dir)
+        assert res_in.exit_code == 0, res_in.output
+
+        hyp_dir = project / "raw" / "hypotheses"
+        artifact = next(hyp_dir.glob("hx-*.hypex.json"))
+        record = json.loads(artifact.read_text(encoding="utf-8"))
+        by_id = {h["id"]: h["citations"] for h in record["hypotheses"]}
+        assert by_id["H-0001"]["unsupported"] == 2
+        assert by_id["H-0001"]["phantom"] == 0
+        assert by_id["H-0001"]["unverified"] == 0
+        assert by_id["H-0002"]["unsupported"] == 0
+
+        res_an = runner.invoke(
+            cli,
+            [
+                "--project",
+                str(project),
+                "hypex",
+                "analyze",
+                str(artifact),
+                "--elo-decisive-gap",
+                "50",
+            ],
+            catch_exceptions=False,
+        )
+        assert res_an.exit_code == 0, res_an.output
+        analysis = json.loads(
+            next(hyp_dir.glob("hx-*.analysis.json")).read_text(encoding="utf-8")
+        )
+        assert analysis["assessment"]["verdict"] == "leader-with-advisories"
+        leader_advisories = analysis["assessment"]["ideas"][0]["advisories"]
+        assert any("do not support the claim" in adv for adv in leader_advisories)
+        relay_codes = [r["code"] for r in analysis.get("mandatory_relays", [])]
+        assert "hypex.unsupported_citations_present" in relay_codes
+        assert "hypex.phantom_citations_present" not in relay_codes
+
+
+def test_analyze_no_unsupported_citations_relay_when_zero():
+    """hypex.unsupported_citations_present must NOT fire when unsupported == 0."""
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        project = _make_project(base)
+        run_dir = _make_run_dir(
+            base,
+            n_hypotheses=2,
+            include_pacing=True,
+            termination_reason="converged",
+        )
+        runner = CliRunner()
+        assert _run_ingest(runner, project, run_dir).exit_code == 0
+        hyp_dir = project / "raw" / "hypotheses"
+        artifact = str(next(hyp_dir.glob("hx-*.hypex.json")))
+        assert _run_analyze(runner, project, artifact).exit_code == 0
+        analysis = json.loads(
+            next(hyp_dir.glob("hx-*.analysis.json")).read_text(encoding="utf-8")
+        )
+        relay_codes = [r["code"] for r in analysis.get("mandatory_relays", [])]
+        assert "hypex.unsupported_citations_present" not in relay_codes
+
+
+def test_invalid_unsupported_count_fails_closed():
+    """Malformed summary.unsupported invalidates manifest on ingest and fails analyze."""
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        project = _make_project(base)
+        run_dir = _make_run_dir(base, n_hypotheses=1, include_pacing=True)
+        citations_dir = run_dir / "citations"
+        citations_dir.mkdir()
+        (citations_dir / "H-0001.json").write_text(
+            json.dumps(
+                {
+                    "schema": "oase.citation-manifest.v1",
+                    "summary": {"total": 1, "verified": 1, "unsupported": None},
+                    "citations": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        runner = CliRunner()
+        res_in = _run_ingest(runner, project, run_dir)
+        assert res_in.exit_code == 0, res_in.output
+        artifact = next((project / "raw" / "hypotheses").glob("hx-*.hypex.json"))
+        record = json.loads(artifact.read_text(encoding="utf-8"))
+        assert record["hypotheses"][0]["citations"]["manifest_present"] is False
+
+        # Tampered ingested artifact with non-int unsupported fails closed in analyze.
+        record["hypotheses"][0]["citations"]["unsupported"] = "2"
+        artifact.write_text(json.dumps(record), encoding="utf-8")
+        res_an = runner.invoke(
+            cli, ["--project", str(project), "hypex", "analyze", str(artifact)]
+        )
+        assert res_an.exit_code != 0
+
+        # Malformed on-disk manifest clears manifest_present even when a review referenced it,
+        # and non-dict JSON manifests fail closed as manifest_present=False.
+        rev_path = run_dir / "reviews" / "H-0001.R-01.json"
+        rev = json.loads(rev_path.read_text(encoding="utf-8"))
+        rev["citation_manifest"] = "citations/H-0001.json"
+        rev_path.write_text(json.dumps(rev), encoding="utf-8")
+        (citations_dir / "H-0001.json").write_text("[]", encoding="utf-8")
+        assert _run_ingest(runner, project, run_dir).exit_code == 0
+        record2 = json.loads(artifact.read_text(encoding="utf-8"))
+        assert record2["hypotheses"][0]["citations"]["manifest_present"] is False
+
+        for bad_obj in (
+            {},
+            {"schema": "other", "summary": {"total": 0}},
+            {"schema": "oase.citation-manifest.v1", "summary": {}},
+        ):
+            (citations_dir / "H-0001.json").write_text(
+                json.dumps(bad_obj), encoding="utf-8"
+            )
+            assert _run_ingest(runner, project, run_dir).exit_code == 0
+            rec_bad = json.loads(artifact.read_text(encoding="utf-8"))
+            assert rec_bad["hypotheses"][0]["citations"]["manifest_present"] is False, (
+                bad_obj
+            )
+
+        # Tampered summary counts are reconciled against citations[] entries,
+        # and newline characters in hypothesis IDs are sanitized in relay messages.
+        (citations_dir / "H-0001.json").write_text(
+            json.dumps(
+                {
+                    "schema": "oase.citation-manifest.v1",
+                    "summary": {
+                        "total": 2,
+                        "verified": 2,
+                        "unsupported": 0,
+                        "phantom": 0,
+                    },
+                    "citations": [
+                        {"raw_id": "PMID:1", "status": "unsupported-claim"},
+                        {"raw_id": "PMID:2", "status": "phantom"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert _run_ingest(runner, project, run_dir).exit_code == 0
+        record3 = json.loads(artifact.read_text(encoding="utf-8"))
+        cits3 = record3["hypotheses"][0]["citations"]
+        # Review fixture contributes 1 verified citation; tampered summary.verified=2 is capped to 0.
+        assert (
+            cits3["unsupported"] == 1
+            and cits3["phantom"] == 1
+            and cits3["verified"] == 1
+        )
+
+        record3["hypotheses"][0]["id"] = "H-0001\nevil"
+        artifact.write_text(json.dumps(record3), encoding="utf-8")
+        res_san = runner.invoke(
+            cli,
+            [
+                "--project",
+                str(project),
+                "hypex",
+                "analyze",
+                str(artifact),
+                "--overwrite",
+            ],
+            catch_exceptions=False,
+        )
+        assert res_san.exit_code == 0, res_san.output
+        analysis3 = json.loads(
+            next((project / "raw" / "hypotheses").glob("hx-*.analysis.json")).read_text(
+                encoding="utf-8"
+            )
+        )
+        unsup_relay = next(
+            r
+            for r in analysis3["mandatory_relays"]
+            if r["code"] == "hypex.unsupported_citations_present"
+        )
+        assert "\n" not in unsup_relay["message"]
+
+
+# ---------------------------------------------------------------------------
 # Run all tests
 # ---------------------------------------------------------------------------
 

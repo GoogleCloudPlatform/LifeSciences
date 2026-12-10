@@ -56,6 +56,7 @@ from ..core import provenance
 from ..core.errors import ArtifactError, SchemaError, ThresholdError
 from ..core.output import Emitter
 from ..core.paths import is_safe_to_open
+from .cite import _format_id_list, _parse_nonneg_count, _reconcile_manifest_counts
 
 TOOL = "hypex"
 ARTIFACT_CLASS = "hypotheses"
@@ -318,6 +319,7 @@ def _build_hypex_record(
         verified_count = 0
         total_citations = 0
         suspect_count = 0
+        unsupported_count = 0
         unverified_count = 0
         manifest_present = False
 
@@ -337,15 +339,40 @@ def _build_hypex_record(
         if cite_manifest_path.is_file() and is_safe_to_open(cite_manifest_path):
             try:
                 manifest = _read_json_file(cite_manifest_path, "citation manifest")
-                manifest_present = True  # Only after successful parse
-                summary = manifest.get("summary", {})
-                total_citations = summary.get("total", 0)
-                verified_count = max(verified_count, summary.get("verified", 0))
-                phantom_count = max(phantom_count, summary.get("phantom", 0))
-                suspect_count = summary.get("suspect", 0) if "suspect" in summary else 0
-                unverified_count = summary.get("unverified", 0)
+                # Vendored Hypex manifests omit "schema"; reject unrecognized values when present.
+                if not isinstance(manifest, dict) or (
+                    "schema" in manifest
+                    and manifest["schema"] != "oase.citation-manifest.v1"
+                ):
+                    raise SchemaError(
+                        "citation manifest must be a citation-manifest JSON object"
+                    )
+                summary = manifest.get("summary")
+                citations_list = manifest.get("citations")
+                if not isinstance(summary, dict) or (
+                    "total" not in summary and not isinstance(citations_list, list)
+                ):
+                    raise SchemaError(
+                        "citation manifest must include a summary with total or a citations list"
+                    )
+                counts = _reconcile_manifest_counts(
+                    summary,
+                    citations_list,
+                    require_citations_list=False,
+                )
+                total_citations = counts["total"]
+                suspect_count = counts["suspect"]
+                unsupported_count = counts["unsupported"]
+                unverified_count = counts["unverified"]
+                verified_count = max(verified_count, counts["verified"])
+                phantom_count = max(phantom_count, counts["phantom"])
+                manifest_present = True  # Only after successful parse and validation
             except SchemaError:
-                pass  # manifest_present stays False — relay fires
+                manifest_present = False
+                total_citations = 0
+                suspect_count = 0
+                unsupported_count = 0
+                unverified_count = 0
 
         # Lineage
         lineage = h.get("lineage", {})
@@ -378,6 +405,7 @@ def _build_hypex_record(
                     "total": total_citations,
                     "verified": verified_count,
                     "suspect": suspect_count,
+                    "unsupported": unsupported_count,
                     "phantom": phantom_count,
                     "unverified": unverified_count,
                     "manifest_present": manifest_present,
@@ -832,9 +860,18 @@ def analyze(
                 f"only {h['matches']} matches played (< min_matches); "
                 "ranking is not well supported"
             )
-        if h.get("citations", {}).get("phantom", 0) > max_phantom:
+        h_citations = h.get("citations", {})
+        n_unsupported = _parse_nonneg_count(
+            h_citations, "unsupported", f"{h['id']}.citations"
+        )
+        if (
+            _parse_nonneg_count(h_citations, "phantom", f"{h['id']}.citations")
+            > max_phantom
+        ):
+            advisories.append(f"{h_citations['phantom']} phantom citation(s) present")
+        if n_unsupported > 0:
             advisories.append(
-                f"{h['citations']['phantom']} phantom citation(s) present"
+                f"{n_unsupported} citation(s) exist but do not support the claim"
             )
 
         per_idea.append(
@@ -938,13 +975,37 @@ def analyze(
             f"Epoch reached: {termination.get('epoch_reached', 0)}.",
         )
 
+    # unsupported_citations_present — validate citations mapping before reads
+    unsupported = [
+        h
+        for h in hypotheses
+        if _parse_nonneg_count(
+            h.get("citations", {}), "unsupported", f"{h['id']}.citations"
+        )
+        > 0
+    ]
+
     # phantom_citations_present — when any hypothesis has phantom > 0
-    phantoms = [h for h in hypotheses if h.get("citations", {}).get("phantom", 0) > 0]
+    phantoms = [
+        h
+        for h in hypotheses
+        if _parse_nonneg_count(
+            h.get("citations", {}), "phantom", f"{h['id']}.citations"
+        )
+        > 0
+    ]
     if phantoms:
-        ids = ", ".join(h["id"] for h in phantoms[:10])
+        ids = _format_id_list([h.get("id") for h in phantoms], max_items=10)
         _fire(
             "hypex.phantom_citations_present",
             f"Phantom citations found in: {ids}.",
+        )
+
+    if unsupported:
+        ids = _format_id_list([h.get("id") for h in unsupported], max_items=10)
+        _fire(
+            "hypex.unsupported_citations_present",
+            f"Citations exist but do not support the claim in: {ids}.",
         )
 
     # citation_manifest_absent — when any hypothesis lacks a manifest

@@ -45,6 +45,7 @@ dependencies = [
     "numpy>=1.26",
     "zstandard>=0.22",
     "google-cloud-aiplatform>=1.60",
+    "google-genai>=2.0",
     "jsonpath-ng>=1.6",
 ]
 

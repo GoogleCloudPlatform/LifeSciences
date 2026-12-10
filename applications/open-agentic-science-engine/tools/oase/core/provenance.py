@@ -815,6 +815,18 @@ RELAY_CODES: dict[str, str] = {
         "State that references were recovered by pattern match. A reference "
         "the extractor missed is not in the manifest and was not checked."
     ),
+    "cite.unsupported_claim": (
+        "Name the references whose record resolved but did not support the "
+        "cited claim. Unlike a phantom citation, the paper exists; revise, "
+        "remove, or re-ground the claim against a supporting source."
+    ),
+    "cite.claim_check_incomplete": (
+        "Claim-level verification was requested, but one or more resolved "
+        "citations could not be judged (for example, missing claim context, "
+        "unavailable abstract/full text, inconclusive evidence, or judge "
+        "error). Confine claim-support conclusions to citations with a "
+        "completed verdict."
+    ),
     "surface.sasa_is_static_snapshot": (
         "SASA describes the accessible surface of this single conformation. "
         "Protein dynamics, conformational changes, and binding-partner "
@@ -906,6 +918,12 @@ RELAY_CODES: dict[str, str] = {
         "These hypotheses were not ranked; under Swiss pairing they were "
         "excluded entirely. Absence from the ranking is not elimination "
         "by it."
+    ),
+    "hypex.unsupported_citations_present": (
+        "Name the affected hypotheses. Unlike phantom citations, these "
+        "records resolved to real publications, but claim-level checking "
+        "found they do not support the cited claim. Do not treat the "
+        "affected claim as evidence-backed."
     ),
     "provenance.cross_wo_overwrite": (
         "State that this analysis record was overwritten from a different "

@@ -34,6 +34,7 @@ the interval independently.
 from __future__ import annotations
 
 import fcntl
+import math
 import os
 import re
 import time
@@ -48,7 +49,7 @@ from .errors import (
     PhaseContractError,
     Refusal,
 )
-from .paths import is_safe_to_open
+from .paths import confine_path, is_safe_to_open
 
 try:  # requests is the one hard HTTP dependency
     import requests
@@ -202,6 +203,38 @@ def forbid_network(reason: str) -> None:
 
 def network_forbidden() -> str | None:
     return _network_forbidden
+
+
+def pace(url: str, qps: float) -> None:
+    """Enforce the phase-2 latch and shared per-host pacing for SDK clients."""
+    if _network_forbidden is not None:
+        raise PhaseContractError(
+            f"a phase-2 command attempted network access to {_sanitize_url(url)}",
+            detail=_network_forbidden,
+        )
+    if (
+        isinstance(qps, bool)
+        or not isinstance(qps, (int, float))
+        or not math.isfinite(qps)
+        or qps <= 0
+    ):
+        raise ValueError(f"qps must be a positive finite number, got {qps!r}")
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    if (
+        parsed.scheme not in ("http", "https")
+        or not host
+        or host in (".", "..")
+        or "/" in host
+        or "\\" in host
+        or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in host)
+        or (
+            _PACE_DIR is not None
+            and confine_path(_PACE_DIR, Path(host.replace(":", "_"))) is None
+        )
+    ):
+        raise ValueError("pace url must be an http(s) URL with a valid hostname")
+    _pace(url, float(qps))
 
 
 def _pace(url: str, qps: float) -> None:

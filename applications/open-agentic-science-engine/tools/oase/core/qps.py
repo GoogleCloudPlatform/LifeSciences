@@ -82,6 +82,8 @@ HOST_QPS: dict[str, float] = {
     "www.spatialomics.org": 2.0,  # spatialdb=2
     # ── Citation verification ───────────────────────────────────────
     "api.crossref.org": 2.0,  # cite/crossref=2
+    "generativelanguage.googleapis.com": 2.0,  # cite claim-support judge
+    "aiplatform.googleapis.com": 2.0,  # cite claim-support judge
     # ── Preprint servers ────────────────────────────────────────────
     "export.arxiv.org": 0.333,  # preprint/arxiv; politeness minimum
     "api.biorxiv.org": 3.0,  # preprint/biorxiv; design spec §4.1.2

@@ -94,8 +94,8 @@ paths only, `--out` to override the default output directory.
 - **clear-leader** — one hypothesis has a decisive ELO gap over the
   runner-up and carries no advisories.
 - **leader-with-advisories** — the ELO gap is decisive but the leader
-  carries advisories (phantom citations, integrity issues, low win rate,
-  or too few matches).
+  carries advisories (phantom citations, unsupported citations, integrity issues,
+  low win rate, or too few matches).
 - **no-clear-leader** — the ELO gap between #1 and #2 is below the
   configured `elo_decisive_gap`. The ranking does not support a confident
   selection.
@@ -117,6 +117,9 @@ the hypothesis's ranking:
 - **Phantom citations** — the hypothesis has phantom citations in its
   citation manifest (count above `max_phantom_citations`). A phantom
   citation invalidates the claim resting on it.
+- **Unsupported citations** — the hypothesis has a non-zero
+  `citations.unsupported` count (the cited record resolved, but
+  claim-level checking found it does not support the cited claim).
 - **Suspect citations** — suspect-title-match citations are present.
   When `max_suspect_citations` resolves, this will become a threshold
   check; while UNRESOLVED, the advisory fires on any non-zero count.
@@ -152,7 +155,7 @@ computation here where it was not for co-scientist.
 
 **Why this holds:** The citation manifest's `summary.total` comes from
 the `oase.citation-manifest.v1` schema, which counts every citation the
-extractor found — verified, suspect, phantom, and unverified alike.
+extractor found — verified, suspect, unsupported, phantom, and unverified alike.
 Unlike Co-Scientist's exception list, the manifest is a complete
 enumeration of what the extractor saw.
 
@@ -226,7 +229,7 @@ two strategies. `score.basis` enforces this: `hypex-elo@1.0` vs
 
 ### Relay table
 
-All nine `hypex.*` relay codes, with their kind, firing condition, and
+All ten `hypex.*` relay codes, with their kind, firing condition, and
 obligation:
 
 | Relay code | Kind | Fires when | Obligation |
@@ -234,6 +237,7 @@ obligation:
 | `hypex.run_not_converged` | Qualifier | `termination.reason != "converged"` | The ranking is where the run stopped, not where the tournament settled. Do not report it as converged. |
 | `hypex.run_aborted` | Defect | `termination.declared == false` or `reason == "aborted"` | No termination record was written. Treat the run as incomplete and state which epoch it reached. |
 | `hypex.phantom_citations_present` | Defect | any hypothesis with `citations.phantom > 0` | Name the affected hypotheses. A phantom citation invalidates the claim resting on it, not merely the reference. |
+| `hypex.unsupported_citations_present` | Defect | any hypothesis with `citations.unsupported > 0` | Name the affected hypotheses. Unlike phantom citations, these records resolved to real publications, but claim-level checking found they do not support the cited claim. Do not treat the affected claim as evidence-backed. |
 | `hypex.citation_manifest_absent` | Qualifier | any carried hypothesis lacks a citation manifest | Absence of a citation manifest is not evidence of verified citations. State which hypotheses lack a manifest and do not infer citation quality from the absence. |
 | `hypex.integrity_violations` | Defect | any `integrity.*` array non-empty | State the dangling references. `hypex validate` does not check these; the ingest is the only place they surface. A dangling match or review reference means the ranking rests on a record that cannot be traced to its source. |
 | `hypex.unrated_hypotheses` | Qualifier | `integrity.unrated_hypotheses` non-empty | These hypotheses were not ranked; under Swiss pairing they were excluded entirely. Absence from the ranking is not elimination by it. |
@@ -250,8 +254,8 @@ Check `mandatory_relays` in both the `.analysis.json` and the
   rate. Proceed to downstream assessment — but the ranking does not
   substitute for evidence from the tools that evaluate the hypothesis.
 - **Leader with advisories**: state the advisories alongside the
-  ranking. Phantom citations, integrity violations, or low win rate
-  may indicate the hypothesis won despite weaknesses, not that the
+  ranking. Phantom citations, unsupported citations, integrity violations, or
+  low win rate may indicate the hypothesis won despite weaknesses, not that the
   weaknesses do not matter.
 - **No clear leader**: the tournament did not converge on a winner.
   Do not select a hypothesis on the basis of this ranking.
