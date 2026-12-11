@@ -112,8 +112,15 @@ Verify citations using OASE's citation tools:
    For each `lit_id` in the hypothesis evidence array, resolve and verify it:
 
    ```bash
-   oase cite verify <run-dir>/hypotheses/H-XXXX.json
+   oase cite verify <run-dir>/hypotheses/H-XXXX.json --hypex-run <run-dir>
    ```
+
+   `<run-dir>/citations/H-XXXX.json` is immutable once written (re-running exits
+   with code 9). If it already exists, reuse it only after confirming
+   `target_id == "H-XXXX"`, `target_file == "hypotheses/H-XXXX.json"`, and
+   agreement between `summary` counts and `citations[]`; report any discrepancy
+   to the supervisor instead of trusting the file. Never pass `--overwrite`
+   autonomously unless explicitly instructed by the supervisor's task message.
 
    If `oase cite verify` is not yet available, verify citations individually:
 

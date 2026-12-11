@@ -116,6 +116,8 @@ def _make_hypex_run_dir(
         _write_json(
             citations_dir / f"{h_id}.json",
             {
+                "target_id": h_id,
+                "target_file": f"hypotheses/{h_id}.json",
                 "summary": {
                     "total": 5,
                     "verified": 3,

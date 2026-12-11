@@ -3176,6 +3176,934 @@ def test_claim_check_round3_hardening() -> None:
     print("  PASS: claim-check round 3 hardening")
 
 
+def test_hypex_run_output_isolation_and_analyze() -> None:
+    """--hypex-run writes run-scoped citations/<ID>.json and enforces overwrite & confinement."""
+    import hashlib
+
+    from click.testing import CliRunner
+    from oase.cli import cli
+    from oase.commands.cite import _normalize_resolved_id
+
+    def fake_request(_method: str, url: str, **_kwargs: Any) -> Any:
+        resp = mock.MagicMock(status_code=200)
+        if "11111111" in url:
+            resp.json.return_value = {
+                "resultList": {"result": [{"id": 11111111, "title": "Alpha study"}]}
+            }
+        elif "22222222" in url:
+            resp.json.return_value = {
+                "resultList": {"result": [{"id": True, "title": "Malformed ID study"}]}
+            }
+        else:
+            resp.json.return_value = {"resultList": {"result": []}}
+        return resp
+
+    assert _normalize_resolved_id(True) is None
+    assert _normalize_resolved_id(0) is None
+    assert _normalize_resolved_id(-5) is None
+    assert _normalize_resolved_id({"k": "v"}) is None
+    assert _normalize_resolved_id("  \x01  ") is None
+    assert _normalize_resolved_id("x" * 300) is None
+    assert _normalize_resolved_id(10**300) is None
+    assert _normalize_resolved_id("12\t3\n4\x9b5") == "12345"
+    assert _normalize_resolved_id(42) == "42"
+    assert _normalize_resolved_id(" 123\x07 ") == "123"
+
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td)
+        project = _make_project(base)
+        runner = CliRunner()
+
+        for run_dir, run_arg, pmid, expected_status, expected_id in (
+            (base / "run-alpha", None, "PMID:11111111", "verified", "11111111"),
+            (base / "run-beta", None, "PMID:99999999", "phantom", "99999999"),
+            (
+                project / "runs" / "in-proj",
+                "runs/in-proj",
+                "PMID:22222222",
+                "verified",
+                "22222222",
+            ),
+        ):
+            hyp_dir = run_dir / "hypotheses"
+            hyp_dir.mkdir(parents=True)
+            (run_dir / "run.yaml").write_text("goal: test\n", encoding="utf-8")
+            hyp_path = hyp_dir / "H-0001.json"
+            hyp_path.write_text(
+                json.dumps(
+                    {
+                        "id": "H-0001",
+                        "evidence": [{"lit_id": pmid, "role": "supports", "note": "n"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.dict(os.environ, {"OASE_WORK_ORDER_ID": "WO-1"}),
+                mock.patch("oase.commands.cite.http.request", side_effect=fake_request),
+            ):
+                res = runner.invoke(
+                    cli,
+                    [
+                        "--project",
+                        str(project),
+                        "cite",
+                        "verify",
+                        str(hyp_path),
+                        "--hypex-run",
+                        run_arg or str(run_dir),
+                    ],
+                    catch_exceptions=False,
+                )
+            assert res.exit_code == 0, res.output
+            assert [p.name for p in (run_dir / "citations").iterdir()] == [
+                "H-0001.json"
+            ]
+            assert sorted(
+                p.name for p in (run_dir / "meta" / "citations").iterdir()
+            ) == [
+                ".H-0001.lock",
+                "H-0001.meta.json",
+            ]
+            raw_manifest = (run_dir / "citations" / "H-0001.json").read_bytes()
+            manifest = json.loads(raw_manifest.decode("utf-8"))
+            assert manifest["schema"] == "oase.citation-manifest.v1"
+            assert manifest["target_id"] == "H-0001"
+            assert manifest["target_file"] == "hypotheses/H-0001.json"
+            assert (
+                manifest["target_sha256"]
+                == hashlib.sha256(hyp_path.read_bytes()).hexdigest()
+            )
+            assert manifest["citations"][0]["id"] == expected_id
+            assert manifest["citations"][0]["status"] == expected_status
+
+            sidecar = json.loads(
+                (run_dir / "meta" / "citations" / "H-0001.meta.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert sidecar["parameters"]["hypex_run"] == run_dir.name
+            assert sidecar["outputs"] == [
+                {
+                    "path": "citations/H-0001.json",
+                    "sha256": hashlib.sha256(raw_manifest).hexdigest(),
+                    "bytes": len(raw_manifest),
+                }
+            ]
+
+        # Separate runs do not overwrite each other.
+        alpha_dir = base / "run-alpha"
+        alpha_hyp = alpha_dir / "hypotheses" / "H-0001.json"
+        alpha_m_path = alpha_dir / "citations" / "H-0001.json"
+        alpha_m = json.loads(alpha_m_path.read_text(encoding="utf-8"))
+        beta_m = json.loads(
+            (base / "run-beta" / "citations" / "H-0001.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert alpha_m["citations"][0]["raw_id"] == "PMID:11111111"
+        assert beta_m["citations"][0]["raw_id"] == "PMID:99999999"
+
+        # Default re-run refuses to overwrite an existing immutable manifest.
+        with mock.patch(
+            "oase.commands.cite.http.request",
+            side_effect=AssertionError("network must not be called on conflict"),
+        ):
+            res_dup = runner.invoke(
+                cli,
+                [
+                    "--project",
+                    str(project),
+                    "cite",
+                    "verify",
+                    str(alpha_hyp),
+                    "--hypex-run",
+                    str(alpha_dir),
+                ],
+            )
+            assert res_dup.exit_code == 9
+
+        # Explicit --overwrite replaces a non-claim-checked manifest under the same WO.
+        with (
+            mock.patch.dict(os.environ, {"OASE_WORK_ORDER_ID": "WO-1"}),
+            mock.patch("oase.commands.cite.http.request", side_effect=fake_request),
+        ):
+            res_ow = runner.invoke(
+                cli,
+                [
+                    "--project",
+                    str(project),
+                    "cite",
+                    "verify",
+                    str(alpha_hyp),
+                    "--hypex-run",
+                    str(alpha_dir),
+                    "--overwrite",
+                ],
+                catch_exceptions=False,
+            )
+            assert res_ow.exit_code == 0, res_ow.output
+
+        # Cross-WO overwrite refuses without --overwrite-cross-wo and records relay with it.
+        with (
+            mock.patch.dict(os.environ, {"OASE_WORK_ORDER_ID": "WO-2"}),
+            mock.patch(
+                "oase.commands.cite.http.request",
+                side_effect=AssertionError(
+                    "network must not be called on cross-WO refusal"
+                ),
+            ),
+        ):
+            res_xwo_deny = runner.invoke(
+                cli,
+                [
+                    "--project",
+                    str(project),
+                    "cite",
+                    "verify",
+                    str(alpha_hyp),
+                    "--hypex-run",
+                    str(alpha_dir),
+                    "--overwrite",
+                ],
+            )
+            assert res_xwo_deny.exit_code == 9
+
+        with (
+            mock.patch.dict(os.environ, {"OASE_WORK_ORDER_ID": "WO-2"}),
+            mock.patch("oase.commands.cite.http.request", side_effect=fake_request),
+        ):
+            res_xwo_ok = runner.invoke(
+                cli,
+                [
+                    "--project",
+                    str(project),
+                    "cite",
+                    "verify",
+                    str(alpha_hyp),
+                    "--hypex-run",
+                    str(alpha_dir),
+                    "--overwrite",
+                    "--overwrite-cross-wo",
+                ],
+                catch_exceptions=False,
+            )
+            assert res_xwo_ok.exit_code == 0, res_xwo_ok.output
+            xwo_sidecar = json.loads(
+                (alpha_dir / "meta" / "citations" / "H-0001.meta.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert any(
+                r["code"] == "provenance.cross_wo_overwrite"
+                for r in xwo_sidecar["mandatory_relays"]
+            )
+
+        # Unset OASE_WORK_ORDER_ID, literal "<unreadable>" sentinel collision,
+        # missing sibling sidecar, and control chars in work_order_id fail closed safely.
+        meta_path = alpha_dir / "meta" / "citations" / "H-0001.meta.json"
+        env_no_wo = {k: v for k, v in os.environ.items() if k != "OASE_WORK_ORDER_ID"}
+        with (
+            mock.patch.dict(os.environ, env_no_wo, clear=True),
+            mock.patch(
+                "oase.commands.cite.http.request",
+                side_effect=AssertionError("network must not be called"),
+            ),
+        ):
+            res_unattr = runner.invoke(
+                cli,
+                [
+                    "--project",
+                    str(project),
+                    "cite",
+                    "verify",
+                    str(alpha_hyp),
+                    "--hypex-run",
+                    str(alpha_dir),
+                    "--overwrite",
+                ],
+            )
+            assert res_unattr.exit_code == 9
+            assert "<unattributed>" in res_unattr.output
+
+        meta_path.write_text("{corrupt", encoding="utf-8")
+        with (
+            mock.patch.dict(os.environ, {"OASE_WORK_ORDER_ID": "<unreadable>"}),
+            mock.patch(
+                "oase.commands.cite.http.request",
+                side_effect=AssertionError("network must not be called"),
+            ),
+        ):
+            assert (
+                runner.invoke(
+                    cli,
+                    [
+                        "--project",
+                        str(project),
+                        "cite",
+                        "verify",
+                        str(alpha_hyp),
+                        "--hypex-run",
+                        str(alpha_dir),
+                        "--overwrite",
+                    ],
+                ).exit_code
+                == 9
+            )
+
+        meta_path.unlink()
+        with (
+            mock.patch.dict(os.environ, {"OASE_WORK_ORDER_ID": "WO-2"}),
+            mock.patch(
+                "oase.commands.cite.http.request",
+                side_effect=AssertionError("network must not be called"),
+            ),
+        ):
+            assert (
+                runner.invoke(
+                    cli,
+                    [
+                        "--project",
+                        str(project),
+                        "cite",
+                        "verify",
+                        str(alpha_hyp),
+                        "--hypex-run",
+                        str(alpha_dir),
+                        "--overwrite",
+                    ],
+                ).exit_code
+                == 9
+            )
+
+        meta_path.write_text(
+            json.dumps({"work_order_id": "WO-1\nfake\x9brelay" + "Z" * 120}),
+            encoding="utf-8",
+        )
+        with (
+            mock.patch.dict(os.environ, {"OASE_WORK_ORDER_ID": "WO-2"}),
+            mock.patch("oase.commands.cite.http.request", side_effect=fake_request),
+        ):
+            res_wo_san = runner.invoke(
+                cli,
+                [
+                    "--project",
+                    str(project),
+                    "cite",
+                    "verify",
+                    str(alpha_hyp),
+                    "--hypex-run",
+                    str(alpha_dir),
+                    "--overwrite",
+                    "--overwrite-cross-wo",
+                ],
+                catch_exceptions=False,
+            )
+            assert res_wo_san.exit_code == 0, res_wo_san.output
+            san_relay = next(
+                r["message"]
+                for r in json.loads(meta_path.read_text(encoding="utf-8"))[
+                    "mandatory_relays"
+                ]
+                if r["code"] == "provenance.cross_wo_overwrite"
+            )
+            assert "\n" not in san_relay and "\x9b" not in san_relay
+            assert len(san_relay) < 260
+
+        # A subsequent same-WO --overwrite must preserve the prior cross-WO relay.
+        with (
+            mock.patch.dict(os.environ, {"OASE_WORK_ORDER_ID": "WO-2"}),
+            mock.patch("oase.commands.cite.http.request", side_effect=fake_request),
+        ):
+            res_wo_repeat = runner.invoke(
+                cli,
+                [
+                    "--project",
+                    str(project),
+                    "cite",
+                    "verify",
+                    str(alpha_hyp),
+                    "--hypex-run",
+                    str(alpha_dir),
+                    "--overwrite",
+                ],
+                catch_exceptions=False,
+            )
+            assert res_wo_repeat.exit_code == 0, res_wo_repeat.output
+            repeat_relays = json.loads(meta_path.read_text(encoding="utf-8"))[
+                "mandatory_relays"
+            ]
+            assert any(
+                r["code"] == "provenance.cross_wo_overwrite" for r in repeat_relays
+            )
+
+        # Non-dict sidecar JSON, missing/non-string work_order_id, and malformed
+        # mandatory_relays fail closed on the cross-WO check.
+        for bad_meta in (
+            "[]",
+            "{}",
+            json.dumps({"work_order_id": False}),
+            json.dumps({"work_order_id": "WO-2", "mandatory_relays": "bad"}),
+        ):
+            meta_path.write_text(bad_meta, encoding="utf-8")
+            with (
+                mock.patch.dict(os.environ, {"OASE_WORK_ORDER_ID": "WO-2"}),
+                mock.patch(
+                    "oase.commands.cite.http.request",
+                    side_effect=AssertionError("network must not be called"),
+                ),
+            ):
+                res_bad_meta = runner.invoke(
+                    cli,
+                    [
+                        "--project",
+                        str(project),
+                        "cite",
+                        "verify",
+                        str(alpha_hyp),
+                        "--hypex-run",
+                        str(alpha_dir),
+                        "--overwrite",
+                    ],
+                )
+                assert res_bad_meta.exit_code == 9
+
+        # Downgrading a claim-checked, non-boolean claim_check_enabled, or legacy
+        # claim_check manifest without --check-claims is refused even with --overwrite.
+        meta_path.write_text(json.dumps({"work_order_id": "WO-2"}), encoding="utf-8")
+        legacy_claim_manifest = {
+            k: v for k, v in alpha_m.items() if k != "claim_check_enabled"
+        }
+        legacy_claim_manifest["citations"] = [
+            {**alpha_m["citations"][0], "claim_check": {"verdict": "supported"}}
+        ]
+        for variant in (
+            {},
+            {**alpha_m, "claim_check_enabled": True},
+            {**alpha_m, "claim_check_enabled": "true"},
+            {**alpha_m, "claim_check_enabled": 0},
+            {**alpha_m, "citations": "not-a-list"},
+            {
+                "summary": {"unsupported": 1},
+                "citations": [],
+            },
+            {
+                "summary": {"unsupported": 0.0},
+                "citations": [],
+            },
+            {
+                "citations": [{"raw_id": "PMID:1", "claim": "c", "claim_check": None}],
+            },
+            {
+                "citations": [
+                    {"raw_id": "PMID:1", "text_source": "none", "claim_check": None}
+                ],
+            },
+            {
+                "citations": [
+                    {
+                        "raw_id": "PMID:1",
+                        "status": "unsupported-claim",
+                        "claim_check": None,
+                    }
+                ],
+            },
+            {
+                "citations": [
+                    {
+                        "raw_id": "PMID:1",
+                        "reason": "no_source_text",
+                        "claim_check": None,
+                    }
+                ],
+            },
+            legacy_claim_manifest,
+        ):
+            alpha_m_path.write_text(json.dumps(variant), encoding="utf-8")
+            with (
+                mock.patch.dict(os.environ, {"OASE_WORK_ORDER_ID": "WO-2"}),
+                mock.patch(
+                    "oase.commands.cite.http.request",
+                    side_effect=AssertionError(
+                        "network must not be called on downgrade"
+                    ),
+                ),
+            ):
+                res_dg = runner.invoke(
+                    cli,
+                    [
+                        "--project",
+                        str(project),
+                        "cite",
+                        "verify",
+                        str(alpha_hyp),
+                        "--hypex-run",
+                        str(alpha_dir),
+                        "--overwrite",
+                    ],
+                )
+                assert res_dg.exit_code == 9
+                assert "downgrade" in res_dg.output
+
+        # Overwrite leaves the existing manifest untouched if staging the sidecar fails.
+        import errno as _errno
+
+        from oase.commands import cite as cite_mod
+
+        alpha_m_path.write_text(json.dumps(alpha_m), encoding="utf-8")
+        orig_bytes = alpha_m_path.read_bytes()
+        real_stage = cite_mod._stage_bytes_in_dir_fd
+        stage_calls = 0
+
+        def fail_sidecar_stage(*args: Any, **kwargs: Any) -> Any:
+            nonlocal stage_calls
+            stage_calls += 1
+            if stage_calls == 2:
+                raise OSError(_errno.ENOSPC, "no space left on device")
+            return real_stage(*args, **kwargs)
+
+        with (
+            mock.patch.dict(os.environ, {"OASE_WORK_ORDER_ID": "WO-2"}),
+            mock.patch("oase.commands.cite.http.request", side_effect=fake_request),
+            mock.patch.object(
+                cite_mod, "_stage_bytes_in_dir_fd", side_effect=fail_sidecar_stage
+            ),
+        ):
+            res_nospc = runner.invoke(
+                cli,
+                [
+                    "--project",
+                    str(project),
+                    "cite",
+                    "verify",
+                    str(alpha_hyp),
+                    "--hypex-run",
+                    str(alpha_dir),
+                    "--overwrite",
+                ],
+            )
+            assert res_nospc.exit_code != 0
+        assert alpha_m_path.read_bytes() == orig_bytes
+        assert [p.name for p in (alpha_dir / "citations").iterdir()] == ["H-0001.json"]
+
+        # Overwrite restores the prior manifest via .bak rollback if sidecar publish fails.
+        real_publish = cite_mod._publish_staged_in_dir_fd
+        pub_calls = 0
+
+        def fail_sidecar_publish(*args: Any, **kwargs: Any) -> Any:
+            nonlocal pub_calls
+            pub_calls += 1
+            if pub_calls == 2:
+                raise OSError(_errno.EIO, "simulated sidecar replace failure")
+            return real_publish(*args, **kwargs)
+
+        with (
+            mock.patch.dict(os.environ, {"OASE_WORK_ORDER_ID": "WO-2"}),
+            mock.patch("oase.commands.cite.http.request", side_effect=fake_request),
+            mock.patch.object(
+                cite_mod, "_publish_staged_in_dir_fd", side_effect=fail_sidecar_publish
+            ),
+        ):
+            res_eio = runner.invoke(
+                cli,
+                [
+                    "--project",
+                    str(project),
+                    "cite",
+                    "verify",
+                    str(alpha_hyp),
+                    "--hypex-run",
+                    str(alpha_dir),
+                    "--overwrite",
+                ],
+            )
+            assert res_eio.exit_code != 0
+        assert alpha_m_path.read_bytes() == orig_bytes
+        assert [p.name for p in (alpha_dir / "citations").iterdir()] == ["H-0001.json"]
+
+        # Non---hypex-run verify refuses a leaf symlink destination and escaping relative --out.
+        out_dir = project / "raw" / "literature" / "meta-check"
+        out_dir.mkdir(parents=True)
+        outside_target = base / "outside-overwrite.json"
+        (out_dir / "h-0001.citations.json").symlink_to(outside_target)
+        with mock.patch("oase.commands.cite.http.request", side_effect=fake_request):
+            res_out_sym = runner.invoke(
+                cli,
+                [
+                    "--project",
+                    str(project),
+                    "cite",
+                    "verify",
+                    str(alpha_hyp),
+                    "--out",
+                    "raw/literature/meta-check",
+                ],
+            )
+            assert res_out_sym.exit_code == 9
+            assert not outside_target.exists()
+            for bad_out in (
+                "../escape-dir",
+                "~/../../../../tmp/oase-escape-dir",
+                str(base / "abs-escape-dir"),
+            ):
+                res_out_esc = runner.invoke(
+                    cli,
+                    [
+                        "--project",
+                        str(project),
+                        "cite",
+                        "verify",
+                        str(alpha_hyp),
+                        "--out",
+                        bad_out,
+                    ],
+                )
+                assert res_out_esc.exit_code == 9, bad_out
+            assert not (base / "abs-escape-dir").exists()
+
+        # provenance._normalize_source ignores bare filenames through symlinked artifact dirs.
+        from oase.core import provenance as prov_mod
+
+        ext_dir = base / "ext-secrets"
+        ext_dir.mkdir()
+        (ext_dir / "leak.json").write_text("{}", encoding="utf-8")
+        admet_link = project / "raw" / "admet"
+        if admet_link.exists():
+            admet_link.rmdir()
+        admet_link.symlink_to(ext_dir, target_is_directory=True)
+        assert (
+            prov_mod._normalize_source("leak.json", project_root=project) == "leak.json"
+        )
+
+        # Non---hypex-run extraction allows an immediately symlinked parent dir
+        # (e.g. /tmp -> /private/tmp) while still refusing a symlinked leaf file.
+        from oase.core.errors import ArtifactError, Refusal
+
+        real_doc_dir = base / "real-docs"
+        real_doc_dir.mkdir()
+        (real_doc_dir / "note.md").write_text("PMID:11111111\n", encoding="utf-8")
+        (real_doc_dir / "leaf-link.md").symlink_to(real_doc_dir / "note.md")
+        sym_doc_dir = base / "sym-docs"
+        sym_doc_dir.symlink_to(real_doc_dir, target_is_directory=True)
+        cits_sym, _, _, _, _ = cite_mod._extract_document_citations(
+            sym_doc_dir / "note.md"
+        )
+        assert len(cits_sym) == 1
+        for bad_path, expected_exc in (
+            (sym_doc_dir / "leaf-link.md", Refusal),
+            (base / "no-such-dir" / "note.md", ArtifactError),
+        ):
+            try:
+                cite_mod._extract_document_citations(bad_path)
+                raise AssertionError(f"expected {expected_exc.__name__}")
+            except expected_exc as exc:
+                if expected_exc is ArtifactError:
+                    assert "hypex" not in (exc.remedy or "").lower()
+
+        # Valid input accessed via a symlinked ancestor parent works with relative --hypex-run.
+        ancestor_link = base / "ancestor-link"
+        ancestor_link.symlink_to(project, target_is_directory=True)
+        sym_hyp = ancestor_link / "runs" / "in-proj" / "hypotheses" / "H-0002.json"
+        sym_hyp.write_text(
+            json.dumps(
+                {
+                    "id": "H-0002",
+                    "evidence": [
+                        {"lit_id": "PMID:11111111", "role": "supports", "note": "n"}
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with (
+            mock.patch.dict(os.environ, {"OASE_WORK_ORDER_ID": "WO-1"}),
+            mock.patch("oase.commands.cite.http.request", side_effect=fake_request),
+        ):
+            res_sym_parent = runner.invoke(
+                cli,
+                [
+                    "--project",
+                    str(project),
+                    "cite",
+                    "verify",
+                    str(sym_hyp),
+                    "--hypex-run",
+                    "runs/in-proj",
+                ],
+                catch_exceptions=False,
+            )
+            assert res_sym_parent.exit_code == 0, res_sym_parent.output
+        assert (project / "runs" / "in-proj" / "citations" / "H-0002.json").is_file()
+
+        # In-project bare H-0001.json analyzes to H-0001.analysis.json with OASE_PROJECT set.
+        with mock.patch.dict(os.environ, {"OASE_PROJECT": str(project)}):
+            res_an = runner.invoke(
+                cli,
+                [
+                    "--project",
+                    str(project),
+                    "cite",
+                    "analyze",
+                    str(project / "runs" / "in-proj" / "citations" / "H-0001.json"),
+                ],
+                catch_exceptions=False,
+            )
+            assert res_an.exit_code == 0, res_an.output
+        assert (project / "raw" / "literature" / "H-0001.analysis.json").is_file()
+        assert not (project / "raw" / "literature" / "H-0001.json").exists()
+
+        # Out-of-project manifest (even invalid JSON) is rejected before reading,
+        # and even when only --project is passed (no OASE_PROJECT).
+        ext_bad = base / "run-alpha" / "citations" / "broken.json"
+        ext_bad.write_text("{not-json", encoding="utf-8")
+        env_no_proj = {k: v for k, v in os.environ.items() if k != "OASE_PROJECT"}
+        with mock.patch.dict(os.environ, env_no_proj, clear=True):
+            for ext_path in (alpha_m_path, ext_bad):
+                res_ext = runner.invoke(
+                    cli,
+                    [
+                        "--project",
+                        str(project),
+                        "cite",
+                        "analyze",
+                        str(ext_path),
+                    ],
+                )
+                assert res_ext.exit_code != 0
+                assert "escapes project root" in res_ext.output
+            # Idempotent re-analysis under --project without OASE_PROJECT agrees cleanly
+            # even when CWD differs from project.root, and preserves source_sha256.
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(base)
+                res_re = runner.invoke(
+                    cli,
+                    [
+                        "--project",
+                        str(project),
+                        "cite",
+                        "analyze",
+                        str(project / "runs" / "in-proj" / "citations" / "H-0001.json"),
+                    ],
+                    catch_exceptions=False,
+                )
+                assert res_re.exit_code == 0, res_re.output
+            finally:
+                os.chdir(prev_cwd)
+        analysis_data = json.loads(
+            (project / "raw" / "literature" / "H-0001.analysis.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        in_proj_bytes = (
+            project / "runs" / "in-proj" / "citations" / "H-0001.json"
+        ).read_bytes()
+        assert (
+            analysis_data["source_sha256"] == hashlib.sha256(in_proj_bytes).hexdigest()
+        )
+    print("  PASS: --hypex-run output isolation, overwrite guards, and analyze naming")
+
+
+def test_hypex_run_validation_fails_closed_before_network() -> None:
+    """Invalid --hypex-run invocations fail without hitting upstream HTTP endpoints."""
+    from click.testing import CliRunner
+    from oase.cli import cli
+
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td)
+        project = _make_project(base)
+        run_dir = base / "run-one"
+        hyp_dir = run_dir / "hypotheses"
+        hyp_dir.mkdir(parents=True)
+        (run_dir / "run.yaml").write_text("goal: test\n", encoding="utf-8")
+        other_run = base / "run-other"
+        (other_run / "hypotheses").mkdir(parents=True)
+        (other_run / "run.yaml").write_text("goal: other\n", encoding="utf-8")
+        other_hyp = other_run / "hypotheses" / "H-0001.json"
+        other_hyp.write_text(
+            json.dumps({"id": "H-0001", "evidence": [{"lit_id": "PMID:11111111"}]}),
+            encoding="utf-8",
+        )
+
+        valid_hyp = hyp_dir / "H-0001.json"
+        valid_hyp.write_text(
+            json.dumps({"id": "H-0001", "evidence": [{"lit_id": "PMID:11111111"}]}),
+            encoding="utf-8",
+        )
+        mismatched_hyp = hyp_dir / "H-0002.json"
+        mismatched_hyp.write_text(
+            json.dumps({"id": "H-9999", "evidence": [{"lit_id": "PMID:11111111"}]}),
+            encoding="utf-8",
+        )
+        huge_id_hyp = hyp_dir / "H-0003.json"
+        huge_id_hyp.write_text(
+            json.dumps({"id": "X" * 5000, "evidence": []}),
+            encoding="utf-8",
+        )
+        malformed_hyp = hyp_dir / "H-0004.json"
+        malformed_hyp.write_text('{"id": "H-9999", broken', encoding="utf-8")
+        array_hyp = hyp_dir / "H-0005.json"
+        array_hyp.write_text('["PMID:11111111"]', encoding="utf-8")
+        idless_hyp = hyp_dir / "H-0006.json"
+        idless_hyp.write_text(json.dumps({"evidence": []}), encoding="utf-8")
+        meta_stem = run_dir / "H-0003.META.json"
+        meta_stem.write_text(json.dumps({"id": "H-0003.META"}), encoding="utf-8")
+        dot_stem = run_dir / ".H-0007.json"
+        dot_stem.write_text(json.dumps({"id": ".H-0007"}), encoding="utf-8")
+        bad_hyp_stem = hyp_dir / "not-a-hyp.json"
+        bad_hyp_stem.write_text(json.dumps({"id": "not-a-hyp"}), encoding="utf-8")
+        quarantine_dir = run_dir / "quarantine"
+        quarantine_dir.mkdir()
+        quarantine_hyp = quarantine_dir / "H-0001.json"
+        quarantine_hyp.write_text(
+            json.dumps({"id": "H-0001", "evidence": []}), encoding="utf-8"
+        )
+        notes_dir = run_dir / "notes"
+        notes_dir.mkdir()
+        note_doc = notes_dir / "scratch.md"
+        note_doc.write_text("PMID:11111111\n", encoding="utf-8")
+        report_dir = run_dir / "report"
+        report_dir.mkdir()
+        lower_squat = report_dir / "h-0001.md"
+        lower_squat.write_text("PMID:11111111\n", encoding="utf-8")
+        divert_target = base / "sub" / "other"
+        divert_target.mkdir(parents=True)
+        divert_hyp_dir = base / "sub" / "run-one" / "hypotheses"
+        divert_hyp_dir.mkdir(parents=True)
+        (divert_hyp_dir / "H-0001.json").write_text(
+            json.dumps({"id": "H-0001", "evidence": []}), encoding="utf-8"
+        )
+        divert_link = base / "divert-link"
+        divert_link.symlink_to(divert_target, target_is_directory=True)
+        diverted_input = divert_link / ".." / "run-one" / "hypotheses" / "H-0001.json"
+
+        from oase.commands import cite as cite_mod
+        from oase.core.errors import Refusal
+
+        for bad_seg in ("", ".", "..", "/etc", "a/b", "a\\b", "a\x00b"):
+            try:
+                cite_mod._require_single_segment(bad_seg)
+                raise AssertionError(f"expected Refusal for {bad_seg!r}")
+            except Refusal:
+                pass
+
+        no_yaml_dir = base / "not-a-run"
+        (no_yaml_dir / "hypotheses").mkdir(parents=True)
+        run_symlink = base / "run-link"
+        run_symlink.symlink_to(run_dir, target_is_directory=True)
+        input_symlink = hyp_dir / "H-0008.json"
+        input_symlink.symlink_to(other_hyp)
+
+        runner = CliRunner()
+        with mock.patch(
+            "oase.commands.cite.http.request",
+            side_effect=AssertionError("network must not be called"),
+        ):
+            cases = [
+                [str(valid_hyp), "--hypex-run", str(run_dir), "--out", "raw/citations"],
+                [str(valid_hyp), "--overwrite"],
+                [str(valid_hyp), "--hypex-run", str(run_dir), "--overwrite-cross-wo"],
+                [str(valid_hyp), "--hypex-run", str(base / "missing-run")],
+                [str(valid_hyp), "--hypex-run", str(no_yaml_dir)],
+                [str(valid_hyp), "--hypex-run", str(run_symlink)],
+                [str(other_hyp), "--hypex-run", str(run_dir)],
+                [str(input_symlink), "--hypex-run", str(run_dir)],
+                [str(mismatched_hyp), "--hypex-run", str(run_dir)],
+                [str(malformed_hyp), "--hypex-run", str(run_dir)],
+                [str(array_hyp), "--hypex-run", str(run_dir)],
+                [str(idless_hyp), "--hypex-run", str(run_dir)],
+                [str(meta_stem), "--hypex-run", str(run_dir)],
+                [str(dot_stem), "--hypex-run", str(run_dir)],
+                [str(bad_hyp_stem), "--hypex-run", str(run_dir)],
+                [str(quarantine_hyp), "--hypex-run", str(run_dir)],
+                [str(note_doc), "--hypex-run", str(run_dir)],
+                [str(lower_squat), "--hypex-run", str(run_dir)],
+                [str(diverted_input), "--hypex-run", str(run_dir)],
+            ]
+            for args in cases:
+                res = runner.invoke(
+                    cli, ["--project", str(project), "cite", "verify", *args]
+                )
+                assert res.exit_code != 0, f"expected failure for {args}"
+
+            res_huge = runner.invoke(
+                cli,
+                [
+                    "--project",
+                    str(project),
+                    "cite",
+                    "verify",
+                    str(huge_id_hyp),
+                    "--hypex-run",
+                    str(run_dir),
+                ],
+            )
+            assert res_huge.exit_code != 0
+            assert len(res_huge.output) < 500
+            assert not (run_dir / "citations").exists()
+
+            # Relative --hypex-run does not resolve against an unrelated CWD.
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(base)
+                res_cwd = runner.invoke(
+                    cli,
+                    [
+                        "--project",
+                        str(project),
+                        "cite",
+                        "verify",
+                        str(valid_hyp),
+                        "--hypex-run",
+                        "run-one",
+                    ],
+                )
+                assert res_cwd.exit_code != 0
+            finally:
+                os.chdir(prev_cwd)
+
+            # Symlinked citations directory is refused.
+            outside = base / "outside"
+            outside.mkdir()
+            (run_dir / "citations").symlink_to(outside, target_is_directory=True)
+            res_dir_sym = runner.invoke(
+                cli,
+                [
+                    "--project",
+                    str(project),
+                    "cite",
+                    "verify",
+                    str(valid_hyp),
+                    "--hypex-run",
+                    str(run_dir),
+                ],
+            )
+            assert res_dir_sym.exit_code != 0
+            (run_dir / "citations").unlink()
+
+            # Symlinked manifest destination is refused (with and without --overwrite).
+            (run_dir / "citations").mkdir()
+            target_outside = outside / "hijack.json"
+            (run_dir / "citations" / "H-0001.json").symlink_to(target_outside)
+            for extra in ([], ["--overwrite"]):
+                res_file_sym = runner.invoke(
+                    cli,
+                    [
+                        "--project",
+                        str(project),
+                        "cite",
+                        "verify",
+                        str(valid_hyp),
+                        "--hypex-run",
+                        str(run_dir),
+                        *extra,
+                    ],
+                )
+                assert res_file_sym.exit_code != 0
+            assert not target_outside.exists()
+    print("  PASS: --hypex-run validation fails closed before network")
+
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
@@ -3285,6 +4213,15 @@ def main() -> None:
         (
             "test_claim_check_round3_hardening",
             test_claim_check_round3_hardening,
+        ),
+        # Hypex run-scoped manifest output (#213)
+        (
+            "test_hypex_run_output_isolation_and_analyze",
+            test_hypex_run_output_isolation_and_analyze,
+        ),
+        (
+            "test_hypex_run_validation_fails_closed_before_network",
+            test_hypex_run_validation_fails_closed_before_network,
         ),
     ]
 

@@ -571,6 +571,212 @@ func TestCitationManifestSchema(t *testing.T) {
 	if err := ValidateBytes(schemaDir, "citation-manifest.schema.json", invalidManifest); err == nil {
 		t.Errorf("expected invalid manifest to fail schema validation, but got nil")
 	}
+
+	oaseStandardManifest := []byte(`{
+		"schema": "oase.citation-manifest.v1",
+		"target_id": "H-0001",
+		"target_file": "hypotheses/H-0001.json",
+		"target_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"verified_at": "2026-12-11T15:00:00Z",
+		"verifier": "oase-cite/0.1.0",
+		"claim_check_enabled": false,
+		"extraction_basis": "structured",
+		"summary": {
+			"total": 3,
+			"verified": 1,
+			"suspect": 1,
+			"unsupported": 0,
+			"phantom": 1,
+			"unverified": 0,
+			"all_verified": false
+		},
+		"citations": [
+			{
+				"id": "10.1000/example",
+				"raw_id": "10.1000/example",
+				"source": "crossref",
+				"status": "verified",
+				"reason": "ok",
+				"claimed_title": null,
+				"resolved_title": "Verified study",
+				"title_similarity": 0.0,
+				"verified_via": "https://doi.org/10.1000/example",
+				"url": "https://doi.org/10.1000/example",
+				"error": null
+			},
+			{
+				"id": "12345678",
+				"raw_id": "PMID:12345678",
+				"source": "epmc",
+				"status": "suspect-title-match",
+				"reason": "title_mismatch",
+				"claimed_title": "Claimed title variant",
+				"resolved_title": "Claimed title slightly different",
+				"title_similarity": 0.62,
+				"verified_via": "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=EXT_ID%3A12345678",
+				"url": "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=EXT_ID%3A12345678",
+				"error": null
+			},
+			{
+				"id": "NCT99999999",
+				"raw_id": "NCT99999999",
+				"source": "ctgov",
+				"status": "phantom",
+				"reason": "not_found",
+				"claimed_title": null,
+				"resolved_title": null,
+				"title_similarity": 0.0,
+				"verified_via": "https://clinicaltrials.gov/api/v2/studies/NCT99999999",
+				"url": null,
+				"error": null
+			}
+		]
+	}`)
+
+	if err := ValidateBytes(schemaDir, "citation-manifest.schema.json", oaseStandardManifest); err != nil {
+		t.Fatalf("expected OASE standard manifest to pass schema validation: %v", err)
+	}
+
+	oaseClaimCheckManifest := []byte(`{
+		"schema": "oase.citation-manifest.v1",
+		"target_id": "H-0002",
+		"target_file": "hypotheses/H-0002.json",
+		"target_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		"verified_at": "2026-12-11T15:00:00Z",
+		"verifier": "oase-cite/0.1.0",
+		"claim_check_enabled": true,
+		"extraction_basis": "structured",
+		"summary": {
+			"total": 2,
+			"verified": 0,
+			"suspect": 0,
+			"unsupported": 1,
+			"phantom": 0,
+			"unverified": 1,
+			"all_verified": false
+		},
+		"citations": [
+			{
+				"id": "22222222",
+				"raw_id": "PMID:22222222",
+				"source": "epmc",
+				"status": "unsupported-claim",
+				"reason": "claim_not_supported",
+				"claimed_title": "Paper B",
+				"resolved_title": "Paper B",
+				"title_similarity": 1.0,
+				"verified_via": "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=EXT_ID%3A22222222",
+				"url": "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=EXT_ID%3A22222222",
+				"error": null,
+				"claim": "Compound X showed no activity.",
+				"evidence_role": "contradicts",
+				"text_source": "abstract",
+				"claim_check": {
+					"verdict": "unsupported",
+					"rationale": "Abstract reports complete regression.",
+					"evidence_quote": "complete regression in tumors",
+					"quote_verified": true,
+					"text_source": "abstract",
+					"text_truncated": false,
+					"fulltext_attempted": false,
+					"model": "gemini-4-hydrogen",
+					"error": null
+				}
+			},
+			{
+				"id": "33333333",
+				"raw_id": "PMID:33333333",
+				"source": "epmc",
+				"status": "unverified",
+				"reason": "no_source_text",
+				"claimed_title": null,
+				"resolved_title": "Paper C",
+				"title_similarity": 0.0,
+				"verified_via": "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=EXT_ID%3A33333333",
+				"url": "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=EXT_ID%3A33333333",
+				"error": null,
+				"claim": "Claim without abstract.",
+				"evidence_role": null,
+				"text_source": "none",
+				"claim_check": null
+			}
+		]
+	}`)
+
+	if err := ValidateBytes(schemaDir, "citation-manifest.schema.json", oaseClaimCheckManifest); err != nil {
+		t.Fatalf("expected OASE claim-check manifest to pass schema validation: %v", err)
+	}
+
+	oaseVerifiedClaimManifest := []byte(`{
+		"schema": "oase.citation-manifest.v1",
+		"target_id": "H-0003",
+		"target_file": "hypotheses/H-0003.json",
+		"target_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+		"verified_at": "2026-12-11T15:00:00Z",
+		"verifier": "oase-cite/0.1.0",
+		"claim_check_enabled": true,
+		"extraction_basis": "structured",
+		"summary": {
+			"total": 1,
+			"verified": 1,
+			"suspect": 0,
+			"unsupported": 0,
+			"phantom": 0,
+			"unverified": 0,
+			"all_verified": true
+		},
+		"citations": [
+			{
+				"id": "44444444",
+				"raw_id": "PMID:44444444",
+				"source": "epmc",
+				"status": "verified",
+				"reason": "claim_supported",
+				"claim_check": {
+					"verdict": "supported",
+					"rationale": "Abstract directly confirms the effect.",
+					"evidence_quote": "reduced tumor size by 80 percent",
+					"quote_verified": true,
+					"text_source": "abstract",
+					"text_truncated": false,
+					"fulltext_attempted": false,
+					"model": "gemini-4-hydrogen",
+					"error": null
+				}
+			}
+		]
+	}`)
+
+	if err := ValidateBytes(schemaDir, "citation-manifest.schema.json", oaseVerifiedClaimManifest); err != nil {
+		t.Fatalf("expected verified OASE claim-check manifest to pass: %v", err)
+	}
+
+	const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	for name, bad := range map[string]string{
+		"unknown top-level field":             `{"schema":"oase.citation-manifest.v1","target_id":"H-0001","target_file":"hypotheses/H-0001.json","target_sha256":"` + sha + `","verified_at":"2026-12-11T15:00:00Z","verifier":"oase-cite/0.1.0","claim_check_enabled":false,"extraction_basis":"structured","extra":true,"summary":{"total":0,"verified":0,"suspect":0,"unsupported":0,"phantom":0,"unverified":0,"all_verified":false},"citations":[]}`,
+		"unrecognized schema":                 `{"schema":"other.v1","target_id":"H-0001","target_file":"hypotheses/H-0001.json","target_sha256":"` + sha + `","verified_at":"2026-12-11T15:00:00Z","verifier":"oase-cite/0.1.0","claim_check_enabled":false,"extraction_basis":"structured","summary":{"total":0,"verified":0,"suspect":0,"unsupported":0,"phantom":0,"unverified":0,"all_verified":false},"citations":[]}`,
+		"missing target_sha256":               `{"schema":"oase.citation-manifest.v1","target_id":"H-0001","target_file":"hypotheses/H-0001.json","verified_at":"2026-12-11T15:00:00Z","verifier":"oase-cite/0.1.0","claim_check_enabled":false,"extraction_basis":"structured","summary":{"total":0,"verified":0,"suspect":0,"unsupported":0,"phantom":0,"unverified":0,"all_verified":false},"citations":[]}`,
+		"incomplete oase manifest top-level":  `{"schema":"oase.citation-manifest.v1","target_id":"H-0001","target_file":"hypotheses/H-0001.json","target_sha256":"` + sha + `","verified_at":"2026-12-11T15:00:00Z","verifier":"oase-cite/0.1.0","summary":{"total":0,"verified":0,"suspect":0,"unsupported":0,"phantom":0,"unverified":0,"all_verified":false},"citations":[]}`,
+		"incomplete oase manifest summary":    `{"schema":"oase.citation-manifest.v1","target_id":"H-0001","target_file":"hypotheses/H-0001.json","target_sha256":"` + sha + `","verified_at":"2026-12-11T15:00:00Z","verifier":"oase-cite/0.1.0","claim_check_enabled":false,"extraction_basis":"structured","summary":{"total":0,"verified":0,"phantom":0,"unverified":0,"all_verified":false},"citations":[]}`,
+		"all_verified with suspect":           `{"schema":"oase.citation-manifest.v1","target_id":"H-0001","target_file":"hypotheses/H-0001.json","target_sha256":"` + sha + `","verified_at":"2026-12-11T15:00:00Z","verifier":"oase-cite/0.1.0","claim_check_enabled":false,"extraction_basis":"structured","summary":{"total":1,"verified":0,"suspect":1,"unsupported":0,"phantom":0,"unverified":0,"all_verified":true},"citations":[]}`,
+		"all_verified with unsupported":       `{"schema":"oase.citation-manifest.v1","target_id":"H-0001","target_file":"hypotheses/H-0001.json","target_sha256":"` + sha + `","verified_at":"2026-12-11T15:00:00Z","verifier":"oase-cite/0.1.0","claim_check_enabled":false,"extraction_basis":"structured","summary":{"total":1,"verified":0,"suspect":0,"unsupported":1,"phantom":0,"unverified":0,"all_verified":true},"citations":[]}`,
+		"all_verified with phantom":           `{"schema":"oase.citation-manifest.v1","target_id":"H-0001","target_file":"hypotheses/H-0001.json","target_sha256":"` + sha + `","verified_at":"2026-12-11T15:00:00Z","verifier":"oase-cite/0.1.0","claim_check_enabled":false,"extraction_basis":"structured","summary":{"total":1,"verified":0,"suspect":0,"unsupported":0,"phantom":1,"unverified":0,"all_verified":true},"citations":[]}`,
+		"all_verified with unverified":        `{"schema":"oase.citation-manifest.v1","target_id":"H-0001","target_file":"hypotheses/H-0001.json","target_sha256":"` + sha + `","verified_at":"2026-12-11T15:00:00Z","verifier":"oase-cite/0.1.0","claim_check_enabled":false,"extraction_basis":"structured","summary":{"total":1,"verified":0,"suspect":0,"unsupported":0,"phantom":0,"unverified":1,"all_verified":true},"citations":[]}`,
+		"all_verified with total zero":        `{"schema":"oase.citation-manifest.v1","target_id":"H-0001","target_file":"hypotheses/H-0001.json","target_sha256":"` + sha + `","verified_at":"2026-12-11T15:00:00Z","verifier":"oase-cite/0.1.0","claim_check_enabled":false,"extraction_basis":"structured","summary":{"total":0,"verified":0,"suspect":0,"unsupported":0,"phantom":0,"unverified":0,"all_verified":true},"citations":[]}`,
+		"claim_check enabled verified null":   `{"schema":"oase.citation-manifest.v1","target_id":"H-0001","target_file":"hypotheses/H-0001.json","target_sha256":"` + sha + `","verified_at":"2026-12-11T15:00:00Z","verifier":"oase-cite/0.1.0","claim_check_enabled":true,"extraction_basis":"structured","summary":{"total":1,"verified":1,"suspect":0,"unsupported":0,"phantom":0,"unverified":0,"all_verified":true},"citations":[{"id":"1","raw_id":"PMID:1","source":"epmc","status":"verified","reason":"ok","claim_check":null}]}`,
+		"claim_check verified unsupported":    `{"schema":"oase.citation-manifest.v1","target_id":"H-0001","target_file":"hypotheses/H-0001.json","target_sha256":"` + sha + `","verified_at":"2026-12-11T15:00:00Z","verifier":"oase-cite/0.1.0","claim_check_enabled":true,"extraction_basis":"structured","summary":{"total":1,"verified":1,"suspect":0,"unsupported":0,"phantom":0,"unverified":0,"all_verified":true},"citations":[{"id":"1","raw_id":"PMID:1","source":"epmc","status":"verified","reason":"claim_supported","claim_check":{"verdict":"unsupported","rationale":"no","evidence_quote":"q","quote_verified":true,"text_source":"abstract","text_truncated":false,"fulltext_attempted":false,"model":"m","error":null}}]}`,
+		"claim_check verified ungrounded":     `{"schema":"oase.citation-manifest.v1","target_id":"H-0001","target_file":"hypotheses/H-0001.json","target_sha256":"` + sha + `","verified_at":"2026-12-11T15:00:00Z","verifier":"oase-cite/0.1.0","claim_check_enabled":true,"extraction_basis":"structured","summary":{"total":1,"verified":1,"suspect":0,"unsupported":0,"phantom":0,"unverified":0,"all_verified":true},"citations":[{"id":"1","raw_id":"PMID:1","source":"epmc","status":"verified","reason":"claim_supported","claim_check":{"verdict":"supported","rationale":"ok","evidence_quote":"q","quote_verified":false,"text_source":"abstract","text_truncated":false,"fulltext_attempted":false,"model":"m","error":null}}]}`,
+		"claim_check verified with error":     `{"schema":"oase.citation-manifest.v1","target_id":"H-0001","target_file":"hypotheses/H-0001.json","target_sha256":"` + sha + `","verified_at":"2026-12-11T15:00:00Z","verifier":"oase-cite/0.1.0","claim_check_enabled":true,"extraction_basis":"structured","summary":{"total":1,"verified":1,"suspect":0,"unsupported":0,"phantom":0,"unverified":0,"all_verified":true},"citations":[{"id":"1","raw_id":"PMID:1","source":"epmc","status":"verified","reason":"claim_supported","claim_check":{"verdict":"supported","rationale":"ok","evidence_quote":"q","quote_verified":true,"text_source":"abstract","text_truncated":false,"fulltext_attempted":false,"model":"m","error":"boom"}}]}`,
+		"claim_check verified text_source":    `{"schema":"oase.citation-manifest.v1","target_id":"H-0001","target_file":"hypotheses/H-0001.json","target_sha256":"` + sha + `","verified_at":"2026-12-11T15:00:00Z","verifier":"oase-cite/0.1.0","claim_check_enabled":true,"extraction_basis":"structured","summary":{"total":1,"verified":1,"suspect":0,"unsupported":0,"phantom":0,"unverified":0,"all_verified":true},"citations":[{"id":"1","raw_id":"PMID:1","source":"epmc","status":"verified","reason":"claim_supported","claim_check":{"verdict":"supported","rationale":"ok","evidence_quote":"q","quote_verified":true,"text_source":"none","text_truncated":false,"fulltext_attempted":false,"model":"m","error":null}}]}`,
+		"claim_check verified empty quote":    `{"schema":"oase.citation-manifest.v1","target_id":"H-0001","target_file":"hypotheses/H-0001.json","target_sha256":"` + sha + `","verified_at":"2026-12-11T15:00:00Z","verifier":"oase-cite/0.1.0","claim_check_enabled":true,"extraction_basis":"structured","summary":{"total":1,"verified":1,"suspect":0,"unsupported":0,"phantom":0,"unverified":0,"all_verified":true},"citations":[{"id":"1","raw_id":"PMID:1","source":"epmc","status":"verified","reason":"claim_supported","claim_check":{"verdict":"supported","rationale":"ok","evidence_quote":"","quote_verified":true,"text_source":"abstract","text_truncated":false,"fulltext_attempted":false,"model":"m","error":null}}]}`,
+		"verified with failing reason":        `{"target_id":"H-0001","target_file":"hypotheses/H-0001.json","verified_at":"2026-12-11T15:00:00Z","verifier":"lit-verify/1.0","summary":{"total":1,"verified":1,"phantom":0,"unverified":0,"all_verified":true},"citations":[{"id":"1","raw_id":"PMID:1","source":"pubmed","status":"verified","reason":"not_found"}]}`,
+		"verified with claim_not_supported":   `{"target_id":"H-0001","target_file":"hypotheses/H-0001.json","verified_at":"2026-12-11T15:00:00Z","verifier":"lit-verify/1.0","summary":{"total":1,"verified":1,"phantom":0,"unverified":0,"all_verified":true},"citations":[{"id":"1","raw_id":"PMID:1","source":"pubmed","status":"verified","reason":"claim_not_supported"}]}`,
+		"attached failing claim_check object": `{"target_id":"H-0001","target_file":"hypotheses/H-0001.json","verified_at":"2026-12-11T15:00:00Z","verifier":"oase-cite/0.1.0","summary":{"total":1,"verified":1,"phantom":0,"unverified":0,"all_verified":true},"citations":[{"id":"1","raw_id":"PMID:1","source":"epmc","status":"verified","reason":"ok","claim_check":{"verdict":"unsupported","rationale":"no","evidence_quote":"q","quote_verified":false,"text_source":"abstract","text_truncated":false,"fulltext_attempted":false,"model":"m","error":null}}]}`,
+	} {
+		if err := ValidateBytes(schemaDir, "citation-manifest.schema.json", []byte(bad)); err == nil {
+			t.Errorf("expected %s to fail schema validation, but got nil", name)
+		}
+	}
 }
 
 func TestValidate_Review_CitationVerificationFields(t *testing.T) {

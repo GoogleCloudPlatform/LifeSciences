@@ -13,6 +13,11 @@
     "citations"
   ],
   "properties": {
+    "schema": {
+      "type": "string",
+      "const": "oase.citation-manifest.v1",
+      "description": "Optional OASE manifest schema identifier."
+    },
     "target_id": {
       "type": "string",
       "description": "Identifier of the target entity (e.g., H-0001, report, review)."
@@ -21,6 +26,11 @@
       "type": "string",
       "description": "Path to the verified file relative to run directory or absolute."
     },
+    "target_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "SHA-256 hex digest of target_file bytes as verified."
+    },
     "verified_at": {
       "type": "string",
       "format": "date-time",
@@ -28,7 +38,20 @@
     },
     "verifier": {
       "type": "string",
-      "description": "Name or CLI identifier of the verifying agent/tool (e.g. lit-verify/1.0, reflection-agent-1)."
+      "description": "Name or CLI identifier of the verifying agent/tool (e.g. lit-verify/1.0, oase-cite/0.1.0, reflection-agent-1)."
+    },
+    "claim_check_enabled": {
+      "type": "boolean",
+      "description": "Whether opt-in claim-level citation verification (--check-claims) was enabled."
+    },
+    "extraction_basis": {
+      "type": "string",
+      "enum": [
+        "structured",
+        "mixed",
+        "regex-fallback"
+      ],
+      "description": "How citations were extracted from target_file."
     },
     "summary": {
       "type": "object",
@@ -48,6 +71,14 @@
           "type": "integer",
           "minimum": 0
         },
+        "suspect": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unsupported": {
+          "type": "integer",
+          "minimum": 0
+        },
         "phantom": {
           "type": "integer",
           "minimum": 0
@@ -58,6 +89,67 @@
         },
         "all_verified": {
           "type": "boolean"
+        }
+      },
+      "if": {
+        "anyOf": [
+          {
+            "required": [
+              "suspect"
+            ],
+            "properties": {
+              "suspect": {
+                "minimum": 1
+              }
+            }
+          },
+          {
+            "required": [
+              "unsupported"
+            ],
+            "properties": {
+              "unsupported": {
+                "minimum": 1
+              }
+            }
+          },
+          {
+            "required": [
+              "phantom"
+            ],
+            "properties": {
+              "phantom": {
+                "minimum": 1
+              }
+            }
+          },
+          {
+            "required": [
+              "unverified"
+            ],
+            "properties": {
+              "unverified": {
+                "minimum": 1
+              }
+            }
+          },
+          {
+            "required": [
+              "total"
+            ],
+            "properties": {
+              "total": {
+                "const": 0
+              }
+            }
+          }
+        ]
+      },
+      "then": {
+        "properties": {
+          "all_verified": {
+            "const": false
+          }
         }
       },
       "additionalProperties": false
@@ -88,6 +180,9 @@
               "europepmc",
               "biorxiv",
               "arxiv",
+              "crossref",
+              "epmc",
+              "ctgov",
               "unknown"
             ]
           },
@@ -95,6 +190,8 @@
             "type": "string",
             "enum": [
               "verified",
+              "suspect-title-match",
+              "unsupported-claim",
               "phantom",
               "unverified"
             ],
@@ -107,16 +204,31 @@
               "not_found",
               "title_mismatch",
               "network_error",
-              "timeout"
+              "timeout",
+              "claim_supported",
+              "claim_not_supported",
+              "no_claim_context",
+              "no_source_text",
+              "insufficient_evidence",
+              "ungrounded_quote",
+              "claim_limit_exceeded",
+              "claim_check_unavailable",
+              "claim_check_error"
             ],
             "description": "Diagnostic reason for status."
           },
           "claimed_title": {
-            "type": "string",
+            "type": [
+              "string",
+              "null"
+            ],
             "description": "Title claimed in document, if present."
           },
           "resolved_title": {
-            "type": "string",
+            "type": [
+              "string",
+              "null"
+            ],
             "description": "Canonical title returned by scholarly API."
           },
           "title_match": {
@@ -134,21 +246,286 @@
             "maximum": 1.0
           },
           "verified_via": {
-            "type": "string",
-            "description": "API service that resolved the citation (e.g. ncbi, europepmc, cache)."
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "API service or endpoint URL that resolved the citation (e.g. ncbi, europepmc, cache)."
           },
           "url": {
-            "type": "string",
+            "type": [
+              "string",
+              "null"
+            ],
             "format": "uri"
           },
           "error": {
-            "type": "string",
+            "type": [
+              "string",
+              "null"
+            ],
             "description": "Error details if status is phantom or unverified."
+          },
+          "claim": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Extracted claim text evaluated when claim_check_enabled is true."
+          },
+          "evidence_role": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Evidence role recorded during claim-level verification."
+          },
+          "text_source": {
+            "type": "string",
+            "enum": [
+              "none",
+              "abstract",
+              "pmc_fulltext",
+              "trial_summary"
+            ],
+            "description": "Source text tier retrieved for claim-level verification."
+          },
+          "claim_check": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "verdict",
+              "rationale",
+              "evidence_quote",
+              "quote_verified",
+              "text_source",
+              "text_truncated",
+              "fulltext_attempted",
+              "model",
+              "error"
+            ],
+            "properties": {
+              "verdict": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "supported",
+                  "unsupported",
+                  "insufficient",
+                  null
+                ]
+              },
+              "rationale": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "evidence_quote": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "quote_verified": {
+                "type": "boolean"
+              },
+              "text_source": {
+                "type": "string",
+                "enum": [
+                  "none",
+                  "abstract",
+                  "pmc_fulltext",
+                  "trial_summary"
+                ]
+              },
+              "text_truncated": {
+                "type": "boolean"
+              },
+              "fulltext_attempted": {
+                "type": "boolean"
+              },
+              "model": {
+                "type": "string"
+              },
+              "error": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "additionalProperties": false
           }
         },
+        "allOf": [
+          {
+            "if": {
+              "required": [
+                "status",
+                "claim_check"
+              ],
+              "properties": {
+                "status": {
+                  "const": "verified"
+                },
+                "claim_check": {
+                  "type": "object"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "reason"
+              ],
+              "properties": {
+                "reason": {
+                  "const": "claim_supported"
+                },
+                "claim_check": {
+                  "properties": {
+                    "verdict": {
+                      "const": "supported"
+                    },
+                    "quote_verified": {
+                      "const": true
+                    },
+                    "text_source": {
+                      "enum": [
+                        "abstract",
+                        "pmc_fulltext",
+                        "trial_summary"
+                      ]
+                    },
+                    "evidence_quote": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "error": {
+                      "type": "null"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "required": [
+                "status"
+              ],
+              "properties": {
+                "status": {
+                  "const": "verified"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "reason": {
+                  "enum": [
+                    "ok",
+                    "claim_supported"
+                  ]
+                }
+              }
+            }
+          }
+        ],
         "additionalProperties": false
       }
     }
   },
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "schema"
+        ]
+      },
+      "then": {
+        "required": [
+          "target_sha256",
+          "claim_check_enabled",
+          "extraction_basis"
+        ],
+        "properties": {
+          "summary": {
+            "required": [
+              "suspect",
+              "unsupported"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "claim_check_enabled"
+        ],
+        "properties": {
+          "claim_check_enabled": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "citations": {
+            "items": {
+              "if": {
+                "properties": {
+                  "status": {
+                    "const": "verified"
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "reason",
+                  "claim_check"
+                ],
+                "properties": {
+                  "reason": {
+                    "const": "claim_supported"
+                  },
+                  "claim_check": {
+                    "type": "object",
+                    "properties": {
+                      "verdict": {
+                        "const": "supported"
+                      },
+                      "quote_verified": {
+                        "const": true
+                      },
+                      "text_source": {
+                        "enum": [
+                          "abstract",
+                          "pmc_fulltext",
+                          "trial_summary"
+                        ]
+                      },
+                      "evidence_quote": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "error": {
+                        "type": "null"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
   "additionalProperties": false
 }

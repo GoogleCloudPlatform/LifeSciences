@@ -23,7 +23,8 @@ A file (JSON, Markdown, or text) containing citations or references.
 |---|---|---|
 | Are the citations in this document real? | `oase cite verify <FILE>` | `raw/literature/<slug>.citations.json` |
 | Do the cited papers support each claim? | `oase cite verify <FILE> --check-claims` | `raw/literature/<slug>.citations.json` |
-| What is the verification assessment? | `oase cite analyze --from raw/literature/` | `raw/literature/<slug>.analysis.json` |
+| Are a Hypex hypothesis's citations real? | `oase cite verify <run-dir>/hypotheses/H-XXXX.json --hypex-run <run-dir>` | `<run-dir>/citations/H-XXXX.json` (sidecar in `<run-dir>/meta/citations/H-XXXX.meta.json`; analyze runs via `oase hypex ingest` / `oase hypex analyze`) |
+| What is the verification assessment? | `oase cite analyze --from raw/literature/` | `raw/literature/<slug>.analysis.json` (in-project manifests only) |
 
 `--check-claims` fetches abstracts (or ClinicalTrials.gov study summaries), falls back to open-access PubMed Central full-text XML when the abstract is missing or inconclusive, and evaluates claim support with Gemini via `google-genai` (`--claim-model` / `OASE_CLAIM_CHECK_MODEL`, default `gemini-4-hydrogen`, bounded by `--max-claims` defaulting to 50, honoring `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_GENAI_USE_ENTERPRISE=true`, or legacy `GOOGLE_GENAI_USE_VERTEXAI=true` credentials).
 

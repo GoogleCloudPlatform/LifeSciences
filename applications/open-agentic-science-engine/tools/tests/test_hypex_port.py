@@ -122,3 +122,26 @@ def test_oase_workorder_boundary_dispatches_only_the_supervisor() -> None:
 
     assert "| `hypex-supervisor` | Complete Hypex exploration subgraph" in controller
     assert "| `hypex-tournament` | Hypothesis-explorer tournament" not in controller
+
+
+def test_ported_hypex_citation_verify_targets_run_directory() -> None:
+    files = [TEMPLATES / role / "agents.md" for role in ROLE_SKILLS]
+    files.extend(
+        SKILLS / name / "SKILL.md"
+        for name in {skill for skills in ROLE_SKILLS.values() for skill in skills}
+    )
+    read_only_meta_review = {
+        TEMPLATES / "hypex-meta-review" / "agents.md",
+        SKILLS / "meta-review-protocol" / "SKILL.md",
+    }
+    hyp_verify_re = re.compile(r'oase cite verify "?<run-dir>/hypotheses/[^\n`]+')
+    for path in files:
+        text = path.read_text(encoding="utf-8")
+        assert "--out raw/citations" not in text, str(path)
+        expected_flag = (
+            '--out "raw/literature/meta-review/<run-id>"'
+            if path in read_only_meta_review
+            else "--hypex-run <run-dir>"
+        )
+        for match in hyp_verify_re.findall(text):
+            assert expected_flag in match, f"{path}: {match}"

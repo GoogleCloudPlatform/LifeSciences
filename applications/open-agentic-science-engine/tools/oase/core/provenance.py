@@ -1089,6 +1089,16 @@ class Sidecar:
         )
         return path
 
+    def add_output_bytes(self, name: str, data: bytes) -> None:
+        """Record an output digest and size directly from serialized bytes."""
+        self.outputs.append(
+            {
+                "path": name,
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "bytes": len(data),
+            }
+        )
+
     def warn(self, message: str, code: str | None = None) -> None:
         """Record a warning; with `code`, also mark it a mandatory relay.
 
@@ -1163,7 +1173,7 @@ def _get_project_root() -> Path | None:
         return None
 
 
-def _normalize_source(source: str | Path) -> str:
+def _normalize_source(source: str | Path, *, project_root: Path | None = None) -> str:
     """Normalize a source reference to a project-relative path string.
 
     Handles four cases:
@@ -1183,21 +1193,23 @@ def _normalize_source(source: str | Path) -> str:
     source_str = str(source)
     is_path_obj = isinstance(source, Path)
 
-    project_root = _get_project_root()
-    if project_root is None:
+    resolved_root = (
+        project_root.resolve() if project_root is not None else _get_project_root()
+    )
+    if resolved_root is None:
         return source_str
 
     source_path = Path(source_str)
 
     # Case 1: absolute path → make relative to project root.
     if source_path.is_absolute():
-        resolved = source_path.resolve()
-        if not resolved.is_relative_to(project_root):
+        resolved = confine_path(resolved_root, source_path)
+        if resolved is None:
             raise ArtifactError(
                 f"source path escapes project root: {source}",
-                detail=f"resolved to {resolved}, project root is {project_root}",
+                detail=f"project root is {resolved_root}",
             )
-        return str(resolved.relative_to(project_root))
+        return str(resolved.relative_to(resolved_root))
 
     # Case 2: bare filename (no directory component).
     if "/" not in source_str and "\\" not in source_str:
@@ -1207,21 +1219,21 @@ def _normalize_source(source: str | Path) -> str:
             from .context import ARTIFACT_DIRS
 
             for rel_dir in sorted(set(ARTIFACT_DIRS.values())):
-                candidate = project_root / rel_dir / source_str
-                if candidate.is_file():
+                candidate = resolved_root / rel_dir / source_str
+                if (
+                    confine_path(resolved_root, candidate) is not None
+                    and is_safe_to_open(candidate)
+                    and candidate.is_file()
+                ):
                     return str(Path(rel_dir) / source_str)
         # Not found in artifact dirs or not a filename — return as-is.
         return source_str
 
     # Case 3: relative path with directory components — verify containment.
-    try:
-        resolved = (project_root / source_path).resolve()
-    except (ValueError, RuntimeError):
-        return source_str
-    if not resolved.is_relative_to(project_root):
+    if confine_path(resolved_root, source_path) is None:
         raise ArtifactError(
             f"source path escapes project root: {source}",
-            detail=f"resolved to {resolved}, project root is {project_root}",
+            detail=f"project root is {resolved_root}",
         )
 
     return source_str
@@ -1241,6 +1253,8 @@ def write_analysis(
     mandatory_relays: list[dict[str, str]] | None = None,
     suppress_warnings: bool = False,
     capability_state: dict[str, str] | None = None,
+    project_root: Path | None = None,
+    source_sha256: str | None = None,
 ) -> Path:
     """Write a phase-2 `.analysis.json` record.
 
@@ -1278,22 +1292,28 @@ def write_analysis(
             detail="symlink exploitation guard",
         )
 
-    project_root = _get_project_root()
-    if project_root is not None:
-        if confine_path(project_root, path) is None:
+    resolved_root = (
+        project_root.resolve() if project_root is not None else _get_project_root()
+    )
+    if resolved_root is not None:
+        if confine_path(resolved_root, path) is None:
             raise Refusal(
                 f"refusing to write analysis outside project root: {path}",
                 detail="path confinement guard",
             )
 
-    # Compute digest from the original source value (which may be an
-    # absolute path or Path object) before normalising to a relative
-    # string, so the digest resolves against the filesystem as the
-    # caller saw it.
-    source_digest = _source_digest(str(source))
-
-    # Normalise source to a project-relative string.
-    source = _normalize_source(source)
+    # Validate containment before hashing against resolved_root so relative
+    # source strings never resolve against an unrelated process CWD.
+    normalized_source = _normalize_source(source, project_root=resolved_root)
+    digest_target = (
+        str(resolved_root / normalized_source)
+        if resolved_root is not None
+        else str(source)
+    )
+    source_digest = (
+        source_sha256 if source_sha256 is not None else _source_digest(digest_target)
+    )
+    source = normalized_source
 
     tc = check_integrity()
     record: dict[str, Any] = {
@@ -1342,7 +1362,12 @@ def write_analysis(
     if cross_wo_relay:
         record.setdefault("mandatory_relays", []).append(cross_wo_relay)
 
-    if _may_write(path, record, suppress_warnings=suppress_warnings):
+    if _may_write(
+        path,
+        record,
+        suppress_warnings=suppress_warnings,
+        project_root=resolved_root,
+    ):
         path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     return path
 
@@ -1364,7 +1389,9 @@ def _source_digest(source: str) -> str | None:
     return None
 
 
-def _comparable(record: dict[str, Any]) -> dict[str, Any]:
+def _comparable(
+    record: dict[str, Any], *, project_root: Path | None = None
+) -> dict[str, Any]:
     """Prepare an analysis record for equality comparison.
 
     Strips volatile fields and normalises fields whose notation may
@@ -1383,7 +1410,11 @@ def _comparable(record: dict[str, Any]) -> dict[str, Any]:
     # paths for the same file compare equal.  _normalize_source() is
     # idempotent: already-relative paths pass through unchanged.
     if "source" in out:
-        out["source"] = _normalize_source(out["source"])
+        out["source"] = (
+            _normalize_source(out["source"], project_root=project_root)
+            if project_root is not None
+            else _normalize_source(out["source"])
+        )
 
     # Old records written before #130 lack record_type.  New records
     # always carry record_type='analysis'.  Default the absent field so
@@ -1495,7 +1526,11 @@ def _emit_volatile_stamp_warning(
 
 
 def _may_write(
-    path: Path, record: dict[str, Any], *, suppress_warnings: bool = False
+    path: Path,
+    record: dict[str, Any],
+    *,
+    suppress_warnings: bool = False,
+    project_root: Path | None = None,
 ) -> bool:
     """Decide whether this analysis may land at this path.
 
@@ -1544,8 +1579,8 @@ def _may_write(
 
     try:
         records_agree = isinstance(existing, dict) and _comparable(
-            existing
-        ) == _comparable(record)
+            existing, project_root=project_root
+        ) == _comparable(record, project_root=project_root)
     except ArtifactError:
         records_agree = False
 

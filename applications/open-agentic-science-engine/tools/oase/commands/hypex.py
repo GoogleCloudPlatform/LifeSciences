@@ -38,6 +38,8 @@ import hashlib
 import io
 import json
 import os
+import stat
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -53,10 +55,19 @@ from ..common import (
     resolve_artifact,
 )
 from ..core import provenance
-from ..core.errors import ArtifactError, SchemaError, ThresholdError
+from ..core.errors import ArtifactError, Refusal, SchemaError, ThresholdError
 from ..core.output import Emitter
 from ..core.paths import is_safe_to_open
-from .cite import _format_id_list, _parse_nonneg_count, _reconcile_manifest_counts
+from .cite import (
+    _ID_CONTROL_RE,
+    _MAX_SIDECAR_BYTES,
+    _format_id_list,
+    _open_dir_fd,
+    _open_subdir_fd,
+    _parse_nonneg_count,
+    _read_regular_bytes_in_dir_fd,
+    _reconcile_manifest_counts,
+)
 
 TOOL = "hypex"
 ARTIFACT_CLASS = "hypotheses"
@@ -115,6 +126,144 @@ def _walk_json_dir(directory: Path) -> list[tuple[Path, dict]]:
                 # Schema-invalid files are recorded in _schema_validation
                 results.append((f, {}))
     return results
+
+
+def _walk_json_dir_with_sha256(
+    run_dir: Path, subdir: str, *, run_fd: int | None = None
+) -> tuple[list[tuple[Path, dict]], dict[str, str]]:
+    """Read non-symlink .json objects from *run_dir*/*subdir* once with SHA-256 digests."""
+    results: list[tuple[Path, dict]] = []
+    digests: dict[str, str] = {}
+    with ExitStack() as stack:
+        dir_fd = run_fd
+        if dir_fd is None:
+            try:
+                dir_fd = _open_dir_fd(run_dir)
+            except (ArtifactError, Refusal):
+                return results, digests
+            stack.callback(os.close, dir_fd)
+        try:
+            sub_fd = _open_subdir_fd(dir_fd, (subdir,), create=False, label=run_dir)
+        except (ArtifactError, Refusal):
+            return results, digests
+        if sub_fd is None:
+            return results, digests
+        stack.callback(os.close, sub_fd)
+        directory = run_dir / subdir
+        for name in sorted(os.listdir(sub_fd)):
+            if not name.endswith(".json"):
+                continue
+            try:
+                st = os.lstat(name, dir_fd=sub_fd)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            fpath = directory / name
+            try:
+                raw_bytes = _read_regular_bytes_in_dir_fd(sub_fd, name, fpath)
+            except (FileNotFoundError, Refusal):
+                continue
+            try:
+                data = json.loads(raw_bytes.decode("utf-8"))
+                if isinstance(data, dict):
+                    results.append((fpath, data))
+                    digests[fpath.stem] = hashlib.sha256(raw_bytes).hexdigest()
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                results.append((fpath, {}))
+    return results, digests
+
+
+_OASE_MANIFEST_KEYS = frozenset(
+    {"schema", "claim_check_enabled", "extraction_basis", "target_sha256"}
+)
+_ALLOWED_CITATION_RELAYS = frozenset(
+    {
+        "cite.phantom_citation",
+        "cite.unsupported_claim",
+        "cite.suspect_title_match",
+        "cite.unresolved_offline",
+        "cite.claim_check_incomplete",
+        "cite.extraction_incomplete",
+        "provenance.cross_wo_overwrite",
+    }
+)
+_MAX_AGGREGATED_RELAY_ITEMS = 5
+_MAX_AGGREGATED_RELAY_CHARS = 600
+
+
+def _verify_citation_sidecar(
+    cit_meta_fd: int | None,
+    cit_meta_unsafe: bool,
+    run_dir: Path,
+    h_id: str,
+    manifest_bytes: bytes,
+) -> list[dict[str, str]]:
+    """Verify sibling meta/citations/<h_id>.meta.json when present and extract relays."""
+    if cit_meta_unsafe:
+        raise SchemaError("citation manifest sidecar directory is unsafe")
+    if cit_meta_fd is None:
+        return []
+    meta_name = f"{h_id}.meta.json"
+    meta_display = run_dir / "meta" / "citations" / meta_name
+    try:
+        meta_bytes = _read_regular_bytes_in_dir_fd(
+            cit_meta_fd, meta_name, meta_display, max_bytes=_MAX_SIDECAR_BYTES
+        )
+    except FileNotFoundError:
+        return []
+    except (Refusal, ArtifactError) as exc:
+        raise SchemaError("citation manifest sidecar is unreadable") from exc
+    try:
+        meta_obj = json.loads(meta_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SchemaError("citation manifest sidecar is not valid JSON") from exc
+    if not isinstance(meta_obj, dict):
+        raise SchemaError("citation manifest sidecar must be a JSON object")
+    expected_path = f"citations/{h_id}.json"
+    expected_sha = hashlib.sha256(manifest_bytes).hexdigest()
+    expected_len = len(manifest_bytes)
+    outputs = meta_obj.get("outputs")
+    if not isinstance(outputs, list) or not any(
+        isinstance(entry, dict)
+        and entry.get("path") == expected_path
+        and entry.get("sha256") == expected_sha
+        and isinstance(entry.get("bytes"), int)
+        and not isinstance(entry.get("bytes"), bool)
+        and entry["bytes"] == expected_len
+        for entry in outputs
+    ):
+        raise SchemaError("citation manifest sidecar digest mismatch")
+    raw_relays = meta_obj.get("mandatory_relays", [])
+    if not isinstance(raw_relays, list) or len(raw_relays) > len(
+        _ALLOWED_CITATION_RELAYS
+    ):
+        raise SchemaError(
+            "citation manifest sidecar mandatory_relays is invalid or oversized"
+        )
+    seen_codes: set[str] = set()
+    parsed_relays: list[dict[str, str]] = []
+    for item in raw_relays:
+        if not isinstance(item, dict):
+            raise SchemaError("citation manifest sidecar relay must be an object")
+        raw_code = item.get("code")
+        raw_msg = item.get("message")
+        if not isinstance(raw_code, str) or not isinstance(raw_msg, str):
+            raise SchemaError("citation manifest sidecar relay fields must be strings")
+        code = " ".join(_ID_CONTROL_RE.sub(" ", raw_code).split())[:100]
+        message = " ".join(_ID_CONTROL_RE.sub(" ", raw_msg).split())[:500]
+        if (
+            not message
+            or code not in _ALLOWED_CITATION_RELAYS
+            or code not in provenance.RELAY_CODES
+            or code in seen_codes
+        ):
+            raise SchemaError(
+                "citation manifest sidecar contains disallowed, duplicate, or empty relay"
+            )
+        seen_codes.add(code)
+        parsed_relays.append({"code": code, "hypothesis_id": h_id, "message": message})
+    return parsed_relays
 
 
 def _validate_hypothesis(data: dict) -> list[str]:
@@ -229,6 +378,9 @@ def _build_hypex_record(
     pacing: dict | None,
     run_yaml: dict | None,
     progress: dict | None,
+    hypothesis_sha256: dict[str, str] | None = None,
+    citation_relays: list[dict[str, str]] | None = None,
+    run_fd: int | None = None,
 ) -> dict[str, Any]:
     """Build the full oase.hypex.v1 normalised record."""
     run_id = os.environ.get("OASE_RUN_ID", "")
@@ -306,121 +458,210 @@ def _build_hypex_record(
             result[axis] = round(sum(vals) / len(vals), 2) if vals else None
         return result
 
-    # Build per-hypothesis list
+    # Build per-hypothesis list using dir_fd-pinned reads for citations/ and sidecars.
     hyp_list = []
-    for h_id in sorted(hypotheses.keys()):
-        h = hypotheses[h_id]
-        rating_rec = ratings_per_h.get(h_id, {})
-        avg = _avg_scores(h_id)
-
-        # Citation info from reviews' citation data
-        h_reviews = [r for r in reviews if r.get("hypothesis_id") == h_id]
-        phantom_count = 0
-        verified_count = 0
-        total_citations = 0
-        suspect_count = 0
-        unsupported_count = 0
-        unverified_count = 0
-        manifest_present = False
-
-        for r in h_reviews:
-            pc = r.get("phantom_citations", [])
-            if isinstance(pc, list):
-                phantom_count += len(pc)
-            vc = r.get("verified_citations", [])
-            if isinstance(vc, list):
-                verified_count += len(vc)
-            if r.get("citation_manifest"):
-                manifest_present = True
-
-        # Check for citation manifests in citations/ directory
-        citations_dir = run_dir / "citations"
-        cite_manifest_path = citations_dir / f"{h_id}.json"
-        if cite_manifest_path.is_file() and is_safe_to_open(cite_manifest_path):
+    with ExitStack() as cite_stack:
+        cit_dir_fd: int | None = None
+        cit_dir_unsafe = False
+        cit_meta_fd: int | None = None
+        cit_meta_unsafe = False
+        pinned_run_fd = run_fd
+        if pinned_run_fd is None:
             try:
-                manifest = _read_json_file(cite_manifest_path, "citation manifest")
-                # Vendored Hypex manifests omit "schema"; reject unrecognized values when present.
-                if not isinstance(manifest, dict) or (
-                    "schema" in manifest
-                    and manifest["schema"] != "oase.citation-manifest.v1"
-                ):
-                    raise SchemaError(
-                        "citation manifest must be a citation-manifest JSON object"
-                    )
-                summary = manifest.get("summary")
-                citations_list = manifest.get("citations")
-                if not isinstance(summary, dict) or (
-                    "total" not in summary and not isinstance(citations_list, list)
-                ):
-                    raise SchemaError(
-                        "citation manifest must include a summary with total or a citations list"
-                    )
-                counts = _reconcile_manifest_counts(
-                    summary,
-                    citations_list,
-                    require_citations_list=False,
+                pinned_run_fd = _open_dir_fd(run_dir)
+            except (ArtifactError, Refusal):
+                cit_dir_unsafe = True
+                cit_meta_unsafe = True
+            else:
+                cite_stack.callback(os.close, pinned_run_fd)
+        if pinned_run_fd is not None:
+            try:
+                cit_dir_fd = _open_subdir_fd(
+                    pinned_run_fd, ("citations",), create=False, label=run_dir
                 )
-                total_citations = counts["total"]
-                suspect_count = counts["suspect"]
-                unsupported_count = counts["unsupported"]
-                unverified_count = counts["unverified"]
-                verified_count = max(verified_count, counts["verified"])
-                phantom_count = max(phantom_count, counts["phantom"])
-                manifest_present = True  # Only after successful parse and validation
-            except SchemaError:
+            except (ArtifactError, Refusal):
+                cit_dir_unsafe = True
+            if cit_dir_fd is not None:
+                cite_stack.callback(os.close, cit_dir_fd)
+            try:
+                cit_meta_fd = _open_subdir_fd(
+                    pinned_run_fd, ("meta", "citations"), create=False, label=run_dir
+                )
+            except (ArtifactError, Refusal):
+                cit_meta_unsafe = True
+            if cit_meta_fd is not None:
+                cite_stack.callback(os.close, cit_meta_fd)
+
+        for h_id in sorted(hypotheses.keys()):
+            h = hypotheses[h_id]
+            rating_rec = ratings_per_h.get(h_id, {})
+            avg = _avg_scores(h_id)
+
+            # Citation info from reviews' citation data
+            h_reviews = [r for r in reviews if r.get("hypothesis_id") == h_id]
+            phantom_count = 0
+            verified_count = 0
+            total_citations = 0
+            suspect_count = 0
+            unsupported_count = 0
+            unverified_count = 0
+            manifest_present = False
+
+            for r in h_reviews:
+                pc = r.get("phantom_citations", [])
+                if isinstance(pc, list):
+                    phantom_count += len(pc)
+                vc = r.get("verified_citations", [])
+                if isinstance(vc, list):
+                    verified_count += len(vc)
+
+            # Check for citation manifests in pinned citations/ directory
+            if cit_dir_unsafe:
                 manifest_present = False
-                total_citations = 0
-                suspect_count = 0
-                unsupported_count = 0
-                unverified_count = 0
+            elif cit_dir_fd is not None:
+                manifest_name = f"{h_id}.json"
+                manifest_display = run_dir / "citations" / manifest_name
+                manifest_bytes: bytes | None = None
+                try:
+                    manifest_bytes = _read_regular_bytes_in_dir_fd(
+                        cit_dir_fd, manifest_name, manifest_display
+                    )
+                except FileNotFoundError:
+                    manifest_bytes = None
+                except (Refusal, ArtifactError):
+                    manifest_bytes = None
+                    manifest_present = False
+                if manifest_bytes is not None:
+                    try:
+                        try:
+                            manifest = json.loads(manifest_bytes.decode("utf-8"))
+                        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                            raise SchemaError(
+                                f"citation manifest is not valid JSON: {manifest_name}"
+                            ) from exc
+                        if (
+                            not isinstance(manifest, dict)
+                            or (
+                                "schema" in manifest
+                                and manifest["schema"] != "oase.citation-manifest.v1"
+                            )
+                            or manifest.get("target_id") != h_id
+                        ):
+                            raise SchemaError(
+                                "citation manifest must be a citation-manifest JSON object"
+                            )
+                        expected_rel = f"hypotheses/{h_id}.json"
+                        target_file = manifest.get("target_file")
+                        is_oase = bool(_OASE_MANIFEST_KEYS.intersection(manifest)) or (
+                            isinstance(manifest.get("verifier"), str)
+                            and manifest["verifier"].startswith("oase-cite/")
+                        )
+                        if is_oase:
+                            expected_sha = (
+                                hypothesis_sha256.get(h_id)
+                                if hypothesis_sha256 is not None
+                                else None
+                            )
+                            if (
+                                target_file != expected_rel
+                                or not isinstance(manifest.get("target_sha256"), str)
+                                or expected_sha is None
+                                or manifest["target_sha256"] != expected_sha
+                            ):
+                                raise SchemaError(
+                                    "OASE citation manifest failed target binding check"
+                                )
+                        elif not isinstance(target_file, str) or target_file not in (
+                            expected_rel,
+                            (run_dir / expected_rel).as_posix(),
+                        ):
+                            raise SchemaError(
+                                "citation manifest target_file does not match hypothesis"
+                            )
+                        parsed_relays = _verify_citation_sidecar(
+                            cit_meta_fd,
+                            cit_meta_unsafe,
+                            run_dir,
+                            h_id,
+                            manifest_bytes,
+                        )
+                        summary = manifest.get("summary")
+                        citations_list = manifest.get("citations")
+                        if not isinstance(summary, dict) or (
+                            "total" not in summary
+                            and not isinstance(citations_list, list)
+                        ):
+                            raise SchemaError(
+                                "citation manifest must include a summary with total or a citations list"
+                            )
+                        counts = _reconcile_manifest_counts(
+                            summary,
+                            citations_list,
+                            require_citations_list=False,
+                        )
+                        total_citations = counts["total"]
+                        suspect_count = counts["suspect"]
+                        unsupported_count = counts["unsupported"]
+                        unverified_count = counts["unverified"]
+                        verified_count = max(verified_count, counts["verified"])
+                        phantom_count = max(phantom_count, counts["phantom"])
+                        if citation_relays is not None:
+                            citation_relays.extend(parsed_relays)
+                        manifest_present = True
+                    except SchemaError:
+                        manifest_present = False
+                        total_citations = 0
+                        suspect_count = 0
+                        unsupported_count = 0
+                        unverified_count = 0
 
-        # Lineage
-        lineage = h.get("lineage", {})
-        if not isinstance(lineage, dict):
-            lineage = {}
-        citation_delta = lineage.get("citation_delta", {})
-        citation_delta_compliant = (
-            citation_delta.get("compliant", True)
-            if isinstance(citation_delta, dict)
-            else True
-        )
+            # Lineage
+            lineage = h.get("lineage", {})
+            if not isinstance(lineage, dict):
+                lineage = {}
+            citation_delta = lineage.get("citation_delta", {})
+            citation_delta_compliant = (
+                citation_delta.get("compliant", True)
+                if isinstance(citation_delta, dict)
+                else True
+            )
 
-        # Composite is only set when --composite was used; default null
-        composite_val = None  # populated below if composite data exists
+            # Composite is only set when --composite was used; default null
+            composite_val = None  # populated below if composite data exists
 
-        hyp_list.append(
-            {
-                "id": h_id,
-                "title": h.get("title", ""),
-                "status": h.get("status", ""),
-                "cluster": h.get("cluster"),
-                "elo": rating_rec.get("elo"),
-                "matches": rating_rec.get("matches", 0),
-                "wins": rating_rec.get("wins", 0),
-                "draws": rating_rec.get("draws", 0),
-                "composite": composite_val,
-                "scores": avg,
-                "n_reviews": len(h_reviews),
-                "citations": {
-                    "total": total_citations,
-                    "verified": verified_count,
-                    "suspect": suspect_count,
-                    "unsupported": unsupported_count,
-                    "phantom": phantom_count,
-                    "unverified": unverified_count,
-                    "manifest_present": manifest_present,
-                },
-                "lineage": {
-                    "parents": lineage.get("parents", []),
-                    "operator": lineage.get("operator", "null"),
-                    "citation_delta_compliant": citation_delta_compliant,
-                },
-                "prose": {
-                    "statement": h.get("statement", ""),
-                    "mechanism": h.get("mechanism", ""),
-                },
-            }
-        )
+            hyp_list.append(
+                {
+                    "id": h_id,
+                    "title": h.get("title", ""),
+                    "status": h.get("status", ""),
+                    "cluster": h.get("cluster"),
+                    "elo": rating_rec.get("elo"),
+                    "matches": rating_rec.get("matches", 0),
+                    "wins": rating_rec.get("wins", 0),
+                    "draws": rating_rec.get("draws", 0),
+                    "composite": composite_val,
+                    "scores": avg,
+                    "n_reviews": len(h_reviews),
+                    "citations": {
+                        "total": total_citations,
+                        "verified": verified_count,
+                        "suspect": suspect_count,
+                        "unsupported": unsupported_count,
+                        "phantom": phantom_count,
+                        "unverified": unverified_count,
+                        "manifest_present": manifest_present,
+                    },
+                    "lineage": {
+                        "parents": lineage.get("parents", []),
+                        "operator": lineage.get("operator", "null"),
+                        "citation_delta_compliant": citation_delta_compliant,
+                    },
+                    "prose": {
+                        "statement": h.get("statement", ""),
+                        "mechanism": h.get("mechanism", ""),
+                    },
+                }
+            )
 
     # Run info from run.yaml
     run_info: dict[str, Any] = {
@@ -546,182 +787,209 @@ def ingest(
             detail=f"looked in {Path.cwd()} and {project.root}",
             remedy="pass an absolute path to the hypex run directory",
         )
-    run_path = run_path.resolve()
-    target_dir = project.artifact_dir(ARTIFACT_CLASS, out)
-
-    # --- Walk the datastore ---
-
-    # Hypotheses
-    hypotheses: dict[str, dict] = {}
-    schema_files_checked = 0
-    schema_files_failed: list[str] = []
-
-    hyp_dir = run_path / "hypotheses"
-    for fpath, data in _walk_json_dir(hyp_dir):
-        schema_files_checked += 1
-        h_id = fpath.stem  # e.g. "H-0042"
-        errors = (
-            _validate_hypothesis(data) if data else [f"empty or invalid: {fpath.name}"]
+    if not is_safe_to_open(run_path):
+        raise Refusal(
+            f"refusing to ingest symlinked run directory: {run_path}",
+            detail="symlink exploitation guard",
         )
-        if errors:
-            schema_files_failed.append(f"{fpath.name}: {'; '.join(errors)}")
-        if data:
-            hypotheses[h_id] = data
+    run_fd = _open_dir_fd(
+        run_path, missing_message=f"run directory not found: {run_dir}"
+    )
+    try:
+        run_path = run_path.resolve()
+        target_dir = project.artifact_dir(ARTIFACT_CLASS, out)
 
-    # Quarantine
-    quarantine: dict[str, dict] = {}
-    q_dir = run_path / "quarantine"
-    for fpath, data in _walk_json_dir(q_dir):
-        schema_files_checked += 1
-        q_id = fpath.stem
-        errors = (
-            _validate_hypothesis(data) if data else [f"empty or invalid: {fpath.name}"]
+        # --- Walk the datastore ---
+        # Hypotheses
+        hypotheses: dict[str, dict] = {}
+        schema_files_checked = 0
+        schema_files_failed: list[str] = []
+
+        hyp_dir = run_path / "hypotheses"
+        hyp_entries, hypothesis_sha256 = _walk_json_dir_with_sha256(
+            run_path, "hypotheses", run_fd=run_fd
         )
-        if errors:
-            schema_files_failed.append(f"quarantine/{fpath.name}: {'; '.join(errors)}")
-        if data:
-            quarantine[q_id] = data
+        for fpath, data in hyp_entries:
+            schema_files_checked += 1
+            h_id = fpath.stem  # e.g. "H-0042"
+            errors = (
+                _validate_hypothesis(data)
+                if data
+                else [f"empty or invalid: {fpath.name}"]
+            )
+            if errors:
+                schema_files_failed.append(f"{fpath.name}: {'; '.join(errors)}")
+            if data:
+                hypotheses[h_id] = data
 
-    # Matches
-    matches: list[dict] = []
-    match_dir = run_path / "matches"
-    for fpath, data in _walk_json_dir(match_dir):
-        schema_files_checked += 1
-        errors = _validate_match(data) if data else [f"empty or invalid: {fpath.name}"]
-        if errors:
-            schema_files_failed.append(f"matches/{fpath.name}: {'; '.join(errors)}")
-        if data:
-            matches.append(data)
+        # Quarantine
+        quarantine: dict[str, dict] = {}
+        q_dir = run_path / "quarantine"
+        for fpath, data in _walk_json_dir(q_dir):
+            schema_files_checked += 1
+            q_id = fpath.stem
+            errors = (
+                _validate_hypothesis(data)
+                if data
+                else [f"empty or invalid: {fpath.name}"]
+            )
+            if errors:
+                schema_files_failed.append(
+                    f"quarantine/{fpath.name}: {'; '.join(errors)}"
+                )
+            if data:
+                quarantine[q_id] = data
 
-    # Reviews
-    reviews: list[dict] = []
-    review_dir = run_path / "reviews"
-    for fpath, data in _walk_json_dir(review_dir):
-        schema_files_checked += 1
-        errors = _validate_review(data) if data else [f"empty or invalid: {fpath.name}"]
-        if errors:
-            schema_files_failed.append(f"reviews/{fpath.name}: {'; '.join(errors)}")
-        if data:
-            reviews.append(data)
+        # Matches
+        matches: list[dict] = []
+        match_dir = run_path / "matches"
+        for fpath, data in _walk_json_dir(match_dir):
+            schema_files_checked += 1
+            errors = (
+                _validate_match(data) if data else [f"empty or invalid: {fpath.name}"]
+            )
+            if errors:
+                schema_files_failed.append(f"matches/{fpath.name}: {'; '.join(errors)}")
+            if data:
+                matches.append(data)
 
-    schema_validation = {
-        "files_checked": schema_files_checked,
-        "files_failed": schema_files_failed,
-    }
+        # Reviews
+        reviews: list[dict] = []
+        review_dir = run_path / "reviews"
+        for fpath, data in _walk_json_dir(review_dir):
+            schema_files_checked += 1
+            errors = (
+                _validate_review(data) if data else [f"empty or invalid: {fpath.name}"]
+            )
+            if errors:
+                schema_files_failed.append(f"reviews/{fpath.name}: {'; '.join(errors)}")
+            if data:
+                reviews.append(data)
 
-    # --- Read meta files ---
+        schema_validation = {
+            "files_checked": schema_files_checked,
+            "files_failed": schema_files_failed,
+        }
 
-    # Ratings — look for the latest epoch-N.json
-    ratings_data: dict | None = None
-    ratings_dir = run_path / "ratings"
-    if ratings_dir.is_dir():
-        rating_files = sorted(
-            [
-                f
-                for f in ratings_dir.iterdir()
-                if f.name.startswith("epoch-")
-                and f.suffix == ".json"
-                and is_safe_to_open(f)
-            ],
-            key=lambda f: f.name,
+        # --- Read meta files ---
+
+        # Ratings — look for the latest epoch-N.json
+        ratings_data: dict | None = None
+        ratings_dir = run_path / "ratings"
+        if ratings_dir.is_dir():
+            rating_files = sorted(
+                [
+                    f
+                    for f in ratings_dir.iterdir()
+                    if f.name.startswith("epoch-")
+                    and f.suffix == ".json"
+                    and is_safe_to_open(f)
+                ],
+                key=lambda f: f.name,
+            )
+            if rating_files:
+                try:
+                    ratings_data = _read_json_file(rating_files[-1], "ratings")
+                except SchemaError:
+                    pass
+
+        ratings_per_h = (
+            ratings_data.get("ratings", {})
+            if ratings_data and isinstance(ratings_data.get("ratings"), dict)
+            else {}
         )
-        if rating_files:
+
+        # run.yaml
+        run_yaml: dict | None = None
+        run_yaml_path = run_path / "run.yaml"
+        if run_yaml_path.is_file() and is_safe_to_open(run_yaml_path):
             try:
-                ratings_data = _read_json_file(rating_files[-1], "ratings")
+                import yaml
+
+                run_yaml = yaml.safe_load(run_yaml_path.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+
+        # meta/termination.json
+        termination: dict[str, Any] = {
+            "reason": "aborted",
+            "epoch_reached": 0,
+            "declared": False,
+        }
+        term_path = run_path / "meta" / "termination.json"
+        if term_path.is_file() and is_safe_to_open(term_path):
+            try:
+                term_data = _read_json_file(term_path, "termination")
+                if isinstance(term_data, dict):
+                    termination = {
+                        "reason": term_data.get("reason", "aborted"),
+                        "epoch_reached": term_data.get("epoch_reached", 0),
+                        "declared": True,
+                    }
             except SchemaError:
                 pass
 
-    ratings_per_h = (
-        ratings_data.get("ratings", {})
-        if ratings_data and isinstance(ratings_data.get("ratings"), dict)
-        else {}
-    )
+        # meta/roster.ndjson
+        roster: list[dict] = []
+        roster_path = run_path / "meta" / "roster.ndjson"
+        if roster_path.is_file() and is_safe_to_open(roster_path):
+            try:
+                for line in roster_path.read_text(encoding="utf-8").splitlines():
+                    line = line.strip()
+                    if line:
+                        roster.append(json.loads(line))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                pass
 
-    # run.yaml
-    run_yaml: dict | None = None
-    run_yaml_path = run_path / "run.yaml"
-    if run_yaml_path.is_file() and is_safe_to_open(run_yaml_path):
-        try:
-            import yaml
+        # meta/progress.json
+        progress: dict | None = None
+        progress_path = run_path / "meta" / "progress.json"
+        if progress_path.is_file() and is_safe_to_open(progress_path):
+            try:
+                progress = _read_json_file(progress_path, "progress")
+            except SchemaError:
+                pass
 
-            run_yaml = yaml.safe_load(run_yaml_path.read_text(encoding="utf-8"))
-        except Exception:
-            pass
+        # meta/pacing.json — read but not used in ingest, carried into the record
+        pacing: dict | None = None
+        pacing_path = run_path / "meta" / "pacing.json"
+        if pacing_path.is_file() and is_safe_to_open(pacing_path):
+            try:
+                pacing = _read_json_file(pacing_path, "pacing")
+            except SchemaError:
+                pass
 
-    # meta/termination.json
-    termination: dict[str, Any] = {
-        "reason": "aborted",
-        "epoch_reached": 0,
-        "declared": False,
-    }
-    term_path = run_path / "meta" / "termination.json"
-    if term_path.is_file() and is_safe_to_open(term_path):
-        try:
-            term_data = _read_json_file(term_path, "termination")
-            if isinstance(term_data, dict):
-                termination = {
-                    "reason": term_data.get("reason", "aborted"),
-                    "epoch_reached": term_data.get("epoch_reached", 0),
-                    "declared": True,
-                }
-        except SchemaError:
-            pass
+        # --- Compute integrity ---
+        integrity = _compute_integrity(
+            hypotheses,
+            matches,
+            reviews,
+            ratings_per_h,
+            quarantine,
+        )
 
-    # meta/roster.ndjson
-    roster: list[dict] = []
-    roster_path = run_path / "meta" / "roster.ndjson"
-    if roster_path.is_file() and is_safe_to_open(roster_path):
-        try:
-            for line in roster_path.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if line:
-                    roster.append(json.loads(line))
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            pass
-
-    # meta/progress.json
-    progress: dict | None = None
-    progress_path = run_path / "meta" / "progress.json"
-    if progress_path.is_file() and is_safe_to_open(progress_path):
-        try:
-            progress = _read_json_file(progress_path, "progress")
-        except SchemaError:
-            pass
-
-    # meta/pacing.json — read but not used in ingest, carried into the record
-    pacing: dict | None = None
-    pacing_path = run_path / "meta" / "pacing.json"
-    if pacing_path.is_file() and is_safe_to_open(pacing_path):
-        try:
-            pacing = _read_json_file(pacing_path, "pacing")
-        except SchemaError:
-            pass
-
-    # --- Compute integrity ---
-    integrity = _compute_integrity(
-        hypotheses,
-        matches,
-        reviews,
-        ratings_per_h,
-        quarantine,
-    )
-
-    # --- Build the record ---
-    record = _build_hypex_record(
-        run_dir=run_path,
-        hypotheses=hypotheses,
-        matches=matches,
-        reviews=reviews,
-        ratings_data=ratings_data,
-        quarantine=quarantine,
-        integrity=integrity,
-        schema_validation=schema_validation,
-        termination=termination,
-        roster=roster,
-        pacing=pacing,
-        run_yaml=run_yaml,
-        progress=progress,
-    )
+        # --- Build the record ---
+        citation_relays: list[dict[str, str]] = []
+        record = _build_hypex_record(
+            run_dir=run_path,
+            hypotheses=hypotheses,
+            matches=matches,
+            reviews=reviews,
+            ratings_data=ratings_data,
+            quarantine=quarantine,
+            integrity=integrity,
+            schema_validation=schema_validation,
+            termination=termination,
+            roster=roster,
+            pacing=pacing,
+            run_yaml=run_yaml,
+            progress=progress,
+            hypothesis_sha256=hypothesis_sha256,
+            citation_relays=citation_relays,
+            run_fd=run_fd,
+        )
+    finally:
+        os.close(run_fd)
 
     if not hypotheses:
         raise SchemaError(
@@ -758,6 +1026,26 @@ def ingest(
 
     sidecar.note("hypex_run_id", record["hypex_run_id"])
     sidecar.note("source_sha256", provenance.sha256_file(normalised))
+    grouped_relays: dict[str, list[str]] = {}
+    seen_relay_msgs: dict[str, set[str]] = {}
+    for relay_item in citation_relays:
+        code = relay_item["code"]
+        h_label = _format_id_list([relay_item.get("hypothesis_id", "")], max_items=1)
+        msg = relay_item["message"]
+        tagged = msg if (not h_label or h_label in msg) else f"{h_label}: {msg}"
+        seen = seen_relay_msgs.setdefault(code, set())
+        if tagged not in seen:
+            seen.add(tagged)
+            grouped_relays.setdefault(code, []).append(tagged)
+    for code, messages in grouped_relays.items():
+        shown = messages[:_MAX_AGGREGATED_RELAY_ITEMS]
+        combined = "; ".join(shown)
+        extra = len(messages) - len(shown)
+        if extra > 0:
+            combined = f"{combined} (+{extra} more)"
+        if len(combined) > _MAX_AGGREGATED_RELAY_CHARS:
+            combined = combined[: _MAX_AGGREGATED_RELAY_CHARS - 3] + "..."
+        sidecar.warn(combined, code=code)
 
     if archive_path and archive_path.is_file():
         sidecar.note("archive_sha256", archive_sha)
@@ -947,14 +1235,6 @@ def analyze(
     # --- Relay codes ---
     relays: list[dict[str, str]] = []
 
-    # Carry forward relays from the ingest sidecar
-    meta_path = path.with_name(path.name.replace(".hypex.json", ".meta.json"))
-    if meta_path.is_file():
-        ingest_meta = provenance.read_json(meta_path, "provenance sidecar")
-        for item in ingest_meta.get("mandatory_relays", []) or []:
-            if not any(r["code"] == item.get("code") for r in relays):
-                relays.append(item)
-
     def _fire(code: str, message: str) -> None:
         if not any(r["code"] == code for r in relays):
             relays.append(provenance.relay(code, message))
@@ -1086,6 +1366,22 @@ def analyze(
             f"Pacing was not coordinated (tier={tier}, roster_size={roster_size}). "
             "Retrieval rate may have exceeded upstream limits.",
         )
+
+    # Carry forward non-hypex relays from the ingest sidecar after authoritative
+    # tournament relays are evaluated so forwarded entries cannot preempt them.
+    meta_path = path.with_name(path.name.replace(".hypex.json", ".meta.json"))
+    if meta_path.is_file():
+        ingest_meta = provenance.read_json(meta_path, "provenance sidecar")
+        for item in ingest_meta.get("mandatory_relays", []) or []:
+            if not isinstance(item, dict):
+                continue
+            code = item.get("code")
+            if (
+                isinstance(code, str)
+                and not code.startswith("hypex.")
+                and not any(r["code"] == code for r in relays)
+            ):
+                relays.append(item)
 
     # --- Assessment core (oase.hypothesis-assessment.v1) ---
     source_sha256 = provenance.sha256_file(path)

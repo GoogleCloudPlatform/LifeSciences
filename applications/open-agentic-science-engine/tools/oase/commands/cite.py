@@ -30,11 +30,17 @@ title match is NOT verified.
 
 from __future__ import annotations
 
+import errno
+import fcntl
+import hashlib
 import html
 import json
 import os
 import re
+import secrets
+import stat
 from collections import Counter
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from html.parser import HTMLParser
@@ -55,9 +61,11 @@ from ..common import (
     pass_state,
 )
 from ..core import http, provenance
+from ..core.context import resolve_artifact_subdir
 from ..core.env import CLI_VERSION
 from ..core.errors import ArtifactError, PhaseContractError, Refusal, SchemaError
 from ..core.ncbi import api_key_params
+from ..core.paths import confine_path, is_safe_to_open, sanitize_slug
 from ..core.qps import qps_for_host
 from .pubmed import EUTILS_BASE
 
@@ -739,38 +747,849 @@ def _extract_regex(
 MAX_INPUT_BYTES = 50 * 1024 * 1024  # 50 MB
 
 
-def _extract_citations(
+_DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_FILE_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+_HYPEX_HYPOTHESIS_ID_RE = re.compile(r"\AH-[0-9]{4}\Z")
+_HYPEX_REVIEW_ID_RE = re.compile(r"\AH-[0-9]{4}\.R-[0-9]{2}\Z")
+_ID_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_CLAIM_STATUS_REASONS = _CLAIM_UNVERIFIED_REASONS | frozenset(
+    {"claim_supported", "claim_not_supported"}
+)
+_MAX_RESOLVED_ID_CHARS = 256
+_MAX_ID_PREVIEW_CHARS = 80
+_MAX_SIDECAR_BYTES = 1024 * 1024  # 1 MiB cap for provenance sidecar JSON reads
+_MISSING = object()
+_UNREADABLE = object()
+_MISSING_META = object()
+
+
+def _require_single_segment(name: str) -> None:
+    """Ensure *name* is a single relative path segment safe for POSIX *at calls."""
+    if not name or name in (".", "..") or "/" in name or "\\" in name or "\x00" in name:
+        raise Refusal(
+            f"invalid path segment: {name!r}",
+            detail="dir_fd confinement requires a single relative filename segment",
+        )
+
+
+def _normalize_resolved_id(raw: Any) -> str | None:
+    """Return a cleaned canonical ID from an upstream string or positive int."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        if raw <= 0 or raw.bit_length() > _MAX_RESOLVED_ID_CHARS * 4:
+            return None
+        rendered = str(raw)
+        return rendered if len(rendered) <= _MAX_RESOLVED_ID_CHARS else None
+    if isinstance(raw, str):
+        cleaned = _ID_CONTROL_RE.sub("", raw).strip()
+        if cleaned and len(cleaned) <= _MAX_RESOLVED_ID_CHARS:
+            return cleaned
+    return None
+
+
+def _open_dir_fd(
+    path: Path,
+    *,
+    missing_message: str | None = None,
+    remedy: str | None = None,
+) -> int:
+    """Open *path* as a directory without following a leaf symlink."""
+    try:
+        return os.open(path, _DIR_OPEN_FLAGS)
+    except FileNotFoundError as exc:
+        raise ArtifactError(
+            missing_message or f"directory not found: {path}",
+            remedy=(
+                remedy
+                if remedy is not None
+                else "pass the path to an initialized hypex run directory"
+            ),
+        ) from exc
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise Refusal(
+                f"refusing to open symlinked directory: {path}",
+                detail="symlink exploitation guard",
+            ) from exc
+        if exc.errno == errno.ENOTDIR:
+            raise ArtifactError(f"expected directory: {path}") from exc
+        raise
+
+
+def _open_subdir_fd(
+    root_fd: int, parts: tuple[str, ...], *, create: bool, label: Path
+) -> int | None:
+    """Walk *parts* relative to *root_fd* using O_DIRECTORY | O_NOFOLLOW."""
+    if not parts:
+        return os.dup(root_fd)
+    cur_fd = root_fd
+    cur_path = label
+    try:
+        for part in parts:
+            _require_single_segment(part)
+            cur_path = cur_path / part
+            next_fd: int | None = None
+            for _ in range(4 if create else 1):
+                if create:
+                    try:
+                        os.mkdir(part, 0o755, dir_fd=cur_fd)
+                    except FileExistsError:
+                        pass
+                try:
+                    next_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+                    break
+                except FileNotFoundError:
+                    if not create:
+                        if cur_fd != root_fd:
+                            os.close(cur_fd)
+                        return None
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        raise Refusal(
+                            f"refusing to traverse symlink inside directory: {cur_path}",
+                            detail="symlink exploitation guard",
+                        ) from exc
+                    if exc.errno == errno.ENOTDIR:
+                        raise ArtifactError(f"expected directory: {cur_path}") from exc
+                    raise
+            if next_fd is None:
+                raise ArtifactError(
+                    f"failed to open directory after concurrent removal: {cur_path}"
+                )
+            if cur_fd != root_fd:
+                os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except BaseException:
+        if cur_fd != root_fd:
+            os.close(cur_fd)
+        raise
+
+
+def _read_regular_bytes_in_dir_fd(
+    dir_fd: int,
+    filename: str,
+    display_path: Path,
+    *,
+    max_bytes: int = MAX_INPUT_BYTES,
+) -> bytes:
+    """Read a regular, non-symlink file inside *dir_fd* bounded by *max_bytes*."""
+    _require_single_segment(filename)
+    try:
+        fd = os.open(filename, _FILE_READ_FLAGS, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise Refusal(
+                f"refusing to read symlink: {display_path}",
+                detail="symlink exploitation guard",
+            ) from exc
+        if exc.errno == errno.EISDIR:
+            raise ArtifactError(
+                f"expected regular file but found directory: {display_path}"
+            ) from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ArtifactError(f"expected regular file: {display_path}")
+        if st.st_size > max_bytes:
+            raise ArtifactError(
+                f"input file is {st.st_size / 1024 / 1024:.0f} MB, limit is "
+                f"{max_bytes / 1024 / 1024:.0f} MB",
+                remedy="pass a smaller file or split it",
+            )
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "rb") as fh:
+        data = fh.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ArtifactError(
+            f"input file exceeds {max_bytes / 1024 / 1024:.0f} MB limit",
+            remedy="pass a smaller file or split it",
+        )
+    return data
+
+
+def _resolve_and_open_hypex_run(run_dir: str, project_root: Path) -> tuple[Path, int]:
+    """Resolve a Hypex run directory against *project_root* and return a pinned fd."""
+    raw = Path(run_dir).expanduser()
+    candidate = raw if raw.is_absolute() else project_root / raw
+    if not is_safe_to_open(candidate):
+        raise Refusal(
+            f"refusing to open symlinked hypex run directory: {candidate}",
+            detail="symlink exploitation guard",
+        )
+    run_fd = _open_dir_fd(
+        candidate, missing_message=f"hypex run directory not found: {run_dir}"
+    )
+    try:
+        hyp_fd = _open_subdir_fd(run_fd, ("hypotheses",), create=False, label=candidate)
+        if hyp_fd is None:
+            raise ArtifactError(
+                f"not a hypex run directory (missing hypotheses/): {candidate}",
+                remedy="pass the root hypex run directory initialized with hypotheses/ and run.yaml",
+            )
+        os.close(hyp_fd)
+        try:
+            yaml_fd = os.open("run.yaml", _FILE_READ_FLAGS, dir_fd=run_fd)
+        except FileNotFoundError as exc:
+            raise ArtifactError(
+                f"not a hypex run directory (missing run.yaml): {candidate}",
+                remedy="pass the root hypex run directory initialized with hypotheses/ and run.yaml",
+            ) from exc
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise Refusal(
+                    f"refusing to open symlinked run.yaml inside hypex run directory: {candidate / 'run.yaml'}",
+                    detail="symlink exploitation guard",
+                ) from exc
+            raise
+        try:
+            if not stat.S_ISREG(os.fstat(yaml_fd).st_mode):
+                raise ArtifactError(
+                    f"not a hypex run directory (run.yaml is not a regular file): {candidate}"
+                )
+        finally:
+            os.close(yaml_fd)
+        return candidate.resolve(), run_fd
+    except BaseException:
+        os.close(run_fd)
+        raise
+
+
+def _validate_hypex_target_id(stem: str, *, is_hypothesis: bool) -> str:
+    """Ensure a Hypex target stem is canonical and safe for citations/<id>.json."""
+    try:
+        sanitized = sanitize_slug(stem)
+    except ValueError as exc:
+        raise ArtifactError(
+            f"invalid hypex citation target filename stem: {stem!r}",
+            detail=str(exc),
+        ) from exc
+    if sanitized != stem or stem.startswith(".") or stem.lower().endswith(".meta"):
+        raise ArtifactError(
+            f"invalid hypex citation target filename stem: {stem!r}",
+            remedy="use a canonical identifier stem such as H-0001 (no leading dot, spaces, or .meta suffix)",
+        )
+    if is_hypothesis and not _HYPEX_HYPOTHESIS_ID_RE.match(stem):
+        raise ArtifactError(
+            f"invalid hypex hypothesis filename stem: {stem!r}",
+            remedy="hypothesis filenames under hypotheses/ must match H-XXXX",
+        )
+    return stem
+
+
+def _hyp_entry_exists(run_fd: int, filename: str) -> bool:
+    """Return True if *filename* exists inside hypotheses/ under *run_fd*."""
+    _require_single_segment(filename)
+    hyp_fd = _open_subdir_fd(run_fd, ("hypotheses",), create=False, label=Path("."))
+    if hyp_fd is None:
+        return False
+    try:
+        os.lstat(filename, dir_fd=hyp_fd)
+        return True
+    except FileNotFoundError:
+        return False
+    finally:
+        os.close(hyp_fd)
+
+
+def _read_hypex_input(
+    run_root: Path, run_fd: int, file_arg: str
+) -> tuple[Path, str, bytes]:
+    """Confine *file_arg* to canonical *run_root* subdirs and read via dir_fds."""
+    expanded = Path(file_arg).expanduser()
+    abs_file = Path(os.path.abspath(expanded))
+    run_st = os.fstat(run_fd)
+    rel_input: Path | None = None
+    for parent in reversed(abs_file.parents):
+        try:
+            st = os.lstat(parent)
+        except OSError:
+            continue
+        if not stat.S_ISLNK(st.st_mode) and os.path.samestat(st, run_st):
+            rel_input = abs_file.relative_to(parent)
+            break
+    if rel_input is None or not rel_input.parts:
+        raise Refusal(
+            f"input file must reside inside hypex run directory: {run_root}",
+            detail="cross-run path confinement guard",
+        )
+    try:
+        resolved_input = expanded.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise Refusal(
+            f"input file cannot be resolved inside hypex run directory: {run_root}",
+            detail=str(exc),
+        ) from exc
+    if resolved_input != run_root / rel_input:
+        raise Refusal(
+            f"input file must reside inside hypex run directory without symlink indirection: {run_root}",
+            detail="cross-run path confinement guard",
+        )
+    if len(rel_input.parts) != 2:
+        raise ArtifactError(
+            "hypex citation target must reside directly under hypotheses/, "
+            f"reviews/, or report/: {rel_input.as_posix()}"
+        )
+    subdir = rel_input.parts[0]
+    suffix = rel_input.suffix
+    if subdir == "hypotheses":
+        target_id = _validate_hypex_target_id(rel_input.stem, is_hypothesis=True)
+        if suffix != ".json":
+            raise ArtifactError(
+                f"hypothesis citation target must end with .json: {rel_input.as_posix()}"
+            )
+    elif subdir == "reviews":
+        target_id = _validate_hypex_target_id(rel_input.stem, is_hypothesis=False)
+        if suffix != ".json" or not _HYPEX_REVIEW_ID_RE.match(target_id):
+            raise ArtifactError(
+                f"review citation target must match reviews/H-XXXX.R-NN.json: {rel_input.as_posix()}"
+            )
+    elif subdir == "report":
+        target_id = _validate_hypex_target_id(rel_input.stem, is_hypothesis=False)
+        upper_id = target_id.upper()
+        if suffix.lower() not in (".md", ".txt", ".json"):
+            raise ArtifactError(
+                f"report citation target must end with .md, .txt, or .json: {rel_input.as_posix()}"
+            )
+        if (
+            _HYPEX_HYPOTHESIS_ID_RE.match(upper_id)
+            or _HYPEX_REVIEW_ID_RE.match(upper_id)
+            or _hyp_entry_exists(run_fd, f"{target_id}.json")
+        ):
+            raise ArtifactError(
+                f"report citation target {target_id!r} collides with a reserved "
+                f"hypothesis or review identifier: {rel_input.as_posix()}"
+            )
+    else:
+        raise ArtifactError(
+            f"unsupported hypex citation source directory {subdir!r}: {rel_input.as_posix()}",
+            remedy="verify files under hypotheses/, reviews/, or report/",
+        )
+    parent_fd = _open_subdir_fd(run_fd, (subdir,), create=False, label=run_root)
+    if parent_fd is None:
+        raise ArtifactError(
+            f"input file not found inside hypex run directory: {rel_input.as_posix()}"
+        )
+    try:
+        try:
+            raw_bytes = _read_regular_bytes_in_dir_fd(
+                parent_fd, rel_input.name, run_root / rel_input
+            )
+        except FileNotFoundError as exc:
+            raise ArtifactError(
+                f"input file not found inside hypex run directory: {rel_input.as_posix()}"
+            ) from exc
+    finally:
+        os.close(parent_fd)
+    return rel_input, target_id, raw_bytes
+
+
+def _format_work_order(value: Any) -> str:
+    """Format a work-order identifier or sentinel safely for errors and relays."""
+    if value is _MISSING_META:
+        return "<missing>"
+    if value is _UNREADABLE:
+        return "<unreadable>"
+    if value is None:
+        return "<unattributed>"
+    return _format_id_list([_ID_CONTROL_RE.sub(" ", value)], max_items=1) or (
+        "<unreadable>"
+    )
+
+
+def _check_existing_hypex_artifacts(
+    citations_fd: int | None,
+    meta_fd: int | None,
+    manifest_name: str,
+    meta_name: str,
+    *,
+    overwrite: bool,
+    overwrite_cross_wo: bool,
+    check_claims: bool,
+    manifest_display: Path,
+    meta_display: Path,
+) -> str | None:
+    """Enforce immutability, no claim-check downgrade, and cross-WO protection."""
+    manifest_exists = False
+    for dir_fd, name, display, is_manifest in (
+        (citations_fd, manifest_name, manifest_display, True),
+        (meta_fd, meta_name, meta_display, False),
+    ):
+        if dir_fd is None:
+            continue
+        _require_single_segment(name)
+        try:
+            st = os.lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            raise Refusal(
+                f"refusing to overwrite symlink: {display}",
+                detail="symlink exploitation guard",
+            )
+        if stat.S_ISDIR(st.st_mode):
+            raise ArtifactError(f"expected file path but found directory: {display}")
+        if not overwrite:
+            raise Refusal(
+                f"hypex citation artifact already exists: {display}",
+                detail="citation manifests under <run-dir>/citations/ are immutable once written",
+                remedy="pass --overwrite to replace an existing Hypex citation artifact",
+            )
+        if is_manifest:
+            manifest_exists = True
+
+    if overwrite and not check_claims and citations_fd is not None:
+        try:
+            existing_bytes = _read_regular_bytes_in_dir_fd(
+                citations_fd, manifest_name, manifest_display
+            )
+        except FileNotFoundError:
+            existing_bytes = None
+        if existing_bytes is not None:
+            try:
+                existing = json.loads(existing_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise Refusal(
+                    f"refusing to overwrite unreadable citation manifest without --check-claims: {manifest_display}",
+                    detail=str(exc),
+                    remedy="re-run with --check-claims --overwrite or inspect the existing manifest",
+                ) from exc
+            if _manifest_has_claim_check(existing):
+                raise Refusal(
+                    f"refusing to downgrade claim-checked citation manifest without --check-claims: {manifest_display}",
+                    remedy="re-run with --check-claims --overwrite to refresh claim-level verification",
+                )
+
+    if overwrite:
+        meta_bytes: bytes | None = None
+        if meta_fd is not None:
+            try:
+                meta_bytes = _read_regular_bytes_in_dir_fd(
+                    meta_fd, meta_name, meta_display, max_bytes=_MAX_SIDECAR_BYTES
+                )
+            except FileNotFoundError:
+                meta_bytes = None
+        existing_wo: Any
+        prior_cross_wo: str | None = None
+        if meta_bytes is None:
+            if not manifest_exists:
+                return None
+            existing_wo = _MISSING_META
+        else:
+            try:
+                existing_meta = json.loads(meta_bytes.decode("utf-8"))
+                if (
+                    not isinstance(existing_meta, dict)
+                    or "work_order_id" not in existing_meta
+                ):
+                    existing_wo = _UNREADABLE
+                else:
+                    raw_wo = existing_meta["work_order_id"]
+                    existing_wo = (
+                        raw_wo
+                        if raw_wo is None
+                        or (isinstance(raw_wo, str) and bool(raw_wo.strip()))
+                        else _UNREADABLE
+                    )
+                    raw_relays = existing_meta.get("mandatory_relays", [])
+                    if not isinstance(raw_relays, list):
+                        existing_wo = _UNREADABLE
+                    else:
+                        for item in raw_relays:
+                            if (
+                                not isinstance(item, dict)
+                                or not isinstance(item.get("code"), str)
+                                or not isinstance(item.get("message"), str)
+                            ):
+                                existing_wo = _UNREADABLE
+                                break
+                            if item["code"] == "provenance.cross_wo_overwrite":
+                                cleaned = " ".join(
+                                    _ID_CONTROL_RE.sub(" ", item["message"]).split()
+                                )[:300]
+                                if not cleaned:
+                                    existing_wo = _UNREADABLE
+                                    break
+                                if prior_cross_wo is None:
+                                    prior_cross_wo = cleaned
+            except (UnicodeDecodeError, ValueError):
+                existing_wo = _UNREADABLE
+        current_wo = provenance._work_order()
+        if (
+            existing_wo is _UNREADABLE
+            or existing_wo is _MISSING_META
+            or (existing_wo is not None and existing_wo != current_wo)
+        ):
+            safe_existing = _format_work_order(existing_wo)
+            safe_current = _format_work_order(current_wo)
+            if not overwrite_cross_wo:
+                raise Refusal(
+                    f"{meta_name} is attributed to work order {safe_existing} "
+                    f"(current: {safe_current}). Use --overwrite-cross-wo to confirm "
+                    "overwriting another work order's evidence.",
+                    remedy="pass --overwrite --overwrite-cross-wo to replace another work order's manifest",
+                )
+            msg = (
+                f"Citation manifest sidecar {meta_name} was overwritten from work "
+                f"order {safe_existing} to {safe_current}. The prior work order's "
+                "evidence chain is broken."
+            )
+            if prior_cross_wo is not None:
+                return f"{msg} Prior chain break: {prior_cross_wo}"[:500]
+            return msg
+        if prior_cross_wo is not None:
+            return prior_cross_wo
+    return None
+
+
+def _manifest_has_claim_check(existing: Any) -> bool:
+    """Return True (fail-closed) if *existing* is malformed or records claim checks."""
+    if not isinstance(existing, dict):
+        return True
+    claim_flag = existing.get("claim_check_enabled")
+    if claim_flag is not None and claim_flag is not False:
+        return True
+    if "summary" in existing:
+        summary = existing["summary"]
+        if not isinstance(summary, dict):
+            return True
+        unsupported = summary.get("unsupported")
+        if unsupported is not None and (
+            isinstance(unsupported, bool)
+            or not isinstance(unsupported, int)
+            or unsupported != 0
+        ):
+            return True
+    entries = existing.get("citations")
+    if not isinstance(entries, list):
+        return True
+    return any(
+        not isinstance(entry, dict)
+        or entry.get("claim_check") is not None
+        or entry.get("claim") is not None
+        or entry.get("text_source") is not None
+        or entry.get("status") == "unsupported-claim"
+        or entry.get("reason") in _CLAIM_STATUS_REASONS
+        for entry in entries
+    )
+
+
+def _check_overwrite_target(dir_fd: int, filename: str, display_path: Path) -> None:
+    """Refuse overwriting a symlink or directory at *filename* inside *dir_fd*."""
+    _require_single_segment(filename)
+    try:
+        st = os.lstat(filename, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise Refusal(
+            f"refusing to overwrite symlink: {display_path}",
+            detail="symlink exploitation guard",
+        )
+    if stat.S_ISDIR(st.st_mode):
+        raise ArtifactError(f"expected file path but found directory: {display_path}")
+
+
+def _lock_target_in_dir_fd(
+    dir_fd: int, lock_name: str, display_path: Path, cleanup_stack: ExitStack
+) -> None:
+    """Acquire an exclusive flock on a regular, non-symlink lockfile in *dir_fd*."""
+    _require_single_segment(lock_name)
+    try:
+        lock_fd = os.open(
+            lock_name,
+            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=dir_fd,
+        )
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise Refusal(
+                f"refusing to open symlinked lockfile: {display_path}",
+                detail="symlink exploitation guard",
+            ) from exc
+        if exc.errno == errno.EISDIR:
+            raise ArtifactError(
+                f"expected regular lockfile but found directory: {display_path}"
+            ) from exc
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
+            raise ArtifactError(f"expected regular lockfile: {display_path}")
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    except BaseException:
+        os.close(lock_fd)
+        raise
+
+    def _unlock(_fd: int = lock_fd) -> None:
+        try:
+            fcntl.flock(_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(_fd)
+
+    cleanup_stack.callback(_unlock)
+
+
+def _backup_existing_in_dir_fd(
+    dir_fd: int, filename: str, display_path: Path, cleanup_stack: ExitStack
+) -> tuple[str, list[bool]] | None:
+    """Hard-link an existing file to a hidden CSPRNG .bak sibling for rollback."""
+    _require_single_segment(filename)
+    for _ in range(8):
+        bak_name = f".{filename}.{secrets.token_hex(8)}.bak"
+        try:
+            os.link(
+                filename,
+                bak_name,
+                src_dir_fd=dir_fd,
+                dst_dir_fd=dir_fd,
+                follow_symlinks=False,
+            )
+        except FileNotFoundError:
+            return None
+        except FileExistsError:
+            continue
+        pending_unlink = [True]
+
+        def _cleanup(
+            _dir_fd: int = dir_fd,
+            _name: str = bak_name,
+            _flag: list[bool] = pending_unlink,
+        ) -> None:
+            if _flag[0]:
+                try:
+                    os.unlink(_name, dir_fd=_dir_fd)
+                except FileNotFoundError:
+                    pass
+
+        cleanup_stack.callback(_cleanup)
+        return bak_name, pending_unlink
+    raise ArtifactError(f"failed to allocate rollback backup for {display_path}")
+
+
+def _stage_bytes_in_dir_fd(
+    dir_fd: int,
+    filename: str,
+    data: bytes,
+    *,
+    display_path: Path,
+    cleanup_stack: ExitStack,
+) -> tuple[str, list[bool], os.stat_result]:
+    """Write and fsync *data* into a CSPRNG .tmp sibling pinned to *dir_fd*."""
+    _require_single_segment(filename)
+    tmp_name: str | None = None
+    fd: int | None = None
+    for _ in range(8):
+        candidate = f".{filename}.{secrets.token_hex(8)}.tmp"
+        try:
+            fd = os.open(
+                candidate,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=dir_fd,
+            )
+            tmp_name = candidate
+            break
+        except FileExistsError:
+            continue
+    if fd is None or tmp_name is None:
+        raise ArtifactError(f"failed to allocate temporary file for {display_path}")
+
+    pending_unlink = [True]
+
+    def _cleanup(
+        _dir_fd: int = dir_fd, _name: str = tmp_name, _flag: list[bool] = pending_unlink
+    ) -> None:
+        if _flag[0]:
+            try:
+                os.unlink(_name, dir_fd=_dir_fd)
+            except FileNotFoundError:
+                pass
+
+    cleanup_stack.callback(_cleanup)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+        staged_stat = os.fstat(fh.fileno())
+    return tmp_name, pending_unlink, staged_stat
+
+
+def _publish_staged_in_dir_fd(
+    dir_fd: int,
+    tmp_name: str,
+    pending_unlink: list[bool],
+    filename: str,
+    *,
+    overwrite: bool,
+    display_path: Path,
+) -> None:
+    """Atomically publish *tmp_name* to *filename* inside pinned *dir_fd*."""
+    _require_single_segment(tmp_name)
+    _require_single_segment(filename)
+    if overwrite:
+        try:
+            os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            pending_unlink[0] = False
+        except IsADirectoryError as exc:
+            raise ArtifactError(
+                f"expected file path but found directory: {display_path}"
+            ) from exc
+        return
+    try:
+        # Kernel-atomic non-clobbering link fails if filename already exists
+        # (including concurrent creation or a symlink).
+        os.link(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except FileExistsError as exc:
+        raise Refusal(
+            f"hypex citation artifact already exists: {display_path}",
+            detail="citation manifests under <run-dir>/citations/ are immutable once written",
+            remedy="pass --overwrite to replace an existing Hypex citation artifact",
+        ) from exc
+
+
+def _publish_pair_in_dir_fd(
+    manifest_dir_fd: int,
+    meta_dir_fd: int,
+    manifest_name: str,
+    meta_name: str,
+    manifest_bytes: bytes,
+    meta_bytes: bytes,
+    *,
+    overwrite: bool,
+    manifest_display: Path,
+    meta_display: Path,
+    cleanup_stack: ExitStack,
+) -> None:
+    """Stage and publish a manifest and sidecar atomically with rollback."""
+    manifest_tmp, manifest_pending, manifest_stat = _stage_bytes_in_dir_fd(
+        manifest_dir_fd,
+        manifest_name,
+        manifest_bytes,
+        display_path=manifest_display,
+        cleanup_stack=cleanup_stack,
+    )
+    meta_tmp, meta_pending, _ = _stage_bytes_in_dir_fd(
+        meta_dir_fd,
+        meta_name,
+        meta_bytes,
+        display_path=meta_display,
+        cleanup_stack=cleanup_stack,
+    )
+    backup: tuple[str, list[bool]] | None = None
+    if overwrite:
+        _check_overwrite_target(manifest_dir_fd, manifest_name, manifest_display)
+        _check_overwrite_target(meta_dir_fd, meta_name, meta_display)
+        backup = _backup_existing_in_dir_fd(
+            manifest_dir_fd, manifest_name, manifest_display, cleanup_stack
+        )
+    _publish_staged_in_dir_fd(
+        manifest_dir_fd,
+        manifest_tmp,
+        manifest_pending,
+        manifest_name,
+        overwrite=overwrite,
+        display_path=manifest_display,
+    )
+    try:
+        _publish_staged_in_dir_fd(
+            meta_dir_fd,
+            meta_tmp,
+            meta_pending,
+            meta_name,
+            overwrite=overwrite,
+            display_path=meta_display,
+        )
+    except BaseException:
+        try:
+            if backup is not None:
+                bak_name, bak_pending = backup
+                os.replace(
+                    bak_name,
+                    manifest_name,
+                    src_dir_fd=manifest_dir_fd,
+                    dst_dir_fd=manifest_dir_fd,
+                )
+                bak_pending[0] = False
+            elif os.path.samestat(
+                os.lstat(manifest_name, dir_fd=manifest_dir_fd), manifest_stat
+            ):
+                os.unlink(manifest_name, dir_fd=manifest_dir_fd)
+        except OSError:
+            pass
+        raise
+
+
+def _preview_id(value: Any) -> str:
+    """Return a bounded repr preview suitable for error messages."""
+    clipped = (
+        f"{value[:_MAX_ID_PREVIEW_CHARS]}..."
+        if isinstance(value, str) and len(value) > _MAX_ID_PREVIEW_CHARS
+        else value
+    )
+    rendered = repr(clipped)
+    if len(rendered) > _MAX_ID_PREVIEW_CHARS + 20:
+        return rendered[: _MAX_ID_PREVIEW_CHARS + 17] + "..."
+    return rendered
+
+
+def _extract_document_citations(
     file_path: Path,
     *,
     check_claims: bool = False,
     max_claims: int = DEFAULT_MAX_CLAIMS,
-) -> tuple[list[dict[str, Any]], str]:
-    """Extract citations from a file. Returns (citations, extraction_basis)."""
-    size = file_path.stat().st_size
-    if size > MAX_INPUT_BYTES:
-        raise ArtifactError(
-            f"input file is {size / 1024 / 1024:.0f} MB, limit is "
-            f"{MAX_INPUT_BYTES / 1024 / 1024:.0f} MB",
-            remedy="pass a smaller file or split it",
+    raw_bytes: bytes | None = None,
+) -> tuple[list[dict[str, Any]], str, bool, Any, str]:
+    """Extract citations, optional JSON ``id``, and SHA-256 in a single read."""
+    if raw_bytes is None:
+        # Resolve symlinked parent directories (e.g. /tmp -> /private/tmp on
+        # macOS) while keeping O_NOFOLLOW on the input file itself.
+        try:
+            resolved_parent = file_path.parent.resolve()
+        except RuntimeError as exc:
+            raise ArtifactError(
+                f"cannot resolve input directory: {file_path.parent}",
+                detail=str(exc),
+                remedy="check that the input file path exists",
+            ) from exc
+        parent_fd = _open_dir_fd(
+            resolved_parent,
+            missing_message=f"input directory not found: {file_path.parent}",
+            remedy="check that the input file path exists",
         )
-    text = file_path.read_text(encoding="utf-8-sig", errors="replace")
+        try:
+            raw_bytes = _read_regular_bytes_in_dir_fd(
+                parent_fd, file_path.name, file_path
+            )
+        finally:
+            os.close(parent_fd)
+    target_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    text = raw_bytes.decode("utf-8-sig", errors="replace")
 
     structured_citations: list[dict[str, Any]] = []
     regex_citations: list[dict[str, Any]] = []
     is_structured = False
     is_json = False
+    is_json_dict = False
+    declared_id: Any = _MISSING
 
     # Try structured extraction from JSON
     try:
         data = json.loads(text)
         is_json = isinstance(data, (dict, list))
-        if isinstance(data, dict) and any(
-            key in data for key in ("citations", "references", "evidence")
-        ):
-            is_structured = True
-            structured_citations = _extract_structured(
-                data, extract_claims=check_claims
-            )
+        if isinstance(data, dict):
+            is_json_dict = True
+            if "id" in data:
+                declared_id = data["id"]
+            if any(key in data for key in ("citations", "references", "evidence")):
+                is_structured = True
+                structured_citations = _extract_structured(
+                    data, extract_claims=check_claims
+                )
     except (json.JSONDecodeError, ValueError):
         pass
 
@@ -785,7 +1604,13 @@ def _extract_citations(
     )
 
     if structured_citations and not regex_citations:
-        return structured_citations, "structured"
+        return (
+            structured_citations,
+            "structured",
+            is_json_dict,
+            declared_id,
+            target_sha256,
+        )
     if structured_citations and regex_citations:
         # Merge: structured first, then regex-only discoveries
         seen = {f"{c['kind']}:{c['normalised']}" for c in structured_citations}
@@ -796,12 +1621,43 @@ def _extract_citations(
                 merged.append(c)
                 seen.add(key)
         if len(merged) > len(structured_citations):
-            return merged, "mixed"
-        return structured_citations, "structured"
+            return merged, "mixed", is_json_dict, declared_id, target_sha256
+        return (
+            structured_citations,
+            "structured",
+            is_json_dict,
+            declared_id,
+            target_sha256,
+        )
     if regex_citations:
-        return regex_citations, "regex-fallback"
+        return (
+            regex_citations,
+            "regex-fallback",
+            is_json_dict,
+            declared_id,
+            target_sha256,
+        )
 
-    return [], "structured" if is_structured else "regex-fallback"
+    return (
+        [],
+        "structured" if is_structured else "regex-fallback",
+        is_json_dict,
+        declared_id,
+        target_sha256,
+    )
+
+
+def _extract_citations(
+    file_path: Path,
+    *,
+    check_claims: bool = False,
+    max_claims: int = DEFAULT_MAX_CLAIMS,
+) -> tuple[list[dict[str, Any]], str]:
+    """Extract citations from a file. Returns (citations, extraction_basis)."""
+    citations, basis, _, _, _ = _extract_document_citations(
+        file_path, check_claims=check_claims, max_claims=max_claims
+    )
+    return citations, basis
 
 
 # ---------------------------------------------------------------------------
@@ -924,7 +1780,8 @@ def _resolve_epmc(
             "found": True,
             "source": "epmc",
             "title": raw_title if isinstance(raw_title, str) else None,
-            "id": first.get("id") or first.get("pmid"),
+            "id": _normalize_resolved_id(first.get("id"))
+            or _normalize_resolved_id(first.get("pmid")),
             "url": url,
         }
         if result_type == "core" and allow_text:
@@ -1132,7 +1989,7 @@ def _classify_resolution(
         reason = "title_mismatch"
 
     return {
-        "id": result.get("id") or value,
+        "id": _normalize_resolved_id(result.get("id")) or value,
         "raw_id": citation["raw_id"],
         "source": result.get("source", "unknown"),
         "status": status,
@@ -2044,6 +2901,29 @@ def cite() -> None:
     show_default=True,
     help="Maximum unique resolved citations to claim-check per invocation.",
 )
+@click.option(
+    "--hypex-run",
+    type=str,
+    default=None,
+    help="Write the manifest atomically to <RUN_DIR>/citations/<stem>.json and "
+    "its provenance sidecar to <RUN_DIR>/meta/citations/<stem>.meta.json "
+    "(relative paths resolve against the project root). "
+    "Cannot be combined with --out.",
+)
+@click.option(
+    "--overwrite",
+    is_flag=True,
+    default=False,
+    help="With --hypex-run, replace an existing citation manifest and sidecar "
+    "(still refuses downgrading a claim-checked manifest without --check-claims).",
+)
+@click.option(
+    "--overwrite-cross-wo",
+    is_flag=True,
+    default=False,
+    help="With --hypex-run --overwrite, confirm replacing a manifest attributed "
+    "to a different work order.",
+)
 @out_option
 @output_options
 @pass_state
@@ -2054,6 +2934,9 @@ def verify_cmd(
     check_claims: bool,
     claim_model: str,
     max_claims: int,
+    hypex_run: str | None,
+    overwrite: bool,
+    overwrite_cross_wo: bool,
     out: str | None,
     as_json: bool,
     quiet: bool,
@@ -2067,6 +2950,14 @@ def verify_cmd(
     retrieved abstracts or open-access PMC full texts support each claim.
     """
     emit = emitter(as_json, quiet)
+    if hypex_run is not None and out is not None:
+        raise click.UsageError("cannot combine --hypex-run with --out")
+    if overwrite and hypex_run is None:
+        raise click.UsageError("--overwrite is only supported with --hypex-run")
+    if overwrite_cross_wo and not overwrite:
+        raise click.UsageError(
+            "--overwrite-cross-wo requires --hypex-run and --overwrite"
+        )
     if check_claims:
         claim_model = claim_model.strip()
         if not _MODEL_ID_RE.match(claim_model):
@@ -2075,277 +2966,474 @@ def verify_cmd(
                 "[A-Za-z0-9][A-Za-z0-9._-]{0,127} (no slashes, '..', or whitespace)",
                 param_hint="'--claim-model' / 'OASE_CLAIM_CHECK_MODEL'",
             )
-    target_dir = state.project().artifact_dir(ARTIFACT_CLASS, out)
+    project = state.project()
     file_path = Path(file)
-
-    # Load thresholds
-    overrides: dict[str, Any] = {}
-    if tolerance is not None:
-        overrides["title_match_tolerance"] = tolerance
-    thresholds = load_thresholds(state, "citation-verification", overrides)
-    title_match_tolerance = float(thresholds.get("title_match_tolerance"))
-    title_suspect_floor = float(thresholds.get("title_suspect_floor"))
-
-    # Extract citations
-    citations, extraction_basis = _extract_citations(
-        file_path, check_claims=check_claims, max_claims=max_claims
-    )
-
-    client_state: tuple[Any | None, Any | None, str | None] = (None, None, None)
-    if check_claims and citations:
-        client_state = _build_genai_client()
-
-    resolution_cache: dict[str, dict[str, Any]] = {}
-    fulltext_cache: dict[str, tuple[str | None, bool, bool, str | None]] = {}
-    claim_cache: dict[tuple[str, str, str | None, str | None], dict[str, Any]] = {}
-    extra_endpoints: set[str] = set()
-    claims_evaluated = 0
-
-    # Resolve each citation (and verify claim support when opted in)
-    resolved: list[dict[str, Any]] = []
-    for citation in citations:
-        cache_key = _citation_cache_key(citation["kind"], citation["normalised"])
-        need_text = (
-            check_claims
-            and claims_evaluated < max_claims
-            and isinstance(citation.get("claim"), str)
-        )
-        cached_raw = resolution_cache.get(cache_key)
-        if cached_raw is not None and (not need_text or cached_raw.get("_with_text")):
-            raw_result = cached_raw
+    with ExitStack() as fd_stack:
+        run_root: Path | None = None
+        run_fd: int | None = None
+        pinned_out_fd: int | None = None
+        rel_input: Path | None = None
+        raw_bytes: bytes | None = None
+        target_dir: Path | None = None
+        if hypex_run is not None:
+            run_root, run_fd = _resolve_and_open_hypex_run(hypex_run, project.root)
+            fd_stack.callback(os.close, run_fd)
+            rel_input, target_id, raw_bytes = _read_hypex_input(run_root, run_fd, file)
+            manifest_name = f"{target_id}.json"
+            meta_name = f"{target_id}.meta.json"
+            manifest_path = run_root / "citations" / manifest_name
+            meta_dest = run_root / "meta" / "citations" / meta_name
+            with ExitStack() as pre_stack:
+                pre_cit_fd = _open_subdir_fd(
+                    run_fd, ("citations",), create=False, label=run_root
+                )
+                if pre_cit_fd is not None:
+                    pre_stack.callback(os.close, pre_cit_fd)
+                pre_meta_fd = _open_subdir_fd(
+                    run_fd, ("meta", "citations"), create=False, label=run_root
+                )
+                if pre_meta_fd is not None:
+                    pre_stack.callback(os.close, pre_meta_fd)
+                _check_existing_hypex_artifacts(
+                    pre_cit_fd,
+                    pre_meta_fd,
+                    manifest_name,
+                    meta_name,
+                    overwrite=overwrite,
+                    overwrite_cross_wo=overwrite_cross_wo,
+                    check_claims=check_claims,
+                    manifest_display=manifest_path,
+                    meta_display=meta_dest,
+                )
+            target_file = rel_input.as_posix()
         else:
-            raw_result = _lookup_citation(citation, include_text=need_text)
-            if not raw_result.get("error"):
-                raw_result["_with_text"] = need_text
-                resolution_cache[cache_key] = raw_result
-        record = _classify_resolution(
-            citation, raw_result, title_match_tolerance, title_suspect_floor
-        )
-        if check_claims:
-            claim_val = citation.get("claim")
-            claim_key = (
-                (
-                    cache_key,
-                    claim_val,
-                    citation.get("claim_context"),
-                    citation.get("evidence_role"),
-                )
-                if record["status"] == "verified" and isinstance(claim_val, str)
-                else None
+            resolved_root = project.root.resolve()
+            # Match ProjectContext.artifact_dir() without expanduser() so tilde
+            # prefixes cannot bypass confinement yet resolve relative to root.
+            raw_out = (
+                Path(out)
+                if out is not None
+                else Path(resolve_artifact_subdir(ARTIFACT_CLASS))
             )
-            if claim_key is not None and claim_key in claim_cache:
-                cached = claim_cache[claim_key]
-                record.update(cached)
-                if isinstance(cached.get("claim_check"), dict):
-                    record["claim_check"] = dict(cached["claim_check"])
-            elif (
-                record["status"] == "verified"
-                and citation.get("claim_extraction_capped")
-            ) or (claim_key is not None and claims_evaluated >= max_claims):
-                record["claim"] = (
-                    f"{claim_val[:_MAX_CLAIM_CHARS]}... [truncated]"
-                    if isinstance(claim_val, str) and len(claim_val) > _MAX_CLAIM_CHARS
-                    else claim_val
+            confined_out = confine_path(resolved_root, raw_out)
+            if confined_out is None:
+                raise Refusal(
+                    f"refusing to write outside project root via --out: {out}",
+                    detail="path confinement guard",
                 )
-                role_val = citation.get("evidence_role")
-                record["evidence_role"] = (
-                    role_val
-                    if role_val is None or role_val in _ALLOWED_EVIDENCE_ROLES
-                    else str(role_val)[:32]
+            rel_out = confined_out.relative_to(resolved_root)
+            root_fd = _open_dir_fd(resolved_root)
+            try:
+                pinned_out_fd = _open_subdir_fd(
+                    root_fd, rel_out.parts, create=True, label=resolved_root
                 )
-                record["text_source"] = "none"
-                record["claim_check"] = None
-                record["status"] = "unverified"
-                record["reason"] = "claim_limit_exceeded"
-                record["error"] = f"exceeded --max-claims limit ({max_claims})"
+            finally:
+                os.close(root_fd)
+            if pinned_out_fd is None:
+                raise ArtifactError(
+                    f"failed to open citation output directory: {confined_out}"
+                )
+            fd_stack.callback(os.close, pinned_out_fd)
+            target_id = file_path.stem
+            target_file = file_path.name
+            target_dir = confined_out
+
+        # Load thresholds
+        overrides: dict[str, Any] = {}
+        if tolerance is not None:
+            overrides["title_match_tolerance"] = tolerance
+        thresholds = load_thresholds(state, "citation-verification", overrides)
+        title_match_tolerance = float(thresholds.get("title_match_tolerance"))
+        title_suspect_floor = float(thresholds.get("title_suspect_floor"))
+
+        # Extract citations
+        citations, extraction_basis, is_json_dict, declared_id, target_sha256 = (
+            _extract_document_citations(
+                file_path,
+                check_claims=check_claims,
+                max_claims=max_claims,
+                raw_bytes=raw_bytes,
+            )
+        )
+        if run_root is not None and rel_input is not None:
+            require_json_id = (
+                rel_input.suffix.lower() == ".json"
+                or rel_input.parts[0] == "hypotheses"
+            )
+            if require_json_id and not is_json_dict:
+                raise SchemaError(
+                    f"hypex JSON input must be a valid JSON object: {target_file}",
+                    remedy="fix the malformed or non-object JSON file before verifying citations",
+                )
+            if require_json_id and declared_id is _MISSING:
+                raise SchemaError(
+                    f"hypex JSON input is missing required 'id' field: {target_file}",
+                    remedy="ensure the hypothesis JSON declares an 'id' matching its filename stem",
+                )
+            if declared_id is not _MISSING and (
+                not isinstance(declared_id, str) or declared_id != target_id
+            ):
+                raise SchemaError(
+                    f"document id {_preview_id(declared_id)} does not match "
+                    f"filename stem {target_id!r}",
+                    remedy="ensure the hypothesis filename matches its declared id field",
+                )
+
+        client_state: tuple[Any | None, Any | None, str | None] = (None, None, None)
+        if check_claims and citations:
+            client_state = _build_genai_client()
+
+        resolution_cache: dict[str, dict[str, Any]] = {}
+        fulltext_cache: dict[str, tuple[str | None, bool, bool, str | None]] = {}
+        claim_cache: dict[tuple[str, str, str | None, str | None], dict[str, Any]] = {}
+        extra_endpoints: set[str] = set()
+        claims_evaluated = 0
+
+        # Resolve each citation (and verify claim support when opted in)
+        resolved: list[dict[str, Any]] = []
+        for citation in citations:
+            cache_key = _citation_cache_key(citation["kind"], citation["normalised"])
+            need_text = (
+                check_claims
+                and claims_evaluated < max_claims
+                and isinstance(citation.get("claim"), str)
+            )
+            cached_raw = resolution_cache.get(cache_key)
+            if cached_raw is not None and (
+                not need_text or cached_raw.get("_with_text")
+            ):
+                raw_result = cached_raw
             else:
-                epmc_attempts_before = raw_result.get("_epmc_attempts", 0)
-                _evaluate_claim(
-                    citation,
-                    raw_result,
-                    record,
-                    client_state=client_state,
-                    model=claim_model,
-                    fulltext_cache=fulltext_cache,
-                    extra_endpoints=extra_endpoints,
+                raw_result = _lookup_citation(citation, include_text=need_text)
+                if not raw_result.get("error"):
+                    raw_result["_with_text"] = need_text
+                    resolution_cache[cache_key] = raw_result
+            record = _classify_resolution(
+                citation, raw_result, title_match_tolerance, title_suspect_floor
+            )
+            if check_claims:
+                claim_val = citation.get("claim")
+                claim_key = (
+                    (
+                        cache_key,
+                        claim_val,
+                        citation.get("claim_context"),
+                        citation.get("evidence_role"),
+                    )
+                    if record["status"] == "verified" and isinstance(claim_val, str)
+                    else None
                 )
-                epmc_called = raw_result.get("_epmc_attempts", 0) > epmc_attempts_before
-                chk = record.get("claim_check")
-                if (
-                    claim_key is not None
-                    and record.get("reason") != "claim_check_unavailable"
-                    and (
-                        epmc_called
-                        or (
-                            isinstance(chk, dict)
-                            and (
-                                record.get("text_source") != "none"
-                                or chk.get("fulltext_attempted")
+                if claim_key is not None and claim_key in claim_cache:
+                    cached = claim_cache[claim_key]
+                    record.update(cached)
+                    if isinstance(cached.get("claim_check"), dict):
+                        record["claim_check"] = dict(cached["claim_check"])
+                elif (
+                    record["status"] == "verified"
+                    and citation.get("claim_extraction_capped")
+                ) or (claim_key is not None and claims_evaluated >= max_claims):
+                    record["claim"] = (
+                        f"{claim_val[:_MAX_CLAIM_CHARS]}... [truncated]"
+                        if isinstance(claim_val, str)
+                        and len(claim_val) > _MAX_CLAIM_CHARS
+                        else claim_val
+                    )
+                    role_val = citation.get("evidence_role")
+                    record["evidence_role"] = (
+                        role_val
+                        if role_val is None or role_val in _ALLOWED_EVIDENCE_ROLES
+                        else str(role_val)[:32]
+                    )
+                    record["text_source"] = "none"
+                    record["claim_check"] = None
+                    record["status"] = "unverified"
+                    record["reason"] = "claim_limit_exceeded"
+                    record["error"] = f"exceeded --max-claims limit ({max_claims})"
+                else:
+                    epmc_attempts_before = raw_result.get("_epmc_attempts", 0)
+                    _evaluate_claim(
+                        citation,
+                        raw_result,
+                        record,
+                        client_state=client_state,
+                        model=claim_model,
+                        fulltext_cache=fulltext_cache,
+                        extra_endpoints=extra_endpoints,
+                    )
+                    epmc_called = (
+                        raw_result.get("_epmc_attempts", 0) > epmc_attempts_before
+                    )
+                    chk = record.get("claim_check")
+                    if (
+                        claim_key is not None
+                        and record.get("reason") != "claim_check_unavailable"
+                        and (
+                            epmc_called
+                            or (
+                                isinstance(chk, dict)
+                                and (
+                                    record.get("text_source") != "none"
+                                    or chk.get("fulltext_attempted")
+                                )
                             )
                         )
-                    )
-                ):
-                    claims_evaluated += 1
-                    if (
-                        isinstance(chk, dict)
-                        and record.get("reason") != "claim_check_error"
-                        and not record.get("error")
                     ):
-                        claim_cache[claim_key] = {
-                            "claim": record["claim"],
-                            "evidence_role": record["evidence_role"],
-                            "text_source": record["text_source"],
-                            "claim_check": dict(chk),
-                            "status": record["status"],
-                            "reason": record["reason"],
-                            "error": record["error"],
-                        }
-        resolved.append(record)
+                        claims_evaluated += 1
+                        if (
+                            isinstance(chk, dict)
+                            and record.get("reason") != "claim_check_error"
+                            and not record.get("error")
+                        ):
+                            claim_cache[claim_key] = {
+                                "claim": record["claim"],
+                                "evidence_role": record["evidence_role"],
+                                "text_source": record["text_source"],
+                                "claim_check": dict(chk),
+                                "status": record["status"],
+                                "reason": record["reason"],
+                                "error": record["error"],
+                            }
+            resolved.append(record)
 
-    # Build summary
-    n_verified = sum(1 for r in resolved if r["status"] == "verified")
-    n_suspect = sum(1 for r in resolved if r["status"] == "suspect-title-match")
-    n_unsupported = sum(1 for r in resolved if r["status"] == "unsupported-claim")
-    n_phantom = sum(1 for r in resolved if r["status"] == "phantom")
-    n_unverified = sum(1 for r in resolved if r["status"] == "unverified")
-    # §3.3 CRITICAL: all_verified requires suspect == 0 and unsupported == 0 too
-    all_verified = (
-        len(resolved) > 0
-        and n_suspect == 0
-        and n_unsupported == 0
-        and n_phantom == 0
-        and n_unverified == 0
-    )
-
-    manifest = {
-        "schema": "oase.citation-manifest.v1",
-        "target_file": file_path.name,
-        "verified_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "verifier": f"oase-cite/{CLI_VERSION}",
-        "claim_check_enabled": check_claims,
-        "summary": {
-            "total": len(resolved),
-            "verified": n_verified,
-            "suspect": n_suspect,
-            "unsupported": n_unsupported,
-            "phantom": n_phantom,
-            "unverified": n_unverified,
-            "all_verified": all_verified,
-        },
-        "extraction_basis": extraction_basis,
-        "citations": resolved,
-    }
-
-    # Write outputs
-    slug = _slug(file_path.stem)
-    manifest_path = target_dir / f"{slug}.citations.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-
-    # Build sidecar
-    endpoints = set(extra_endpoints)
-    for r in resolved:
-        src = r.get("source")
-        if src == "crossref":
-            endpoints.add("crossref")
-        elif src == "epmc":
-            endpoints.add("europepmc")
-        elif src == "ctgov":
-            endpoints.add("clinicaltrials.gov")
-    endpoint_str = " + ".join(sorted(endpoints)) or "none"
-
-    sidecar_params: dict[str, Any] = {
-        "file": file_path.name,
-        "extraction_basis": extraction_basis,
-        "title_match_tolerance": title_match_tolerance,
-        "title_suspect_floor": title_suspect_floor,
-        "check_claims": check_claims,
-    }
-    if check_claims:
-        sidecar_params["claim_model"] = claim_model
-        sidecar_params["max_claims"] = max_claims
-
-    sidecar = provenance.Sidecar(
-        tool="cite",
-        subcommand="verify",
-        endpoint=endpoint_str,
-        parameters=sidecar_params,
-    )
-    if check_claims:
-        sidecar.note("claim_check_model", claim_model)
-        if _GEMINI_3_PLUS_RE.match(claim_model):
-            sidecar.note("claim_check_thinking_level", CLAIM_THINKING_LEVEL)
-        sidecar.note(
-            "claim_check_reproducibility",
-            "non-deterministic generative model judgment; verify recorded "
-            "evidence_quote against the retrieved source text",
+        # Build summary
+        n_verified = sum(1 for r in resolved if r["status"] == "verified")
+        n_suspect = sum(1 for r in resolved if r["status"] == "suspect-title-match")
+        n_unsupported = sum(1 for r in resolved if r["status"] == "unsupported-claim")
+        n_phantom = sum(1 for r in resolved if r["status"] == "phantom")
+        n_unverified = sum(1 for r in resolved if r["status"] == "unverified")
+        # §3.3 CRITICAL: all_verified requires suspect == 0 and unsupported == 0 too
+        all_verified = (
+            len(resolved) > 0
+            and n_suspect == 0
+            and n_unsupported == 0
+            and n_phantom == 0
+            and n_unverified == 0
         )
-    sidecar.add_output(manifest_path)
 
-    # Fire relay codes conditionally
-    if n_phantom > 0:
-        sidecar.warn(
-            f"{n_phantom} phantom citation(s) found: "
-            f"{_format_relay_ids(resolved, 'phantom')}",
-            code="cite.phantom_citation",
+        manifest = {
+            "schema": "oase.citation-manifest.v1",
+            "target_id": target_id,
+            "target_file": target_file,
+            "target_sha256": target_sha256,
+            "verified_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "verifier": f"oase-cite/{CLI_VERSION}",
+            "claim_check_enabled": check_claims,
+            "summary": {
+                "total": len(resolved),
+                "verified": n_verified,
+                "suspect": n_suspect,
+                "unsupported": n_unsupported,
+                "phantom": n_phantom,
+                "unverified": n_unverified,
+                "all_verified": all_verified,
+            },
+            "extraction_basis": extraction_basis,
+            "citations": resolved,
+        }
+
+        # Prepare output payload (encoded once for write + sidecar digest)
+        encoded = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
+        if run_root is not None:
+            manifest_name = f"{target_id}.json"
+            meta_name = f"{target_id}.meta.json"
+            manifest_path = run_root / "citations" / manifest_name
+            meta_dest = run_root / "meta" / "citations" / meta_name
+            output_ref = f"citations/{manifest_name}"
+        else:
+            if target_dir is None:
+                raise ArtifactError("citation output directory was not resolved")
+            slug = _slug(file_path.stem)
+            manifest_path = target_dir / f"{slug}.citations.json"
+            meta_dest = target_dir / f"{slug}.meta.json"
+            output_ref = manifest_path.name
+
+        # Build sidecar
+        endpoints = set(extra_endpoints)
+        for r in resolved:
+            src = r.get("source")
+            if src == "crossref":
+                endpoints.add("crossref")
+            elif src == "epmc":
+                endpoints.add("europepmc")
+            elif src == "ctgov":
+                endpoints.add("clinicaltrials.gov")
+        endpoint_str = " + ".join(sorted(endpoints)) or "none"
+
+        sidecar_params: dict[str, Any] = {
+            "file": target_file,
+            "extraction_basis": extraction_basis,
+            "title_match_tolerance": title_match_tolerance,
+            "title_suspect_floor": title_suspect_floor,
+            "check_claims": check_claims,
+        }
+        if run_root is not None:
+            sidecar_params["hypex_run"] = run_root.name
+        if check_claims:
+            sidecar_params["claim_model"] = claim_model
+            sidecar_params["max_claims"] = max_claims
+
+        sidecar = provenance.Sidecar(
+            tool="cite",
+            subcommand="verify",
+            endpoint=endpoint_str,
+            parameters=sidecar_params,
         )
-    if n_unsupported > 0:
-        sidecar.warn(
-            f"{n_unsupported} citation(s) resolved but do not support the claim: "
-            f"{_format_relay_ids(resolved, 'unsupported-claim')}",
-            code="cite.unsupported_claim",
-        )
-    if n_suspect > 0:
-        sidecar.warn(
-            f"{n_suspect} suspect title match(es): "
-            f"{_format_relay_ids(resolved, 'suspect-title-match')}",
-            code="cite.suspect_title_match",
-        )
-    if n_unverified > 0:
-        unverified_with_network = [
-            r
-            for r in resolved
-            if r["status"] == "unverified"
-            and r.get("reason") in ("network_error", "timeout")
-        ]
-        if unverified_with_network:
-            sidecar.warn(
-                f"{len(unverified_with_network)} citation(s) unverified due to "
-                "network issues",
-                code="cite.unresolved_offline",
+        sidecar.note("target_sha256", target_sha256)
+        if check_claims:
+            sidecar.note("claim_check_model", claim_model)
+            if _GEMINI_3_PLUS_RE.match(claim_model):
+                sidecar.note("claim_check_thinking_level", CLAIM_THINKING_LEVEL)
+            sidecar.note(
+                "claim_check_reproducibility",
+                "non-deterministic generative model judgment; verify recorded "
+                "evidence_quote against the retrieved source text",
             )
-    incomplete_msg = _incomplete_claim_message(resolved)
-    if incomplete_msg:
-        sidecar.warn(incomplete_msg, code="cite.claim_check_incomplete")
-    if extraction_basis != "structured":
-        sidecar.warn(
-            f"extraction basis is {extraction_basis!r}: references were "
-            "recovered by pattern match, not from document structure",
-            code="cite.extraction_incomplete",
+        sidecar.add_output_bytes(output_ref, encoded)
+
+        # Fire relay codes conditionally
+        if n_phantom > 0:
+            sidecar.warn(
+                f"{n_phantom} phantom citation(s) found: "
+                f"{_format_relay_ids(resolved, 'phantom')}",
+                code="cite.phantom_citation",
+            )
+        if n_unsupported > 0:
+            sidecar.warn(
+                f"{n_unsupported} citation(s) resolved but do not support the claim: "
+                f"{_format_relay_ids(resolved, 'unsupported-claim')}",
+                code="cite.unsupported_claim",
+            )
+        if n_suspect > 0:
+            sidecar.warn(
+                f"{n_suspect} suspect title match(es): "
+                f"{_format_relay_ids(resolved, 'suspect-title-match')}",
+                code="cite.suspect_title_match",
+            )
+        if n_unverified > 0:
+            unverified_with_network = [
+                r
+                for r in resolved
+                if r["status"] == "unverified"
+                and r.get("reason") in ("network_error", "timeout")
+            ]
+            if unverified_with_network:
+                sidecar.warn(
+                    f"{len(unverified_with_network)} citation(s) unverified due to "
+                    "network issues",
+                    code="cite.unresolved_offline",
+                )
+        incomplete_msg = _incomplete_claim_message(resolved)
+        if incomplete_msg:
+            sidecar.warn(incomplete_msg, code="cite.claim_check_incomplete")
+        if extraction_basis != "structured":
+            sidecar.warn(
+                f"extraction basis is {extraction_basis!r}: references were "
+                "recovered by pattern match, not from document structure",
+                code="cite.extraction_incomplete",
+            )
+
+        if run_root is not None:
+            if run_fd is None:
+                raise ArtifactError("hypex run directory descriptor is unavailable")
+            # Pin citations/ and meta/citations/ via dir_fd so `hypex validate --run`
+            # sees only manifest JSON files and parent directories cannot be swapped.
+            with ExitStack() as write_stack:
+                cit_fd = _open_subdir_fd(
+                    run_fd, ("citations",), create=True, label=run_root
+                )
+                if cit_fd is None:
+                    raise ArtifactError(
+                        f"failed to open hypex citations directory under {run_root}"
+                    )
+                write_stack.callback(os.close, cit_fd)
+                meta_fd = _open_subdir_fd(
+                    run_fd, ("meta", "citations"), create=True, label=run_root
+                )
+                if meta_fd is None:
+                    raise ArtifactError(
+                        f"failed to open hypex citation sidecar directory under {run_root}"
+                    )
+                write_stack.callback(os.close, meta_fd)
+                lock_name = f".{target_id}.lock"
+                _lock_target_in_dir_fd(
+                    meta_fd,
+                    lock_name,
+                    run_root / "meta" / "citations" / lock_name,
+                    write_stack,
+                )
+                cross_wo_warning = _check_existing_hypex_artifacts(
+                    cit_fd,
+                    meta_fd,
+                    manifest_name,
+                    meta_name,
+                    overwrite=overwrite,
+                    overwrite_cross_wo=overwrite_cross_wo,
+                    check_claims=check_claims,
+                    manifest_display=manifest_path,
+                    meta_display=meta_dest,
+                )
+                if cross_wo_warning:
+                    sidecar.warn(cross_wo_warning, code="provenance.cross_wo_overwrite")
+                meta_bytes = (json.dumps(sidecar.to_dict(), indent=2) + "\n").encode(
+                    "utf-8"
+                )
+                _publish_pair_in_dir_fd(
+                    cit_fd,
+                    meta_fd,
+                    manifest_name,
+                    meta_name,
+                    encoded,
+                    meta_bytes,
+                    overwrite=overwrite,
+                    manifest_display=manifest_path,
+                    meta_display=meta_dest,
+                    cleanup_stack=write_stack,
+                )
+            meta_path = meta_dest
+        else:
+            if pinned_out_fd is None:
+                raise ArtifactError(
+                    "citation output directory descriptor is unavailable"
+                )
+            with ExitStack() as write_stack:
+                meta_bytes = (json.dumps(sidecar.to_dict(), indent=2) + "\n").encode(
+                    "utf-8"
+                )
+                _publish_pair_in_dir_fd(
+                    pinned_out_fd,
+                    pinned_out_fd,
+                    manifest_path.name,
+                    meta_dest.name,
+                    encoded,
+                    meta_bytes,
+                    overwrite=True,
+                    manifest_display=manifest_path,
+                    meta_display=meta_dest,
+                    cleanup_stack=write_stack,
+                )
+            meta_path = meta_dest
+
+        # Emit output
+        emit.data("summary", manifest["summary"])
+        emit.data("extraction_basis", extraction_basis)
+        emit.data("all_verified", all_verified)
+        emit.line(f"Citation verification: {file_path.name}")
+        emit.line(
+            f"  {len(resolved)} citation(s): {n_verified} verified, "
+            f"{n_suspect} suspect, {n_unsupported} unsupported, "
+            f"{n_phantom} phantom, {n_unverified} unverified"
         )
-
-    meta_path = sidecar.write(target_dir / f"{slug}.meta.json")
-
-    # Emit output
-    emit.data("summary", manifest["summary"])
-    emit.data("extraction_basis", extraction_basis)
-    emit.data("all_verified", all_verified)
-    emit.line(f"Citation verification: {file_path.name}")
-    emit.line(
-        f"  {len(resolved)} citation(s): {n_verified} verified, "
-        f"{n_suspect} suspect, {n_unsupported} unsupported, "
-        f"{n_phantom} phantom, {n_unverified} unverified"
-    )
-    emit.line(f"  all_verified: {all_verified}")
-    emit.line(f"  extraction_basis: {extraction_basis}")
-    for r in resolved[:10]:
-        emit.line(f"  {r['raw_id']}: {r['status']} ({r['reason']})")
-    if len(resolved) > 10:
-        emit.line(f"  ... {len(resolved) - 10} more in the manifest")
-    for relay in sidecar.relays:
-        emit.line(f"relay {relay['code']}: {relay['message']}")
-    emit.path(manifest_path, role="manifest")
-    emit.path(meta_path, role="sidecar")
-    emit.flush()
+        emit.line(f"  all_verified: {all_verified}")
+        emit.line(f"  extraction_basis: {extraction_basis}")
+        for r in resolved[:10]:
+            emit.line(f"  {r['raw_id']}: {r['status']} ({r['reason']})")
+        if len(resolved) > 10:
+            emit.line(f"  ... {len(resolved) - 10} more in the manifest")
+        for relay in sidecar.relays:
+            emit.line(f"relay {relay['code']}: {relay['message']}")
+        emit.path(manifest_path, role="manifest")
+        emit.path(meta_path, role="sidecar")
+        emit.flush()
 
 
 @cite.command("analyze")
@@ -2364,18 +3452,21 @@ def analyze_cmd(
 ) -> None:
     """Compute a verification verdict from a citation manifest. No network.
 
-    Reads the .citations.json artifact written by `verify` and produces
-    an .analysis.json with verdicts and mandatory relays.
+    Reads an in-project ``oase.citation-manifest.v1`` artifact written by
+    `verify` and produces an ``.analysis.json`` with verdicts and mandatory
+    relays. External Hypex run directories are ingested and analyzed via
+    `oase hypex ingest` and `oase hypex analyze`.
     """
     emit = emitter(as_json, quiet)
-    source_dir = state.project().artifact_dir(ARTIFACT_CLASS, from_dir)
-    target_dir = state.project().artifact_dir(ARTIFACT_CLASS, out)
+    project = state.project()
+    source_dir = project.artifact_dir(ARTIFACT_CLASS, from_dir)
+    target_dir = project.artifact_dir(ARTIFACT_CLASS, out)
 
     # Locate the manifest
     if artifact and Path(artifact).suffix == ".json":
         manifest_path = Path(artifact)
         if not manifest_path.is_absolute():
-            manifest_path = state.project().root / manifest_path
+            manifest_path = project.root / manifest_path
     else:
         # Find .citations.json in the source dir
         candidates = sorted(source_dir.glob("*.citations.json"))
@@ -2390,7 +3481,46 @@ def analyze_cmd(
             )
         manifest_path = candidates[0]
 
-    manifest = provenance.read_json(manifest_path, "citation manifest")
+    if not is_safe_to_open(manifest_path):
+        raise Refusal(
+            f"refusing to read symlinked citation manifest: {manifest_path}",
+            detail="symlink exploitation guard",
+        )
+    resolved_root = project.root.resolve()
+    confined = confine_path(resolved_root, manifest_path)
+    if confined is None:
+        raise ArtifactError(
+            f"source path escapes project root: {manifest_path}",
+            detail=f"project root is {project.root}",
+        )
+    rel_manifest = confined.relative_to(resolved_root)
+    if not rel_manifest.parts:
+        raise ArtifactError(f"expected regular file: {manifest_path}")
+    with ExitStack() as read_stack:
+        root_fd = _open_dir_fd(resolved_root)
+        read_stack.callback(os.close, root_fd)
+        parent_fd = _open_subdir_fd(
+            root_fd, rel_manifest.parts[:-1], create=False, label=resolved_root
+        )
+        if parent_fd is None:
+            raise ArtifactError(f"citation manifest not found: {manifest_path}")
+        read_stack.callback(os.close, parent_fd)
+        try:
+            manifest_bytes = _read_regular_bytes_in_dir_fd(
+                parent_fd, rel_manifest.name, confined
+            )
+        except FileNotFoundError as exc:
+            raise ArtifactError(
+                f"citation manifest not found: {manifest_path}"
+            ) from exc
+    manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+    try:
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SchemaError(
+            f"citation manifest is not valid JSON: {manifest_path.name}",
+            detail=str(exc),
+        ) from exc
     if (
         not isinstance(manifest, dict)
         or manifest.get("schema") != "oase.citation-manifest.v1"
@@ -2506,11 +3636,12 @@ def analyze_cmd(
     }
 
     # Derive analysis filename from manifest filename
-    analysis_name = manifest_path.name.replace(".citations.json", ".analysis.json")
+    stem = manifest_path.name.removesuffix(".citations.json").removesuffix(".json")
+    analysis_name = f"{stem}.analysis.json"
 
     analysis_path = provenance.write_analysis(
         target_dir / analysis_name,
-        source=state.project().relative(manifest_path),
+        source=confined,
         threshold_set=thresholds.tag,
         thresholds_applied=thresholds.applied(),
         metrics=metrics,
@@ -2520,6 +3651,8 @@ def analyze_cmd(
         unresolved=thresholds.unresolved(),
         mandatory_relays=relays,
         suppress_warnings=as_json,
+        project_root=resolved_root,
+        source_sha256=manifest_sha256,
     )
 
     emit.data("verdict", verdict)

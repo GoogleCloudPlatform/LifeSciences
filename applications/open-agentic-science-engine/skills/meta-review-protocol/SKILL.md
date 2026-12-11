@@ -231,8 +231,11 @@ For each hypothesis in the top 10, independently verify its key evidence claims
 using OASE's citation and literature commands:
 
 ```bash
-# Verify the complete Hypex evidence array
-oase cite verify <run-dir>/hypotheses/H-XXXX.json --out raw/citations
+# Inspect any existing reflection manifest at <run-dir>/citations/H-XXXX.json read-only,
+# and write independent meta-review verification output outside <run-dir>/citations/.
+# <run-id> must be a single path segment matching the run directory basename
+# (no slashes, `..`, or shell metacharacters).
+oase cite verify "<run-dir>/hypotheses/H-XXXX.json" --out "raw/literature/meta-review/<run-id>"
 
 # Resolve any PMID, arXiv identifier, or DOI into an OASE literature artifact
 oase litref resolve <identifier> --json

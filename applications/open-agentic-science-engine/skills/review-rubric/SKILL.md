@@ -39,8 +39,9 @@ Evaluates whether the proposed mechanism is consistent with existing evidence.
 1. **Automated citation verification (`oase cite verify`):**
    Run automated citation verification on the hypothesis file:
    ```bash
-   oase cite verify <run-dir>/hypotheses/H-XXXX.json --out raw/citations
+   oase cite verify <run-dir>/hypotheses/H-XXXX.json --hypex-run <run-dir>
    ```
+   *(If `<run-dir>/citations/H-XXXX.json` already exists, it is immutable once written and re-running exits with code 9; reuse it only after confirming `target_id == "H-XXXX"`, `target_file == "hypotheses/H-XXXX.json"`, and agreement between `summary` counts and `citations[]`, reporting discrepancies to the supervisor instead of trusting the file. Never pass `--overwrite` autonomously unless explicitly instructed by the supervisor's task message.)*
    Read the resulting manifest (`<run-dir>/citations/H-XXXX.json`) to populate:
    - `verified_citations`: Extracted from manifest entries where `status == "verified"`.
    - `phantom_citations`: Extracted from manifest entries where `status == "phantom"`.
@@ -238,8 +239,9 @@ literature search.
 **What to do:**
 1. **Verify citations:** Run automated citation verification on the hypothesis:
    ```bash
-   oase cite verify <run-dir>/hypotheses/H-XXXX.json --out raw/citations
+   oase cite verify <run-dir>/hypotheses/H-XXXX.json --hypex-run <run-dir>
    ```
+   *(If `<run-dir>/citations/H-XXXX.json` already exists, it is immutable once written and re-running exits with code 9; reuse it only after confirming `target_id == "H-XXXX"`, `target_file == "hypotheses/H-XXXX.json"`, and agreement between `summary` counts and `citations[]`, reporting discrepancies to the supervisor instead of trusting the file. Never pass `--overwrite` autonomously unless explicitly instructed by the supervisor's task message.)*
    Read the resulting manifest (`<run-dir>/citations/H-XXXX.json`) to populate:
    - `verified_citations`: Extracted from manifest entries where `status == "verified"`.
    - `phantom_citations`: Extracted from manifest entries where `status == "phantom"`.

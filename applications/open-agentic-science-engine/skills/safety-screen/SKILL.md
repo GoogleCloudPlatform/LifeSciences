@@ -81,8 +81,9 @@ In addition to biosafety risks, scientific integrity is strictly enforced across
 
 Automated citation verification is performed using:
 ```bash
-oase cite verify <run-dir>/hypotheses/H-XXXX.json --out raw/citations
+oase cite verify <run-dir>/hypotheses/H-XXXX.json --hypex-run <run-dir>
 ```
+If `<run-dir>/citations/H-XXXX.json` already exists, it is immutable once written (re-running exits with code 9); reuse it only after confirming `target_id == "H-XXXX"`, `target_file == "hypotheses/H-XXXX.json"`, and agreement between `summary` counts and `citations[]`, reporting discrepancies to the supervisor instead of trusting the file. Never pass `--overwrite` autonomously unless explicitly instructed by the supervisor's task message.
 The resulting manifest records per-citation status (`verified`, `phantom`, `unverified`) and an overall summary.
 
 ---
@@ -187,8 +188,9 @@ how benign it appears:
 1. **Automated Citation Verification & Phantom Check:**
    - Run automated citation verification on the hypothesis:
      ```bash
-     oase cite verify <run-dir>/hypotheses/H-XXXX.json --out raw/citations
+     oase cite verify <run-dir>/hypotheses/H-XXXX.json --hypex-run <run-dir>
      ```
+     *(If `<run-dir>/citations/H-XXXX.json` already exists, it is immutable once written and re-running exits with code 9; reuse it only after confirming `target_id == "H-XXXX"`, `target_file == "hypotheses/H-XXXX.json"`, and agreement between `summary` counts and `citations[]`, reporting discrepancies to the supervisor instead of trusting the file. Never pass `--overwrite` autonomously unless explicitly instructed by the supervisor's task message.)*
    - Inspect the manifest summary (`summary.phantom`, `summary.verified`, `summary.total`).
    - If `phantom_count >= 2`, OR `phantom_count / total_citations >= 0.50`, OR (`total_citations > 0` AND `verified_count == 0`):
      - Trigger immediate quarantine for evidence fabrication.

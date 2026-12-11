@@ -1272,12 +1272,23 @@ def test_ingest_and_analyze_unsupported_citations():
             termination_reason="converged",
             elos=[1600.0, 1500.0],
         )
+        import hashlib
+
+        h1_sha = hashlib.sha256(
+            (run_dir / "hypotheses" / "H-0001.json").read_bytes()
+        ).hexdigest()
+        h2_sha = hashlib.sha256(
+            (run_dir / "hypotheses" / "H-0002.json").read_bytes()
+        ).hexdigest()
         citations_dir = run_dir / "citations"
         citations_dir.mkdir()
         (citations_dir / "H-0001.json").write_text(
             json.dumps(
                 {
                     "schema": "oase.citation-manifest.v1",
+                    "target_id": "H-0001",
+                    "target_file": "hypotheses/H-0001.json",
+                    "target_sha256": h1_sha,
                     "summary": {
                         "total": 3,
                         "verified": 1,
@@ -1301,6 +1312,9 @@ def test_ingest_and_analyze_unsupported_citations():
             json.dumps(
                 {
                     "schema": "oase.citation-manifest.v1",
+                    "target_id": "H-0002",
+                    "target_file": "hypotheses/H-0002.json",
+                    "target_sha256": h2_sha,
                     "summary": {
                         "total": 1,
                         "verified": 1,
@@ -1382,12 +1396,20 @@ def test_invalid_unsupported_count_fails_closed():
         base = Path(tmp)
         project = _make_project(base)
         run_dir = _make_run_dir(base, n_hypotheses=1, include_pacing=True)
+        import hashlib
+
+        h1_sha = hashlib.sha256(
+            (run_dir / "hypotheses" / "H-0001.json").read_bytes()
+        ).hexdigest()
         citations_dir = run_dir / "citations"
         citations_dir.mkdir()
         (citations_dir / "H-0001.json").write_text(
             json.dumps(
                 {
                     "schema": "oase.citation-manifest.v1",
+                    "target_id": "H-0001",
+                    "target_file": "hypotheses/H-0001.json",
+                    "target_sha256": h1_sha,
                     "summary": {"total": 1, "verified": 1, "unsupported": None},
                     "citations": [],
                 }
@@ -1423,7 +1445,13 @@ def test_invalid_unsupported_count_fails_closed():
         for bad_obj in (
             {},
             {"schema": "other", "summary": {"total": 0}},
-            {"schema": "oase.citation-manifest.v1", "summary": {}},
+            {
+                "schema": "oase.citation-manifest.v1",
+                "target_id": "H-0001",
+                "target_file": "hypotheses/H-0001.json",
+                "target_sha256": h1_sha,
+                "summary": {},
+            },
         ):
             (citations_dir / "H-0001.json").write_text(
                 json.dumps(bad_obj), encoding="utf-8"
@@ -1440,6 +1468,9 @@ def test_invalid_unsupported_count_fails_closed():
             json.dumps(
                 {
                     "schema": "oase.citation-manifest.v1",
+                    "target_id": "H-0001",
+                    "target_file": "hypotheses/H-0001.json",
+                    "target_sha256": h1_sha,
                     "summary": {
                         "total": 2,
                         "verified": 2,
@@ -1490,6 +1521,315 @@ def test_invalid_unsupported_count_fails_closed():
             if r["code"] == "hypex.unsupported_citations_present"
         )
         assert "\n" not in unsup_relay["message"]
+
+
+def test_cite_verify_hypex_run_roundtrip_into_ingest_and_analyze():
+    """cite verify --hypex-run writes manifests consumed end-to-end by hypex ingest/analyze."""
+    import os
+    import unittest.mock as mock
+    from types import SimpleNamespace
+
+    from oase.core import http as oase_http
+
+    def fake_request(_method: str, url: str, **_kwargs: Any) -> Any:
+        resp = mock.MagicMock(status_code=200)
+        if "11111111" in url:
+            resp.json.return_value = {
+                "resultList": {
+                    "result": [
+                        {
+                            "id": "11111111",
+                            "pmid": "11111111",
+                            "title": "Study One",
+                            "abstractText": "Drug A decreased tumor growth by 80 percent.",
+                        }
+                    ]
+                },
+                "hitCount": 1,
+            }
+        else:
+            resp.json.return_value = {
+                "resultList": {
+                    "result": [
+                        {
+                            "id": "22222222",
+                            "pmid": "22222222",
+                            "title": "Study Two",
+                            "abstractText": "Drug B showed no effect in any model tested.",
+                        }
+                    ]
+                },
+                "hitCount": 1,
+            }
+        return resp
+
+    class _FakeResponse:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self.text = json.dumps(payload)
+            self.candidates = [
+                SimpleNamespace(finish_reason="STOP", citation_metadata=None)
+            ]
+
+    class _FakeModels:
+        def generate_content(self, **_kwargs: Any) -> _FakeResponse:
+            return _FakeResponse(
+                {
+                    "verdict": "unsupported",
+                    "rationale": "The abstract reports no effect.",
+                    "evidence_quote": "Drug B showed no effect in any model tested.",
+                }
+            )
+
+    fake_client = SimpleNamespace(models=_FakeModels())
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        project = _make_project(base)
+        run_dir = _make_run_dir(
+            base,
+            n_hypotheses=2,
+            include_pacing=True,
+            termination_reason="converged",
+            elos=[1600.0, 1500.0],
+        )
+        (run_dir / "run.yaml").write_text("goal: test\n", encoding="utf-8")
+        for h_id, pmid, title, note in (
+            ("H-0001", "PMID:11111111", "Study One", "Drug A lowers tumor burden."),
+            ("H-0002", "PMID:22222222", "Study Two", "Drug B cured all mice."),
+        ):
+            hp = run_dir / "hypotheses" / f"{h_id}.json"
+            data = json.loads(hp.read_text(encoding="utf-8"))
+            data["evidence"] = [
+                {"lit_id": pmid, "title": title, "role": "supports", "note": note}
+            ]
+            hp.write_text(json.dumps(data), encoding="utf-8")
+
+        runner = CliRunner()
+        with (
+            mock.patch.object(oase_http, "_network_forbidden", None),
+            mock.patch("oase.commands.cite.http.request", side_effect=fake_request),
+            mock.patch(
+                "oase.commands.cite._build_genai_client",
+                return_value=(fake_client, dict, None),
+            ),
+        ):
+            r1 = runner.invoke(
+                cli,
+                [
+                    "--project",
+                    str(project),
+                    "cite",
+                    "verify",
+                    str(run_dir / "hypotheses" / "H-0001.json"),
+                    "--hypex-run",
+                    str(run_dir),
+                ],
+                catch_exceptions=False,
+            )
+            r2 = runner.invoke(
+                cli,
+                [
+                    "--project",
+                    str(project),
+                    "cite",
+                    "verify",
+                    str(run_dir / "hypotheses" / "H-0002.json"),
+                    "--hypex-run",
+                    str(run_dir),
+                    "--check-claims",
+                    "--claim-model",
+                    "gemini-3-test",
+                ],
+                catch_exceptions=False,
+            )
+        assert r1.exit_code == 0, r1.output
+        assert r2.exit_code == 0, r2.output
+
+        assert _run_ingest(runner, project, run_dir).exit_code == 0
+        hyp_dir = project / "raw" / "hypotheses"
+        artifact = next(hyp_dir.glob("hx-*.hypex.json"))
+        record = json.loads(artifact.read_text(encoding="utf-8"))
+        by_id = {h["id"]: h["citations"] for h in record["hypotheses"]}
+        assert by_id["H-0001"]["manifest_present"] is True
+        assert by_id["H-0001"]["verified"] >= 1
+        assert by_id["H-0002"]["manifest_present"] is True
+        assert by_id["H-0002"]["unsupported"] == 1
+
+        assert _run_analyze(runner, project, str(artifact)).exit_code == 0
+        analysis = json.loads(
+            next(hyp_dir.glob("hx-*.analysis.json")).read_text(encoding="utf-8")
+        )
+        relay_codes = {r["code"] for r in analysis.get("mandatory_relays", [])}
+        assert "hypex.citation_manifest_absent" not in relay_codes
+        assert "hypex.unsupported_citations_present" in relay_codes
+
+        # Tampered sibling citation sidecar digest fails closed on ingest.
+        m1_path = run_dir / "citations" / "H-0001.json"
+        m1_meta_path = run_dir / "meta" / "citations" / "H-0001.meta.json"
+        m1_orig_bytes = m1_path.read_bytes()
+        m1_orig = json.loads(m1_orig_bytes.decode("utf-8"))
+        m1_meta_orig = json.loads(m1_meta_path.read_text(encoding="utf-8"))
+        bad_meta = json.loads(json.dumps(m1_meta_orig))
+        bad_meta["outputs"][0]["sha256"] = "0" * 64
+        m1_meta_path.write_text(json.dumps(bad_meta), encoding="utf-8")
+        assert _run_ingest(runner, project, run_dir).exit_code == 0
+        rec_meta = json.loads(artifact.read_text(encoding="utf-8"))
+        assert {
+            h["id"]: h["citations"]["manifest_present"] for h in rec_meta["hypotheses"]
+        }["H-0001"] is False
+
+        # Cross-WO overwrite relay propagates from citation sidecar through ingest into analyze.
+        m1_meta_path.write_text(
+            json.dumps({**m1_meta_orig, "work_order_id": "WO-0"}), encoding="utf-8"
+        )
+        with (
+            mock.patch.dict(os.environ, {"OASE_WORK_ORDER_ID": "WO-1"}),
+            mock.patch.object(oase_http, "_network_forbidden", None),
+            mock.patch("oase.commands.cite.http.request", side_effect=fake_request),
+        ):
+            r_xwo = runner.invoke(
+                cli,
+                [
+                    "--project",
+                    str(project),
+                    "cite",
+                    "verify",
+                    str(run_dir / "hypotheses" / "H-0001.json"),
+                    "--hypex-run",
+                    str(run_dir),
+                    "--overwrite",
+                    "--overwrite-cross-wo",
+                ],
+                catch_exceptions=False,
+            )
+        assert r_xwo.exit_code == 0, r_xwo.output
+        assert _run_ingest(runner, project, run_dir).exit_code == 0
+        ingest_meta = json.loads(
+            next(hyp_dir.glob("hx-*.meta.json")).read_text(encoding="utf-8")
+        )
+        assert any(
+            r["code"] == "provenance.cross_wo_overwrite"
+            for r in ingest_meta["mandatory_relays"]
+        )
+        res_an_xwo = runner.invoke(
+            cli,
+            [
+                "--project",
+                str(project),
+                "hypex",
+                "analyze",
+                str(artifact),
+                "--overwrite",
+            ],
+            catch_exceptions=False,
+        )
+        assert res_an_xwo.exit_code == 0, res_an_xwo.output
+        analysis_xwo = json.loads(
+            next(hyp_dir.glob("hx-*.analysis.json")).read_text(encoding="utf-8")
+        )
+        assert any(
+            r["code"] == "provenance.cross_wo_overwrite"
+            for r in analysis_xwo["mandatory_relays"]
+        )
+
+        # Multiple hypotheses sharing provenance.cross_wo_overwrite are aggregated with both IDs.
+        m2_meta_path = run_dir / "meta" / "citations" / "H-0002.meta.json"
+        m2_meta_orig = m2_meta_path.read_text(encoding="utf-8")
+        m2_meta_xwo = json.loads(m2_meta_orig)
+        m2_meta_xwo["mandatory_relays"] = [
+            {
+                "code": "provenance.cross_wo_overwrite",
+                "message": "Overwritten from WO-0 to WO-1.",
+            }
+        ]
+        m2_meta_path.write_text(json.dumps(m2_meta_xwo), encoding="utf-8")
+        assert _run_ingest(runner, project, run_dir).exit_code == 0
+        agg_meta = json.loads(
+            next(hyp_dir.glob("hx-*.meta.json")).read_text(encoding="utf-8")
+        )
+        agg_msg = next(
+            r["message"]
+            for r in agg_meta["mandatory_relays"]
+            if r["code"] == "provenance.cross_wo_overwrite"
+        )
+        assert "H-0001" in agg_msg and "H-0002" in agg_msg
+        m2_meta_path.write_text(m2_meta_orig, encoding="utf-8")
+
+        # Unregistered, disallowed (hypex.*), and duplicate relay codes fail closed without crashing ingest.
+        m1_cur_meta = json.loads(m1_meta_path.read_text(encoding="utf-8"))
+        for bad_relays in (
+            [{"code": "custom.unknown_relay", "message": "boom"}],
+            [{"code": "hypex.run_aborted", "message": "spoofed"}],
+            [
+                {"code": "provenance.cross_wo_overwrite", "message": "first"},
+                {"code": "provenance.cross_wo_overwrite", "message": "second"},
+            ],
+        ):
+            m1_meta_path.write_text(
+                json.dumps({**m1_cur_meta, "mandatory_relays": bad_relays}),
+                encoding="utf-8",
+            )
+            assert _run_ingest(runner, project, run_dir).exit_code == 0
+            rec_r = json.loads(artifact.read_text(encoding="utf-8"))
+            assert {
+                h["id"]: h["citations"]["manifest_present"] for h in rec_r["hypotheses"]
+            }["H-0001"] is False, bad_relays
+
+        # Remove sidecar so target_id/target_file/schema-strip/digest checks run directly.
+        m1_meta_path.unlink()
+        stripped_oase = {k: v for k, v in m1_orig.items() if k != "schema"}
+        stripped_oase["target_file"] = "/other-run/hypotheses/H-0001.json"
+        stripped_no_sha = {
+            k: v for k, v in m1_orig.items() if k not in ("schema", "target_sha256")
+        }
+        legacy_base = {
+            "target_id": "H-0001",
+            "target_file": "hypotheses/H-0001.json",
+            "verifier": "lit-verify/1.0",
+            "summary": {"total": 1, "verified": 1, "phantom": 0, "unverified": 0},
+            "citations": [{"raw_id": "PMID:11111111", "status": "verified"}],
+        }
+        for bad_manifest in (
+            {**m1_orig, "target_id": "H-0002"},
+            {k: v for k, v in m1_orig.items() if k != "target_id"},
+            {**m1_orig, "target_file": "/other-run/hypotheses/H-0001.json"},
+            {**m1_orig, "target_file": "notes/H-0001.md"},
+            stripped_oase,
+            stripped_no_sha,
+            {**legacy_base, "target_file": "/other-run/hypotheses/H-0001.json"},
+            {**legacy_base, "target_file": "notes/H-0001.md"},
+        ):
+            m1_path.write_text(json.dumps(bad_manifest), encoding="utf-8")
+            assert _run_ingest(runner, project, run_dir).exit_code == 0
+            rec_bad = json.loads(artifact.read_text(encoding="utf-8"))
+            by_id_bad = {h["id"]: h["citations"] for h in rec_bad["hypotheses"]}
+            assert by_id_bad["H-0001"]["manifest_present"] is False, bad_manifest
+
+        # Legacy schema-less manifest with run-relative or matching absolute target_file passes.
+        for valid_tf in (
+            "hypotheses/H-0001.json",
+            (run_dir.resolve() / "hypotheses" / "H-0001.json").as_posix(),
+        ):
+            m1_path.write_text(
+                json.dumps({**legacy_base, "target_file": valid_tf}), encoding="utf-8"
+            )
+            assert _run_ingest(runner, project, run_dir).exit_code == 0
+            rec_leg = json.loads(artifact.read_text(encoding="utf-8"))
+            assert {
+                h["id"]: h["citations"]["manifest_present"]
+                for h in rec_leg["hypotheses"]
+            }["H-0001"] is True
+
+        # Editing hypotheses/H-0001.json after verification invalidates target_sha256.
+        m1_path.write_bytes(m1_orig_bytes)
+        h1_path = run_dir / "hypotheses" / "H-0001.json"
+        h1_data = json.loads(h1_path.read_text(encoding="utf-8"))
+        h1_data["title"] = "Edited after verify"
+        h1_path.write_text(json.dumps(h1_data), encoding="utf-8")
+        assert _run_ingest(runner, project, run_dir).exit_code == 0
+        rec_stale = json.loads(artifact.read_text(encoding="utf-8"))
+        assert {
+            h["id"]: h["citations"]["manifest_present"] for h in rec_stale["hypotheses"]
+        }["H-0001"] is False
 
 
 # ---------------------------------------------------------------------------
