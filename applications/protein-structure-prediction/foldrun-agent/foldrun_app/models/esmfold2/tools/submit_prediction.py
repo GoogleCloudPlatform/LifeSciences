@@ -165,9 +165,9 @@ class ESMFOLD2SubmitPredictionTool(ESMFOLD2Tool):
             self._upload_to_gcs(temp_json.name, gcs_query_path)
 
             if effective_use_msa:
-                filestore_ip, filestore_network = self._ensure_filestore_config()
+                vpc_network, hyperdisk_disk_name = self._ensure_storage_config()
             else:
-                filestore_ip, filestore_network = None, None
+                vpc_network, hyperdisk_disk_name = None, None
 
             hardware_config = self._get_hardware_config(
                 gpu_type,
@@ -242,8 +242,8 @@ class ESMFOLD2SubmitPredictionTool(ESMFOLD2Tool):
                 ),
                 package_path=pipeline_path,
                 hardware_config=hardware_config,
-                filestore_ip=filestore_ip,
-                filestore_network=filestore_network,
+                vpc_network=vpc_network,
+                hyperdisk_disk_name=hyperdisk_disk_name,
                 job_kwargs=job_kwargs,
                 service_account=self.config.pipelines_sa_email,
                 extra_temp_paths=[temp_json.name],

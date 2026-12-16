@@ -61,10 +61,10 @@ You do **not** need to configure these manually — `deploy-all.sh` handles ever
 
 | Service Account | ID | Purpose | Key Roles |
 |---|---|---|---|
-| **Agent SA** | `foldrun-agent-sa` | Agent Runtime identity & GCE `InstanceTemplate` creation | `aiplatform.user`, `aiplatform.sessionUser`, `batch.jobsEditor`, `compute.instanceAdmin.v1`, `compute.viewer`, `run.developer`, `storage.bucketViewer`, `file.viewer`, `iam.serviceAccountUser` on `pipelines-sa`, `batch-compute-sa`, `batch-msa-sa` |
+| **Agent SA** | `foldrun-agent-sa` | Agent Runtime identity, active Hyperdisk ML discovery & GCE `InstanceTemplate` creation | `aiplatform.user`, `aiplatform.sessionUser`, `batch.jobsEditor`, `compute.instanceAdmin.v1`, `compute.viewer`, `run.developer`, `storage.bucketViewer`, `iam.serviceAccountUser` on `pipelines-sa`, `batch-compute-sa`, `batch-msa-sa` |
 | **Pipelines SA** | `pipelines-sa` | Gemini Platform Pipelines (KFP v2) & Cloud Batch MSA launcher | `aiplatform.user`, `batch.jobsEditor`, `compute.viewer` (read-only), `logging.viewer`, `artifactregistry.reader`, `storage.objectUser` (data bucket), `storage.objectViewer` (databases bucket), `iam.serviceAccountUser` on `batch-msa-sa`, `run.jobsExecutorWithOverrides` (analysis job) |
 | **Batch MSA SA** | `batch-msa-sa` | Cloud Batch MSA & AF2 data-pipeline worker VMs | `batch.agentReporter`, `logging.logWriter`, `artifactregistry.reader` (`foldrun-repo`), `storage.objectViewer` (data bucket), `storage.objectUser` (`batch_msa_jobs/` only), `storage.objectCreator` (`caches/shared_msas_cache/` and `caches/of3_msas_cache/` write-once only; **zero** access to `pipeline_runs/` writes, `caches/af2_features_cache/` writes, or databases bucket) |
-| **Batch Compute SA** | `batch-compute-sa` | Cloud Batch database download/convert VMs | `batch.agentReporter`, `logging.logWriter`, `storage.bucketViewer`, `storage.objectUser` (databases bucket only; **zero** access to data bucket) |
+| **Batch Compute SA** | `batch-compute-sa` | Cloud Batch database download, MMseqs2 convert & Hyperdisk ML hydration VMs | `batch.agentReporter`, `logging.logWriter`, `storage.bucketViewer`, `storage.objectUser` (databases bucket only; **zero** access to data bucket) |
 | **Build SA** | `foldrun-build-sa` | Cloud Build CI/CD | `aiplatform.user`, `artifactregistry.writer`, `run.developer`, `compute.viewer` |
 | **Viewer SA** | `foldrun-viewer-sa` | Cloud Run viewer service | `storage.objectViewer` (bucket-scoped) |
 | **Analysis SA** | `foldrun-analysis-sa` | Cloud Run analysis jobs | `aiplatform.user`, `storage.objectAdmin` (bucket-scoped) |
@@ -80,17 +80,17 @@ Additionally, Terraform grants:
 
 - **External IP access (`constraints/compute.vmExternalIpAccess`)**: The architecture uses **Cloud NAT** for outbound internet
   access from private VMs. No external IPs are assigned to Batch or Pipeline VMs.
-- **Trusted Image Projects (`constraints/compute.trustedImageProjects`)**: Both Cloud Batch container MSA VMs and database download VMs default to standard **`projects/debian-cloud/global/images/family/debian-12`**, which is compliant out of the box with typical enterprise `constraints/compute.trustedImageProjects` policies (**zero exception needed for `projects/batch-custom-image`**; Cloud Batch automatically installs `nfs-common`, `docker-ce`, and `docker-credential-gcr` on boot in ~30s). Organizations that explicitly allow `projects/batch-custom-image` (or maintain a custom pre-baked image) can optionally set `BATCH_CONTAINER_IMAGE=projects/batch-custom-image/global/images/family/batch-debian-12-official` (or their custom image URI) to skip the ~30s bootstrap.
+- **Trusted Image Projects (`constraints/compute.trustedImageProjects`)**: Both Cloud Batch container MSA VMs and database download/hydration VMs default to standard **`projects/debian-cloud/global/images/family/debian-12`**, which is compliant out of the box with typical enterprise `constraints/compute.trustedImageProjects` policies (**zero exception needed for `projects/batch-custom-image`**; Cloud Batch automatically installs `docker-ce` and `docker-credential-gcr` on boot in ~30s). Organizations that explicitly allow `projects/batch-custom-image` (or maintain a custom pre-baked image) can optionally set `BATCH_CONTAINER_IMAGE=projects/batch-custom-image/global/images/family/batch-debian-12-official` (or their custom image URI) to skip the ~30s bootstrap.
 - **Shielded VM & GPU Secure Boot (`constraints/compute.requireShieldedVm`)**: All CPU Cloud Batch `InstanceTemplate`s enable full Shielded VM protections (`enable_vtpm=True`, `enable_integrity_monitoring=True`, `enable_secure_boot=True`). For optional **AlphaFold 2 `mmseqs2` GPU MSA** (`g2-standard-12` + NVIDIA L4 with `install_gpu_drivers=True`), the pipeline sets **`enable_secure_boot=False`** (while keeping vTPM and Integrity Monitoring enabled) because Debian's automated NVIDIA driver installation loads unsigned kernel modules that UEFI Secure Boot rejects (`Key was rejected by service`).
 - **IAM domain restriction (`constraints/iam.allowedPolicyMemberDomains`)**: If your org enforces this policy,
   ensure your corporate domain is allowed — needed for IAP-secured viewer access.
-- **VPC Peering & Shared VPC PSA Sizing (`constraints/compute.restrictVpcPeering`)**: All four KFP v2 inference pipelines (AF2, OF3, Boltz-2, ESMFold 2) run **100% peering-free** (zero `network` and zero `nfs_mounts` on every KFP task). Pipelines **no longer require a `/18` (16,384 IP) Gemini Platform Private Services Access allocation**. Only Filestore uses Private Services Access, so new Shared VPC deployments need only a **`/29`–`/26` Filestore-only PSA range** (Terraform keeps `peering_cidr = "10.1.0.0/16"` as its default so existing standalone VPC states do not recreate peering ranges).
+- **Zero VPC Peering / Zero PSA (`constraints/compute.restrictVpcPeering`)**: All four KFP v2 inference pipelines (AF2, OF3, Boltz-2, ESMFold 2) and Terraform infrastructure are **100% peering-free** (**Zero Filestore** and **Zero Private Services Access**). Neither standalone nor Shared VPC deployments require any reserved peering CIDR block (`0` peered IPs required).
 
 ### Network Architecture
 
 ```
 ┌────────────────────────────────────────────────────────────────────────────┐
-│  Air-Gapped KFP v2 Control Plane (Zero VPC Peering / Zero NFS Mounts)     │
+│  Air-Gapped KFP v2 Control Plane (Zero VPC Peering / Zero PSA)             │
 │  ┌──────────────────────────┐    ┌──────────────────────────────────────┐  │
 │  │ KFP Batch MSA Launcher   │    │ Gemini Platform GPU Predict          │  │
 │  │ (batch-launcher)         │    │ (GCS-backed, DWS FLEX_START)         │  │
@@ -100,34 +100,72 @@ Additionally, Terraform grants:
                 ▼                                     ▼
 ┌───────────────────────────────────────────┐  ┌─────────────────────────────┐
 │  Customer VPC / Shared VPC Subnet         │  │ Cloud Storage (GCS)         │
-│  (Private-Only via Cloud NAT)             │  │ • {project}-foldrun-data    │
+│  (Private-Only via Cloud NAT, Zero PSA)   │  │ • {project}-foldrun-data    │
 │  ┌─────────────────────────────────────┐  │  │   (outputs, GCS MSA/feature │
 │  │ Cloud Batch MSA VM (Shielded VM)    │  │  │    caches, templates.tar)   │
 │  │ • CPU: n4-standard-8 Gen 3/4 ladder │  │  │ • {project}-foldrun-gdbs    │
-│  │ • AF2 mmseqs2: g2-standard-12 + L4  │  │  │   (weights, mols.tar, DBs)  │
-│  │ • Tuned NFSv3 (:ro in Runnable[1])  │  │  └─────────────────────────────┘
-│  └──────────────────┬──────────────────┘  │
-│                     │ nconnect=7, ra=15360│
+│  │ • AF2 mmseqs2: g2-standard-12 + L4  │  │  │   (canonical DBs, weights,  │
+│  │ • Hyperdisk ML (:ro in Runnable[1]) │  │  │    mols.tar, hydrate src)   │
+│  └──────────────────┬──────────────────┘  │  └─────────────────────────────┘
+│                     │ ro,noload, ra=4096  │
 │  ┌──────────────────▼──────────────────┐  │
-│  │ Filestore BASIC_SSD (/29-/26 PSA)   │  │
-│  │ 2.5 TiB SSD — genetic databases     │  │
+│  │ Zonal Hyperdisk ML (READ_ONLY_MANY) │  │
+│  │ psp-ref-db-<ts> in GCP_ZONE         │  │
+│  │ 2,000 GiB / 1,200 MiB/s (~$304/mo)  │  │
 │  └─────────────────────────────────────┘  │
 └───────────────────────────────────────────┘
 ```
 
-For the complete architecture rationale, empirical benchmarks, GCS cache schema, and Phase 2 Hyperdisk ML roadmap, see [`docs/cloud-batch-execution-design.md`](docs/cloud-batch-execution-design.md).
+For the complete architecture rationale, empirical benchmarks, GCS cache schema, and blue/green Hyperdisk ML design, see [`docs/cloud-batch-execution-design.md`](docs/cloud-batch-execution-design.md).
 
-### Peering-Free Execution & Upgrades
+### Zero-PSA Execution & Phase 1 → Phase 2 Upgrade Runbook
 
-- **Phase 1 Architecture (`STORAGE_BACKEND=nfs`):** All four KFP v2 pipelines execute CPU/GPU MSA via Cloud Batch inside the customer VPC subnet (with tuned read-only NFSv3 mounts and GCS caches) and stage GPU Predict weights, MSAs, and matched templates directly from GCS. The dedicated air-gapped `batch-launcher` image runs KFP control-plane steps (`BatchMSALauncherOp`, `BatchDataPipelineOp`, `configure_run`, `configure_seeds`) with `install_kfp_package=False`, and provides **two-layer cancellation safety** combining PID-1 `exec python3` `SIGTERM` handling with poll-loop parent Gemini Platform `PipelineJob` cancellation detection (`PIPELINE_STATE_CANCELLING` / `PIPELINE_STATE_CANCELLED` → `batch.cancel_job()` within ~15s) while preserving KFP `enable_caching=True`.
-- **Upgrading an existing deployment:** Apply Terraform IAM updates **before** deploying the updated containers and agent so `pipelines-sa`, `foldrun-agent-sa`, and the dedicated `batch-msa-sa` have the required Cloud Batch, Artifact Registry, and GCS permissions:
-  ```bash
-  ./deploy-all.sh YOUR_PROJECT_ID us-central1 --steps infra
-  ./deploy-all.sh YOUR_PROJECT_ID us-central1 --steps build
-  ```
-  *(Optional for faster Boltz-2 GPU Predict startup on existing deployments: refresh `boltz2_cache` via `./deploy-all.sh YOUR_PROJECT_ID --steps data --db boltz2_cache --force` to retain `mols.tar` in `{project}-foldrun-gdbs`; otherwise `predict_boltz2` automatically falls back to parallel GCS download of `mols/`.)*
+- **Phase 2 Architecture (Zonal Hyperdisk ML, Zero Filestore / Zero PSA):** All four KFP v2 pipelines execute CPU/GPU MSA via Cloud Batch inside the customer VPC subnet attaching a versioned Zonal Hyperdisk ML (`READ_ONLY_MANY`) disk hydrated from `gs://{project}-foldrun-gdbs/` (`ro,noload,nosuid,nodev,noexec`, `read_ahead_kb=4096`), store cross-model caches in GCS, and stage GPU Predict weights, MSAs, and matched templates directly from GCS. The dedicated air-gapped `batch-launcher` image runs KFP control-plane steps with `install_kfp_package=False` and two-layer cancellation safety while preserving KFP `enable_caching=True`.
+- **Upgrading an existing Phase 1 deployment (strict order — do NOT run `--steps infra` first):**
+  1. **Hydrate a Zonal Hyperdisk ML disk from your existing `{project}-foldrun-gdbs` bucket (~5–15 min):**
+     ```bash
+     ./deploy-all.sh YOUR_PROJECT_ID us-central1 --steps hydrate
+     ```
+  2. **Rebuild `batch-launcher` and deploy the updated Agent Runtime (zero ML worker container rebuilds needed):**
+     ```bash
+     ./deploy-all.sh YOUR_PROJECT_ID us-central1 --steps build --build-target launcher
+     ```
+  3. **One-time Agent Runtime legacy env-var scrub:** Because `google-agents-cli` merges `--update-env-vars` without removing previously persisted Phase 1 keys, scrub deprecated Phase 1 Filestore/NFS/storage-backend keys once via REST `PATCH` on `spec.deployment_spec.env` right after deploying Phase 2 (so the old Phase 1 container is not restarted without its legacy vars):
+     ```bash
+     REGION="us-central1"
+     AGENT_RUNTIME_ID="projects/YOUR_PROJECT_NUMBER/locations/${REGION}/reasoningEngines/YOUR_ENGINE_ID"
+     TOKEN="$(gcloud auth print-access-token)"
+     ENDPOINT="https://${REGION}-aiplatform.googleapis.com/v1beta1/${AGENT_RUNTIME_ID}"
+
+     curl -sf -H "Authorization: Bearer ${TOKEN}" "${ENDPOINT}" | python3 -c '
+     import json, sys
+     engine = json.load(sys.stdin)
+     env_list = engine.get("spec", {}).get("deploymentSpec", {}).get("env", [])
+     legacy_prefixes = ("FILESTORE", "NFS")
+     legacy_exact = {"STORAGE" + "_BACKEND", "NETWORK"}
+     kept = [
+         e for e in env_list
+         if not any(e.get("name", "").startswith(p + "_") for p in legacy_prefixes)
+         and e.get("name") not in legacy_exact
+     ]
+     print(json.dumps({"spec": {"deploymentSpec": {"env": kept}}}))
+     ' > /tmp/scrub_env_payload.json
+
+     curl -sf -X PATCH \
+       -H "Authorization: Bearer ${TOKEN}" \
+       -H "Content-Type: application/json" \
+       -d @/tmp/scrub_env_payload.json \
+       "${ENDPOINT}?updateMask=spec.deployment_spec.env"
+     rm -f /tmp/scrub_env_payload.json
+     ```
+  4. **Verify live Hyperdisk ML predictions and `./check-status.sh YOUR_PROJECT_ID us-central1`.**
+  5. **Tear down legacy Filestore and PSA peering via Terraform (only after Step 4 succeeds):**
+     ```bash
+     ./deploy-all.sh YOUR_PROJECT_ID us-central1 --steps infra
+     ```
+     *(GCP Service Networking PSA cooldown note: if Terraform deletes the legacy Filestore instance and immediately fails deleting the Service Networking peering connection with `400 FailedPrecondition: Producer services are still using this connection`, wait 60–120 seconds for Filestore to release its tenant peering and re-run `./deploy-all.sh YOUR_PROJECT_ID us-central1 --steps infra`. Your active Zonal Hyperdisk ML disk is managed outside Terraform and remains untouched.)*
 - **Custom MSAs & Templates:** All custom pre-computed MSA and template alignment paths supplied in query JSON/YAML must be authorized `gs://` URIs residing in `{project}-foldrun-data` (or `"empty"` for Boltz-2 / ESMFold 2).
-- **Rolling Back a Deployment:** Pin `--image-tag` to a prior container image release tag (or revert the Git revision) and re-run `./deploy-all.sh YOUR_PROJECT_ID us-central1 --steps build --image-tag <prior-tag>`.
+- **Rolling Back a Deployment:** Pin `--image-tag` to a prior container image release tag (or revert the Git revision) and re-run `./deploy-all.sh YOUR_PROJECT_ID us-central1 --steps build --image-tag <prior-tag>`. To keep the prior Hyperdisk ML volume for rollback during database updates, run `uv run python scripts/setup_data.py --hydrate --keep-old-disks` and pin `HYPERDISK_ML_DISK_NAME=<prior-disk>`.
 
 ## 2. Deployment Steps
 
@@ -162,40 +200,45 @@ This runs three stages sequentially:
 
 | Stage | What it does | Time |
 |-------|-------------|------|
-| **infra** | Enables the required GCP APIs, creates Terraform state bucket, provisions VPC, Cloud NAT, Filestore, GCS buckets, Artifact Registry, service accounts, Cloud Run services, and (when `--enable-af3` is set) deploys the AlphaFold 3 Model Garden Dedicated Endpoint with 3,600s timeout | ~15 min |
+| **infra** | Enables the required GCP APIs, creates Terraform state bucket, provisions Zero-PSA VPC, Cloud NAT, GCS buckets, Artifact Registry, service accounts, Cloud Run services, and (when `--enable-af3` is set) deploys the AlphaFold 3 Model Garden Dedicated Endpoint with 3,600s timeout | ~5 min |
 | **build** | Cloud Build: builds container images (`batch-launcher`, AF2/OF3/Boltz-2/ESMFold 2 components, viewer, analysis jobs), deploys to Cloud Run, deploys agent to Agent Runtime | ~15 min |
-| **data** | Interactive prompt for database setup (see below) | 15 min – 4 hrs |
+| **data** | Interactive prompt for GCS database download/restore + automatic Zonal Hyperdisk ML (`READ_ONLY_MANY`) hydration | 10 min – 4 hrs |
+| **hydrate** | Standalone blue/green hydration of a versioned Zonal Hyperdisk ML (`READ_ONLY_MANY`) disk from `gs://{project}-foldrun-gdbs/` (also runs automatically at the end of `data`) | ~5–15 min |
 
-### Step C: Database Setup
+### Step C: Database Setup & Zonal Hyperdisk ML Hydration
 
-The deploy script presents three options for populating the ~500GB of genetic
-databases needed for structure prediction:
+The deploy script presents three options for populating the canonical GCS database
+bucket (`gs://{project}-foldrun-gdbs/`) and hydrating a Zonal Hyperdisk ML (`READ_ONLY_MANY`) disk:
 
 | Option | Time | When to use |
 |--------|------|-------------|
-| **1. Download from internet** | 2–4 hours | First-time setup with no existing backups |
-| **2. Restore from GCS bucket** | ~15 min | Colleague shared their bucket, or re-hydrating after Filestore rebuild |
-| **3. Skip** | 0 min | Deploy the agent now, add databases later |
+| **1. Download from internet** | 2–4 hours | First-time setup with no existing GCS copy (stages on ephemeral Cloud Batch scratch straight to GCS, then auto-hydrates Hyperdisk ML) |
+| **2. Restore from GCS bucket** | ~10–15 min | Colleague shared their bucket, or rehydrating Hyperdisk ML from this project's bucket |
+| **3. Skip** | 0 min | Deploy the agent now; run `--steps hydrate` later or opt into `ALLOW_DISKLESS_CORE_MODE=true` for `$0/mo` weights-only core mode |
 
 **Fast setup from a shared bucket** (skip the interactive prompt):
 ```bash
 GCS_SOURCE_BUCKET=source-project-foldrun-gdbs ./deploy-all.sh YOUR_PROJECT_ID
 ```
 
-Downloads run as Cloud Batch jobs in the background. The agent deploys immediately;
-until full genetic databases finish downloading on NFS, AF2, OF3, and Boltz-2
-automatically fall back to single-sequence (`core`) mode once model weights are available.
+`--steps data` runs parallel Cloud Batch downloads to `gs://{project}-foldrun-gdbs/`,
+waits for completion, and automatically hydrates and promotes a versioned Zonal Hyperdisk ML
+disk (`psp-ref-db-<YYYYMMDD-HHMMSS>`) whenever any MSA/template reference database was requested
+(weight-only runs like `DOWNLOAD_MODE=core` or `--db boltz2_cache` skip hydration cleanly).
 
 ### Running Individual Steps
 
 ```bash
-./deploy-all.sh YOUR_PROJECT_ID --steps infra     # Only Terraform
-./deploy-all.sh YOUR_PROJECT_ID --steps build     # Only Cloud Build
-./deploy-all.sh YOUR_PROJECT_ID --steps data      # Only database downloads
-./deploy-all.sh YOUR_PROJECT_ID --steps data --db uniref90  # Single database
-./deploy-all.sh YOUR_PROJECT_ID --steps data --force        # Re-download existing
-DOWNLOAD_MODE=core ./deploy-all.sh YOUR_PROJECT_ID          # Core weights/CCD only (single-sequence mode)
-DOWNLOAD_MODE=full ./deploy-all.sh YOUR_PROJECT_ID          # Full BFD (~272GB extra)
+./deploy-all.sh YOUR_PROJECT_ID --steps infra                   # Only Terraform (Zero Filestore / Zero PSA)
+./deploy-all.sh YOUR_PROJECT_ID --steps build                   # Only Cloud Build
+./deploy-all.sh YOUR_PROJECT_ID --steps data                    # Download to GCS + auto-hydrate Hyperdisk ML
+./deploy-all.sh YOUR_PROJECT_ID --steps hydrate                 # Hydrate Zonal Hyperdisk ML from existing GCS (~5-15 min)
+./deploy-all.sh YOUR_PROJECT_ID --steps data --db uniref90      # Single database + full Hyperdisk ML refresh
+./deploy-all.sh YOUR_PROJECT_ID --steps data --force            # Re-download existing + rehydrate
+./deploy-all.sh YOUR_PROJECT_ID --steps convert,hydrate         # Build MMseqs2 indexes in GCS, wait, then hydrate
+HYPERDISK_ML_SIZE_GB=auto ./deploy-all.sh YOUR_PROJECT_ID --steps hydrate  # Auto-size disk (+20% headroom)
+DOWNLOAD_MODE=core ./deploy-all.sh YOUR_PROJECT_ID              # Core weights/CCD only (combine with ALLOW_DISKLESS_CORE_MODE=true)
+DOWNLOAD_MODE=full ./deploy-all.sh YOUR_PROJECT_ID              # Full BFD (~272GB compressed / ~1.8TB uncompressed)
 ```
 
 ### Private Worker Pools (Cloud Build)
@@ -243,14 +286,14 @@ GCS_SOURCE_BUCKET=SOURCE_PROJECT-foldrun-gdbs ./deploy-all.sh YOUR_PROJECT_ID
 
 | Resource | Name | Purpose |
 |----------|------|---------|
-| VPC + Subnet + Cloud NAT | `foldrun-network` | Private network with outbound internet |
-| Filestore | `foldrun-nfs` | 2.5TB NFS for genetic databases (Basic SSD default; `ZONAL` / `REGIONAL` opt-in) |
+| VPC + Subnet + Cloud NAT | `foldrun-network` | Private network with outbound internet (**Zero PSA peering**) |
+| Zonal Hyperdisk ML *(outside Terraform)* | `psp-ref-db-<YYYYMMDD-HHMMSS>` | Versioned `READ_ONLY_MANY` reference database volume in `GCP_ZONE` (default `2,000 GiB`, `1,200 MiB/s`, `~$304/mo`), managed by `--steps hydrate` |
 | GCS Bucket | `{project}-foldrun-data` | Pipeline outputs, AF3 results, cross-model GCS MSA/feature caches, analysis bundles |
-| GCS Bucket | `{project}-foldrun-gdbs` | Model weights, Boltz-2 `mols.tar`, genomic database backups + AF3 630 GB MSA bundle |
+| GCS Bucket | `{project}-foldrun-gdbs` | Canonical genetic databases, model weights, Boltz-2 `mols.tar`, AF3 630 GB MSA bundle, Hyperdisk ML hydration source |
 | Artifact Registry | `foldrun-repo` | Container images (`batch-launcher`, model components, viewer, analysis) |
 | Vertex AI Endpoint | `alphafold3-endpoint` | Managed AlphaFold 3 endpoint (`a3-highgpu-1g` H100 80GB, scales to `$0.00/hr` when idle) |
-| Cloud Run Service | `foldrun-viewer` | 3D structure viewer (IAP-secured, AF2 + AF3 + OF3 + Boltz-2) |
-| Cloud Run Job | `foldrun-analysis-job` | Parallel prediction analysis (AF2 + OF3 + Boltz-2) |
+| Cloud Run Service | `foldrun-viewer` | 3D structure viewer (IAP-secured, AF2 + AF3 + OF3 + Boltz-2 + ESMFold 2) |
+| Cloud Run Job | `foldrun-analysis-job` | Parallel prediction analysis (AF2 + OF3 + Boltz-2 + ESMFold 2) |
 | Agent Runtime | `Protein Structure Prediction Agent` | Deployed Gemini agent (`displayName` `FoldRun_Agent`) |
 
 > [!IMPORTANT]
@@ -268,11 +311,12 @@ GCS_SOURCE_BUCKET=SOURCE_PROJECT-foldrun-gdbs ./deploy-all.sh YOUR_PROJECT_ID
 Expected output:
 ```
 ✅ [Terraform] Infrastructure is initialized
-✅ [Storage] Bucket created
+✅ [Storage] Bucket YOUR_PROJECT_ID-foldrun-data created
 ✅ [Cloud Run] foldrun-viewer service is deployed and active
 ✅ [Cloud Run] foldrun-analysis-job is deployed
 ✅ [Agent Platform] Protein Structure Prediction Agent Runtime is deployed
-✅ [Data] Genetic database download is COMPLETE (12/12 folders found)
+✅ [Data] Databases present (14 folders)
+✅ [Hyperdisk ML] Active READ_ONLY_MANY disk 'psp-ref-db-YYYYMMDD-HHMMSS' in us-central1-a (2000 GiB, 1200 MiB/s, status=READY)
 ```
 
 ### Unit and Integration Tests
@@ -513,7 +557,10 @@ This triggers the `register-agent` step in the Cloud Build pipeline, which runs 
 | Cloud Build private pool `PERMISSION_DENIED` (`cloudbuild.workerpools.use`) | Submitting user/SA lacks WorkerPool User role on the pool project (`roles/cloudbuild.builds.editor` omits it) | Grant `roles/cloudbuild.workerPoolUser` on the worker pool's hosting project to the caller running `deploy-all.sh` |
 | Cloud Build private pool `no space left on device` | Pool `workerConfig.diskSizeGb` is too small for parallel container builds (build-level `--disk-size` cannot override private pools) | Increase the private pool's disk size to at least `200` GB (or rebuild components individually with `--build-target`) |
 | Terraform backend error | State bucket mismatch | Script runs `terraform init -reconfigure` automatically |
-| Predictions fail after deploy | Databases still downloading | Check `gcloud batch jobs list`; wait for downloads to complete |
+| Predictions fail after deploy (`No active Hyperdisk ML disk`) | Reference databases have not been hydrated onto a Zonal Hyperdisk ML disk in `GCP_ZONE` | Run `./deploy-all.sh YOUR_PROJECT_ID YOUR_REGION --steps hydrate` (or set `ALLOW_DISKLESS_CORE_MODE=true` for `$0/mo` weights-only core mode) |
+| Phase 1→2 `--steps infra` fails with `400 FailedPrecondition: Producer services are still using this connection` | GCP Service Networking peering takes 60–120s to release after deleting a legacy Filestore instance | Wait 60–120 seconds and re-run `./deploy-all.sh YOUR_PROJECT_ID YOUR_REGION --steps infra` |
+| `check-status.sh` warns of leftover `retired` / `failed` Hyperdisk ML disks | An in-flight Cloud Batch MSA VM was still attached during blue/green promotion, or a hydration failed with `--keep-failed-disk` | Once in-flight jobs finish, run `cd foldrun-agent && uv run python scripts/setup_data.py --prune-old-disks` |
+| Cloud Batch MSA fails with unsupported machine type for Hyperdisk ML | `MSA_MACHINE_TYPE` set to a legacy Gen 1/2 family (`c2`, `n2d`, `n1`) | Use a Hyperdisk-ML-compatible Gen 3/4 CPU family (`n4`, `n4d`, `c4`, `c4d`, `c3`, `c3d`) or `g2` for AF2 `mmseqs2` |
 | OF3 error: `deprecated pre-OpenBind checkpoint` or missing `of3-ob-2025-06-30-174k.pt` | Upgrading from OF3 0.4 (`of3-p2-155k.pt`) to 0.5+ OpenBind | Download OpenBind v0 weights: `./deploy-all.sh YOUR_PROJECT_ID --steps data --db of3_params --force` and unset any custom `OF3_PARAMS_PATH` |
 | AF3 Model Garden card or endpoint deployment fails with `403 Permission Denied` / API not enabled | Project has not enabled Gemini platform Endpoint APIs or is not yet allowlisted for AlphaFold 3 | Enable APIs (`gcloud services enable aiplatform.googleapis.com compute.googleapis.com --project=YOUR_PROJECT_ID`) and submit the [AlphaFold 3 Access Request Form](https://docs.google.com/forms/d/e/1FAIpQLSe31oNAW1HgEptWxwFhu7oOw9WvC32688stgHqsqYxkxeX8nw/viewform) via the [Model Garden Request Page](https://console.cloud.google.com/agent-platform/publishers/google/model-garden/alphafold3-request) |
 | AF3 `DeployModel` error: `400 Model doesn't have an image uri that's allowed for creating a new endpoint.` | Model in Gemini platform Model Registry was registered with a `:latest` tag on `serving_container_image_uri` | Register the model using the exact tagless URI `us-docker.pkg.dev/vertex-ai-restricted/alphafold3/alphafold3-inference` (no `:latest` suffix) |
@@ -546,27 +593,18 @@ uv run adk web foldrun_app
 
 | Component | Estimated Monthly Cost |
 |-----------|----------------------|
-| Filestore (2.5TB Basic SSD) | ~$770/mo |
-| GCS (~500GB databases + results) | ~$15/mo |
+| Zonal Hyperdisk ML (2,000 GiB, 1,200 MiB/s) | ~$304/mo |
+| GCS (~1TB databases + results) | ~$20/mo |
 | Agent Runtime (idle) | ~$0 (pay per query) |
 | Cloud Run (viewer + analysis, idle) | ~$0 (scale to zero) |
 | GPU predictions (per job) | $2–15 per job (L4: ~$2, A100: ~$8–15) |
 | Gemini API (per analysis) | ~$0.01–0.05 per analysis |
 
-The dominant cost is Filestore (~$770/mo, `us-central1` list price). The deployment
-defaults to `BASIC_SSD` at 2.5 TiB (`filestore_tier`, `filestore_capacity_gb`)
-for high write/read bandwidth during concurrent database downloads and CPU MSA
-scans. You can opt into `ZONAL` (e.g., 1.5–2.0 TiB at ~$384–$512/mo) or
-multi-zone `REGIONAL` tiers via `FILESTORE_TIER` and `FILESTORE_CAPACITY_GB`; see
-[README: Filestore Tier](README.md#filestore-tier) for throughput, capacity, and
-custom-IOPS trade-offs (`filestore_max_iops`). Terraform ignores capacity changes
-after provisioning, so you can resize via Console or gcloud without drift.
+The primary fixed cost is Zonal Hyperdisk ML (**~$304/mo**, `us-central1` list price:
+`2,000 GiB × $0.08/GiB-mo = $160/mo` capacity + `1,200 MiB/s × $0.12/(MiB/s)-mo = $144/mo`
+provisioned throughput) — roughly **60% lower** than legacy 2.5 TiB Filestore `BASIC_SSD` (~$768/mo)
+with **Zero PSA** peering overhead.
 
-> **Switching tiers on an existing deployment:** changing `filestore_tier`
-> replaces the Filestore instance and **erases its contents**. Run
-> `--steps infra`, then restore databases with `--steps data` (option 2,
-> "Restore from a GCS bucket"). See
-> [README: Switching Filestore tiers](README.md#switching-filestore-tiers-eg-opting-into-zonal-or-regional).
-
-To reduce costs further when not in use, delete the Filestore and restore
-databases from GCS when needed.
+- **Right-size automatically:** Set `HYPERDISK_ML_SIZE_GB=auto` (or `--size-gb auto`) during `--steps hydrate` to size capacity from your actual GCS database prefixes + 20% headroom (500 GiB minimum, 100 GiB steps), and tune `HYPERDISK_ML_THROUGHPUT_MBPS` (minimum `max(400, ceil(0.12 × size_gb))` MiB/s).
+- **Zero fixed disk cost (weights-only core mode):** Deploy with `ALLOW_DISKLESS_CORE_MODE=true` and `DOWNLOAD_MODE=core` (`$0/mo` Hyperdisk ML; single-sequence / GCS-cached predictions only).
+- **Pause between campaigns:** Because `gs://{project}-foldrun-gdbs/` is the canonical store, you can delete the active Hyperdisk ML disk when idle and rehydrate a fresh disk in ~5–15 minutes with `./deploy-all.sh YOUR_PROJECT_ID YOUR_REGION --steps hydrate`.

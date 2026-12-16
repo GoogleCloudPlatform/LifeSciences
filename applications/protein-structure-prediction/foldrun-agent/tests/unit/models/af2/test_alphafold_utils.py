@@ -872,7 +872,7 @@ class TestAlphaFoldUtilsC6(unittest.TestCase):
                 self.assertEqual(meta_full["msa_full/pdb_hits.hhr"], 1)
                 self.assertNotIn("single_sequence_fallback", meta_full)
 
-            # 3. Mixed per-model modes on shared NFS: uniref90, mgnify, seqres, uniprot, mmcif
+            # 3. Mixed per-model modes on shared Hyperdisk ML: uniref90, mgnify, seqres, uniprot, mmcif
             # exist (e.g. from OF3 full mode), but small_bfd is missing -> must fall back!
             self.assertFalse(
                 self.af_utils._has_af2_raw_databases(

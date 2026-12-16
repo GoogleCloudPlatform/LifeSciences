@@ -82,7 +82,7 @@ def create_boltz2_inference_pipeline(strategy: str = "STANDARD"):
         ).set_display_name("Query YAML")
 
         ref_databases_import = dsl.importer(
-            artifact_uri=config.NFS_MOUNT_POINT or "/mnt/nfs/foldrun",
+            artifact_uri=config.HYPERDISK_MOUNT_POINT or "/mnt/disks/ref-db",
             artifact_class=dsl.Dataset,
             reimport=False,
             metadata=db_metadata,
@@ -99,11 +99,9 @@ def create_boltz2_inference_pipeline(strategy: str = "STANDARD"):
             worker_image=config.BOLTZ2_COMPONENTS_IMAGE or "",
             machine_type=config.MSA_MACHINE_TYPE or "n4-standard-8",
             instance_template_url=config.BATCH_INSTANCE_TEMPLATE_URL or "",
-            filestore_ip=config.NFS_SERVER or "",
-            nfs_share=config.NFS_PATH or "",
-            nfs_mount=config.NFS_MOUNT_POINT or "/mnt/nfs/foldrun",
-            nfs_mount_options=config.NFS_MOUNT_OPTIONS or "",
-            nfs_read_ahead_kb=config.NFS_READ_AHEAD_KB,
+            hyperdisk_device_name=config.HYPERDISK_DEVICE_NAME,
+            hyperdisk_mount_path=config.HYPERDISK_MOUNT_POINT or "/mnt/disks/ref-db",
+            hyperdisk_read_ahead_kb=config.HYPERDISK_READ_AHEAD_KB,
             model_format="boltz2",
             use_templates=False,
             batch_msa_sa_email=config.BATCH_MSA_SA_EMAIL or "",

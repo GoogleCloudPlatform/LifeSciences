@@ -28,9 +28,8 @@ def _make_tool(viewer_url: str | None = "https://viewer.example.com") -> AF2Open
         project_id="test-project",
         region="us-central1",
         bucket_name="test-bucket",
-        filestore_id="test-fs",
-        filestore_ip="10.0.0.2",
-        filestore_network="default",
+        vpc_network="default",
+        hyperdisk_ml_disk_name="psp-ref-db-20261214-000000",
     )
     tool_config = {"name": "af2_open_viewer", "description": "Open viewer"}
     with patch("foldrun_app.core.base_tool._ensure_clients"):

@@ -41,7 +41,9 @@ if ! agent_selected "$_build_target"; then
     exit 0
 fi
 
-require_env PROJECT_ID REGION BUCKET_NAME DATABASES_BUCKET FILESTORE_ID AGENT_SA_EMAIL PIPELINES_SA_EMAIL
+require_env PROJECT_ID REGION BUCKET_NAME DATABASES_BUCKET NETWORK_ID AGENT_SA_EMAIL PIPELINES_SA_EMAIL
+validate_hyperdisk_env
+
 _registry="$(resolve_registry)"
 
 cd "${FOLDRUN_ROOT}/foldrun-agent"
@@ -70,7 +72,7 @@ ENV_VARS_ARR=(
     "GCP_ZONE=${_eff_zone}"
     "GCS_BUCKET_NAME=${BUCKET_NAME}"
     "GCS_DATABASES_BUCKET=${DATABASES_BUCKET}"
-    "FILESTORE_ID=${FILESTORE_ID}"
+    "VPC_NETWORK=${NETWORK_ID}"
     "FOLDRUN_VIEWER_URL=${FOLDRUN_VIEWER_URL:-}"
     "ANALYSIS_JOB_NAME=${ANALYSIS_JOB_NAME:-foldrun-analysis-job}"
     "PIPELINES_SA_EMAIL=${PIPELINES_SA_EMAIL}"
@@ -98,20 +100,13 @@ if [[ "${IMAGE_TAG}" == "latest" ]] || target_selected esmfold2 "$_build_target"
     ENV_VARS_ARR+=("ESMFOLD2_COMPONENTS_IMAGE=${_registry}/esmfold2-components:${IMAGE_TAG}")
 fi
 
-case "${STORAGE_BACKEND:-}" in
-    ""|nfs) ;;
-    *)
-        echo "ERROR: Invalid STORAGE_BACKEND value: '${STORAGE_BACKEND}' (expected 'nfs')." >&2
-        exit 1
-        ;;
-esac
-
 ENV_VARS="$(IFS=,; echo "${ENV_VARS_ARR[*]}")"
-[[ -n "${FILESTORE_LOCATION:-}" ]] && ENV_VARS="${ENV_VARS},FILESTORE_LOCATION=${FILESTORE_LOCATION}"
-[[ -n "${NETWORK_ID:-}" ]] && ENV_VARS="${ENV_VARS},FILESTORE_NETWORK=${NETWORK_ID}"
 [[ -n "${SUBNET_ID:-}" ]] && ENV_VARS="${ENV_VARS},SUBNET_ID=${SUBNET_ID}"
 [[ -n "${NETWORK_PROJECT_NUMBER:-}" ]] && ENV_VARS="${ENV_VARS},NETWORK_PROJECT_NUMBER=${NETWORK_PROJECT_NUMBER}"
-[[ -n "${STORAGE_BACKEND:-}" ]] && ENV_VARS="${ENV_VARS},STORAGE_BACKEND=${STORAGE_BACKEND}"
+[[ -n "${HYPERDISK_ML_DISK_NAME:-}" ]] && ENV_VARS="${ENV_VARS},HYPERDISK_ML_DISK_NAME=${HYPERDISK_ML_DISK_NAME}"
+[[ -n "${HYPERDISK_ML_SIZE_GB:-}" ]] && ENV_VARS="${ENV_VARS},HYPERDISK_ML_SIZE_GB=${HYPERDISK_ML_SIZE_GB}"
+[[ -n "${HYPERDISK_ML_THROUGHPUT_MBPS:-}" ]] && ENV_VARS="${ENV_VARS},HYPERDISK_ML_THROUGHPUT_MBPS=${HYPERDISK_ML_THROUGHPUT_MBPS}"
+[[ -n "${ALLOW_DISKLESS_CORE_MODE:-}" ]] && ENV_VARS="${ENV_VARS},ALLOW_DISKLESS_CORE_MODE=${ALLOW_DISKLESS_CORE_MODE}"
 
 uvx "google-agents-cli@${AGENTS_CLI_VERSION}" deploy \
     --project="${PROJECT_ID}" \

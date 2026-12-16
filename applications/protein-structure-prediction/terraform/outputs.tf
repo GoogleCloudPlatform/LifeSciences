@@ -22,21 +22,6 @@ output "gcs_bucket_name" {
   value       = google_storage_bucket.foldrun_bucket.name
 }
 
-output "filestore_id" {
-  description = "The Filestore ID"
-  value       = google_filestore_instance.foldrun_nfs.name
-}
-
-output "filestore_location" {
-  description = "The Filestore location (region for REGIONAL/ENTERPRISE tiers, zone otherwise)"
-  value       = google_filestore_instance.foldrun_nfs.location
-}
-
-output "filestore_tier" {
-  description = "The Filestore service tier"
-  value       = google_filestore_instance.foldrun_nfs.tier
-}
-
 output "artifact_registry_repo" {
   description = "The Artifact Registry repository name"
   value       = google_artifact_registry_repository.foldrun_repo.name
@@ -48,7 +33,7 @@ output "agent_sa_email" {
 }
 
 output "databases_bucket_name" {
-  description = "GCS bucket for genetic database backups"
+  description = "Canonical GCS bucket for genetic databases, model weights, and Hyperdisk ML hydration"
   value       = google_storage_bucket.databases_bucket.name
 }
 

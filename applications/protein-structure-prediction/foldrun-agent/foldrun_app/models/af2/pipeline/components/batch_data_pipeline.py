@@ -35,7 +35,7 @@ def create_af2_batch_data_pipeline_component(
 ):
     """Build a peering-free KFP launcher component for AF2 Cloud Batch MSA jobs.
 
-    Runs on Gemini Platform Pipelines default compute (zero ``network``, zero ``nfs_mounts``,
+    Runs on Gemini Platform Pipelines default compute (zero ``network`` peering,
     never wrapped in ``create_custom_training_job_from_component``). Checks the GCS AF2
     feature cache before booting a Cloud Batch VM; on cache miss, delegates submission,
     polling, and cancellation to ``batch_runner.batch_launcher``, verifies the
@@ -67,16 +67,14 @@ def create_af2_batch_data_pipeline_component(
         worker_image: str,
         machine_type: str,
         instance_template_url: str,
-        filestore_ip: str,
-        nfs_share: str,
-        nfs_mount: str,
-        nfs_mount_options: str,
-        nfs_read_ahead_kb: int,
         use_small_bfd: bool,
         max_template_date: str,
         msa_method: str,
         msas: Output[Artifact],
         features: Output[Artifact],
+        hyperdisk_device_name: str = "ref-db",
+        hyperdisk_mount_path: str = "/mnt/disks/ref-db",
+        hyperdisk_read_ahead_kb: int = 4096,
         run_multimer_system: bool = False,
         model_preset: str = "",
         is_gpu: bool = False,
@@ -104,15 +102,21 @@ def create_af2_batch_data_pipeline_component(
             parse_fasta_sequences,
         )
         from batch_runner.batch_launcher import (
-            build_batch_console_url,
-            build_batch_logs_explorer_url,
-            build_nfs_tune_script,
-            ensure_readonly_nfs_mount_options,
+            build_batch_job_metadata,
+            build_hyperdisk_tune_script,
             extract_pipeline_job_id,
             run_container_batch_job,
             validate_gcp_identifiers,
         )
-        from batch_runner.gcs_cache import _validate_bucket_name, parse_gcs_uri
+        from batch_runner.gcs_cache import (
+            _validate_bucket_name,
+            download_bounded_blob,
+            download_bounded_uri,
+            parse_gcs_uri,
+            promote_staged_prefix_blobs,
+            safe_delete_blob,
+            upload_text_blob,
+        )
         from batch_runner.pickle_audit import (
             MAX_FEATURES_PICKLE_BYTES,
             validate_features_pickle_blob,
@@ -149,9 +153,7 @@ def create_af2_batch_data_pipeline_component(
             "worker_image": worker_image,
             "machine_type": machine_type,
             "instance_template_url": instance_template_url,
-            "filestore_ip": filestore_ip,
-            "nfs_share": nfs_share,
-            "nfs_mount": nfs_mount,
+            "hyperdisk_mount_path": hyperdisk_mount_path,
         }
         missing_params = [
             k for k, v in required_strings.items() if not isinstance(v, str) or not v.strip()
@@ -162,11 +164,16 @@ def create_af2_batch_data_pipeline_component(
                 + ", ".join(sorted(missing_params))
             )
 
-        # Fail fast on GCP IDs, NFS mount path, options, read-ahead, and bucket confinement
+        # Fail fast on GCP IDs, Hyperdisk mount path, device name, read-ahead, and bucket confinement
         # before GCS cache lookup/staging or FASTA download.
+        diskless_core_mode = not bool((hyperdisk_device_name or "").strip())
         validate_gcp_identifiers(project, region, zone)
-        ensure_readonly_nfs_mount_options(nfs_mount_options)
-        build_nfs_tune_script(nfs_mount, nfs_read_ahead_kb)
+        build_hyperdisk_tune_script(
+            hyperdisk_mount_path,
+            device_name=hyperdisk_device_name,
+            read_ahead_kb=hyperdisk_read_ahead_kb,
+            diskless_core_mode=diskless_core_mode,
+        )
         dst_bucket_name, dst_blob_name = parse_gcs_uri(features.uri)
         msas_bucket_name, msas_blob_prefix = parse_gcs_uri(msas.uri)
         clean_cache_bucket = _validate_bucket_name(cache_bucket.strip())
@@ -187,45 +194,6 @@ def create_af2_batch_data_pipeline_component(
 
         storage_client = storage.Client(project=project)
 
-        def _upload_text(gcs_uri: str, text: str, *, if_not_exists: bool = False) -> None:
-            bkt_name, blob_name = parse_gcs_uri(gcs_uri)
-            kwargs = {"if_generation_match": 0} if if_not_exists else {}
-            storage_client.bucket(bkt_name).blob(blob_name).upload_from_string(
-                text, content_type="application/json", **kwargs
-            )
-
-        def _download_bounded_blob(blob_meta, source_desc: str, *, max_bytes: int) -> bytes:
-            size = getattr(blob_meta, "size", None)
-            if isinstance(size, int) and size > max_bytes:
-                raise ValueError(
-                    f"{source_desc} ({size} bytes) exceeds safety limit ({max_bytes} bytes)."
-                )
-            gen = getattr(blob_meta, "generation", None)
-            dl_kwargs: dict = {"start": 0, "end": max_bytes - 1}
-            if isinstance(gen, int):
-                dl_kwargs["if_generation_match"] = gen
-            data = blob_meta.download_as_bytes(**dl_kwargs)
-            if len(data) > max_bytes:
-                raise ValueError(
-                    f"{source_desc} ({len(data)} bytes) exceeds safety limit ({max_bytes} bytes)."
-                )
-            return data
-
-        def _download_bounded_uri(gcs_uri: str, *, max_bytes: int, label: str) -> bytes:
-            bkt_name, blob_name = parse_gcs_uri(gcs_uri)
-            blob_meta = storage_client.bucket(bkt_name).get_blob(blob_name)
-            if blob_meta is None:
-                raise FileNotFoundError(f"{label} not found in GCS: {gcs_uri}")
-            return _download_bounded_blob(blob_meta, f"{label} ({gcs_uri})", max_bytes=max_bytes)
-
-        def _safe_delete_blob(blob_obj) -> None:
-            delete_fn = getattr(blob_obj, "delete", None)
-            if callable(delete_fn):
-                try:
-                    delete_fn()
-                except Exception as exc:
-                    logging.debug("Best-effort cleanup of staged blob failed: %s", exc)
-
         if sequence.path and os.path.isfile(sequence.path):
             with open(sequence.path, encoding="utf-8") as f:
                 fasta_content = f.read(_MAX_FASTA_BYTES + 1).strip()
@@ -233,8 +201,11 @@ def create_af2_batch_data_pipeline_component(
                 raise ValueError(f"Input sequence FASTA exceeds {_MAX_FASTA_BYTES} bytes.")
         elif isinstance(raw_seq_uri, str) and raw_seq_uri.startswith("gs://"):
             fasta_content = (
-                _download_bounded_uri(
-                    raw_seq_uri, max_bytes=_MAX_FASTA_BYTES, label="sequence FASTA"
+                download_bounded_uri(
+                    raw_seq_uri,
+                    max_bytes=_MAX_FASTA_BYTES,
+                    label="sequence FASTA",
+                    client=storage_client,
                 )
                 .decode("utf-8")
                 .strip()
@@ -301,7 +272,7 @@ def create_af2_batch_data_pipeline_component(
             )
 
             cached_meta = json.loads(
-                _download_bounded_blob(
+                download_bounded_blob(
                     cached_metadata_blob,
                     f"gs://{clean_cache_bucket}/{cached_metadata_name}",
                     max_bytes=_MAX_METADATA_BYTES,
@@ -366,7 +337,7 @@ def create_af2_batch_data_pipeline_component(
             "max_template_date": max_template_date,
             "msa_method": msa_method,
         }
-        _upload_text(request_uri, json.dumps(request_payload, indent=2))
+        upload_text_blob(request_uri, json.dumps(request_payload, indent=2), client=storage_client)
         logging.info("Staged Cloud Batch AF2 request at %s", request_uri)
 
         effective_is_gpu = bool(is_gpu or msa_method == "mmseqs2")
@@ -382,12 +353,11 @@ def create_af2_batch_data_pipeline_component(
             mode="af2",
             request_gcs_uri=request_uri,
             machine_type=machine_type,
-            filestore_ip=filestore_ip,
-            nfs_share=nfs_share,
-            nfs_mount=nfs_mount,
             instance_template_url=instance_template_url,
-            nfs_mount_options=nfs_mount_options,
-            nfs_read_ahead_kb=nfs_read_ahead_kb,
+            hyperdisk_device_name=hyperdisk_device_name,
+            hyperdisk_mount_path=hyperdisk_mount_path,
+            hyperdisk_read_ahead_kb=hyperdisk_read_ahead_kb,
+            diskless_core_mode=diskless_core_mode,
             is_gpu=effective_is_gpu,
             enable_flex_start=enable_flex_start,
             queue_timeout_seconds=queue_timeout_seconds,
@@ -435,57 +405,23 @@ def create_af2_batch_data_pipeline_component(
         # Promote staged MSA files into pipeline_runs/ with strict path/count/size checks,
         # then clean up redundant staged blobs under batch_msa_jobs/.
         _, staged_msas_prefix = parse_gcs_uri(staged_msas_uri)
-        staged_msas_prefix_slash = f"{staged_msas_prefix.rstrip('/')}/"
-        dst_msas_prefix_clean = msas_blob_prefix.rstrip("/")
-        staged_msa_blobs = list(staged_bucket_obj.list_blobs(prefix=staged_msas_prefix_slash))
-        if len(staged_msa_blobs) > _MAX_MSA_BLOBS:
-            raise ValueError(
-                f"Staged AF2 MSA blob count ({len(staged_msa_blobs)}) exceeds safety limit "
-                f"({_MAX_MSA_BLOBS})."
-            )
-        msa_total_bytes = 0
-        for msa_blob in staged_msa_blobs:
-            rel = msa_blob.name[len(staged_msas_prefix_slash) :]
-            if not rel or rel.endswith("/"):
-                continue
-            if (
-                "\x00" in rel
-                or "\\" in rel
-                or rel.startswith("/")
-                or any(seg in ("", ".", "..") for seg in rel.split("/"))
-            ):
-                raise ValueError(
-                    f"Unsafe relative MSA blob path from Batch worker: {msa_blob.name!r}"
-                )
-            msa_size = getattr(msa_blob, "size", None)
-            if not isinstance(msa_size, int) or msa_size <= 0:
-                continue
-            if msa_size > _MAX_MSA_SINGLE_BLOB_BYTES:
-                raise ValueError(
-                    f"Staged MSA blob {msa_blob.name!r} ({msa_size} bytes) exceeds per-blob "
-                    f"safety limit ({_MAX_MSA_SINGLE_BLOB_BYTES} bytes)."
-                )
-            msa_total_bytes += msa_size
-            if msa_total_bytes > _MAX_MSA_TOTAL_BYTES:
-                raise ValueError(
-                    f"Staged MSA total size ({msa_total_bytes} bytes) exceeds safety limit "
-                    f"({_MAX_MSA_TOTAL_BYTES} bytes)."
-                )
-            msa_gen = getattr(msa_blob, "generation", None)
-            msa_copy_kwargs = (
-                {"if_source_generation_match": msa_gen} if isinstance(msa_gen, int) else {}
-            )
-            staged_bucket_obj.copy_blob(
-                msa_blob,
-                dst_bucket_obj,
-                f"{dst_msas_prefix_clean}/{rel}",
-                **msa_copy_kwargs,
-            )
-            _safe_delete_blob(msa_blob)
+        promote_staged_prefix_blobs(
+            staged_bucket_obj,
+            dst_bucket_obj,
+            staged_msas_prefix,
+            msas_blob_prefix,
+            max_blobs=_MAX_MSA_BLOBS,
+            max_total_bytes=_MAX_MSA_TOTAL_BYTES,
+            max_single_blob_bytes=_MAX_MSA_SINGLE_BLOB_BYTES,
+            label="MSA blob",
+        )
 
         response = json.loads(
-            _download_bounded_uri(
-                response_uri, max_bytes=_MAX_METADATA_BYTES, label="batch_response.json"
+            download_bounded_uri(
+                response_uri,
+                max_bytes=_MAX_METADATA_BYTES,
+                label="batch_response.json",
+                client=storage_client,
             ).decode("utf-8")
         )
         if not isinstance(response, dict):
@@ -519,11 +455,12 @@ def create_af2_batch_data_pipeline_component(
                         "Best-effort AF2 feature cache promotion failed (non-fatal): %s", exc
                     )
             try:
-                _upload_text(
+                upload_text_blob(
                     f"gs://{clean_cache_bucket}/{cached_metadata_name}",
                     json.dumps(
                         {"features_metadata": feat_meta, "msas_metadata": msa_meta}, indent=2
                     ),
+                    client=storage_client,
                     if_not_exists=True,
                 )
             except Exception as exc:
@@ -532,20 +469,9 @@ def create_af2_batch_data_pipeline_component(
                         "Best-effort AF2 metadata cache promotion failed (non-fatal): %s", exc
                     )
 
-        _safe_delete_blob(staged_feat_blob)
+        safe_delete_blob(staged_feat_blob)
 
-        batch_job_uid = str(getattr(final_job, "uid", "") or "").strip()
-        batch_console_url = build_batch_console_url(project, region, batch_job_id)
-        try:
-            batch_logs_url = (
-                build_batch_logs_explorer_url(project, batch_job_uid) if batch_job_uid else ""
-            )
-        except ValueError:
-            batch_logs_url = ""
-        feat_meta["batch_job_id"] = batch_job_id
-        feat_meta["batch_job_uid"] = batch_job_uid
-        feat_meta["batch_console_url"] = batch_console_url
-        feat_meta["batch_logs_url"] = batch_logs_url
+        feat_meta.update(build_batch_job_metadata(project, region, batch_job_id, final_job))
         for k, v in feat_meta.items():
             features.metadata[k] = v
 

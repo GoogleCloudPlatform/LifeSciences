@@ -361,7 +361,7 @@ class AnalyzeJobDeepTool(BaseTool):
                 [
                     "Invalid sequence format (non-standard amino acids, lowercase letters)",
                     "Sequence too short (<10 residues) or empty",
-                    "Cloud Batch MSA/data-pipeline failure (Filestore NFS mount/permissions, GCS cache access, or service account actAs IAM)",
+                    "Cloud Batch MSA/data-pipeline failure (Hyperdisk ML mount/permissions, GCS cache access, or service account actAs IAM)",
                     "Template search failure (PDB/mmCIF database issues)",
                 ]
             )

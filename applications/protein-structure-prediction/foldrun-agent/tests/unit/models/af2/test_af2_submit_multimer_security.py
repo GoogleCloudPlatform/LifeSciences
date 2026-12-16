@@ -33,12 +33,22 @@ def _make_tool() -> AF2SubmitMultimerTool:
     mock_config.project_id = "test-project"
     mock_config.region = "us-central1"
     mock_config.bucket_name = "test-bucket"
-    mock_config.filestore_ip = "10.0.0.1"
-    mock_config.filestore_network = "projects/test-project/global/networks/default"
+    mock_config.zone = "us-central1-a"
+    mock_config.vpc_network = "projects/test-project/global/networks/default"
+    mock_config.hyperdisk_ml_disk_name = "psp-ref-db-20261214-000000"
+    mock_config.hyperdisk_mount_point = "/mnt/disks/ref-db"
+    mock_config.hyperdisk_read_ahead_kb = 4096
+    mock_config.allow_diskless_core_mode = False
     mock_config.pipelines_sa_email = "sa@test-project.iam.gserviceaccount.com"
     tool_config = {"name": "submit_af2_multimer_prediction", "description": "test"}
     with patch("google.cloud.storage.Client"):
         tool = AF2SubmitMultimerTool(tool_config=tool_config, config=mock_config)
+    tool._ensure_storage_config = MagicMock(
+        return_value=(
+            "projects/test-project/global/networks/default",
+            "psp-ref-db-20261214-000000",
+        )
+    )
     tool._upload_to_gcs = MagicMock(side_effect=_UploadReached("uploaded to GCS"))
     return tool
 

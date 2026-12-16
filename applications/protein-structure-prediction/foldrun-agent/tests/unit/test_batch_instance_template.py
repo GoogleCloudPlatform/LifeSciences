@@ -21,7 +21,6 @@ from google.api_core import exceptions as gexc
 
 from foldrun_app.core.batch import (
     DEFAULT_BATCH_CONTAINER_IMAGE,
-    DEFAULT_NFS_MOUNT_OPTIONS,
     build_instance_flexibility_policy,
     get_or_create_instance_template,
     submit_batch_job,
@@ -343,17 +342,15 @@ class TestInstanceFlexibilityAndTemplates:
 
     def test_build_instance_flexibility_policy(self):
         """Gen 3/4 InstanceFlexibilityPolicy ranks C4/C4D/C3/C3D/N4/N4D shapes."""
-        # 1. c4-standard-4-lssd -> rank 1: [c4-standard-4-lssd, c4d-standard-4-lssd],
-        #    rank 2: [c3-standard-4-lssd, c3d-standard-4-lssd]
+        # 1. c4-standard-4-lssd -> rank 1: [c4-standard-4-lssd],
+        #    rank 2: [c3-standard-4-lssd] (C4D and C3D -lssd start at 8 vCPUs)
         p_c4 = build_instance_flexibility_policy("c4-standard-4-lssd")
         assert list(p_c4.instance_selections["rank-1"].machine_types) == [
             "c4-standard-4-lssd",
-            "c4d-standard-4-lssd",
         ]
         assert p_c4.instance_selections["rank-1"].rank == 1
         assert list(p_c4.instance_selections["rank-2"].machine_types) == [
             "c3-standard-4-lssd",
-            "c3d-standard-4-lssd",
         ]
         assert p_c4.instance_selections["rank-2"].rank == 2
         assert "rank-3" not in p_c4.instance_selections
@@ -397,6 +394,20 @@ class TestInstanceFlexibilityAndTemplates:
             "c4d-standard-4",
             "c3-standard-4",
             "c3d-standard-4",
+        ]
+
+        # 5. c4-standard-16 (Hyperdisk ML hydration ladder)
+        p_hyd = build_instance_flexibility_policy("c4-standard-16")
+        assert list(p_hyd.instance_selections["rank-1"].machine_types) == [
+            "c4-standard-16",
+            "c4d-standard-16",
+        ]
+        assert list(p_hyd.instance_selections["rank-2"].machine_types) == [
+            "n4-standard-16",
+            "n4d-standard-16",
+        ]
+        assert list(p_hyd.instance_selections["rank-3"].machine_types) == [
+            "c3d-standard-16",
         ]
 
     @patch("google.cloud.compute_v1.InstanceTemplatesClient")
@@ -494,10 +505,7 @@ class TestInstanceFlexibilityAndTemplates:
             job_id="j1",
             script="echo ok",
             machine_type="c4-standard-4-lssd",
-            filestore_ip="10.0.0.2",
-            filestore_network="projects/123/global/networks/default",
-            nfs_share="/datasets",
-            nfs_mount="/mnt/nfs/foldrun",
+            vpc_network="projects/123/global/networks/default",
             subnet_name="default",
         )
 
@@ -508,15 +516,13 @@ class TestInstanceFlexibilityAndTemplates:
         flex = req.job.allocation_policy.instance_flexibility_policy
         assert list(flex.instance_selections["rank-1"].machine_types) == [
             "c4-standard-4-lssd",
-            "c4d-standard-4-lssd",
         ]
         assert list(flex.instance_selections["rank-2"].machine_types) == [
             "c3-standard-4-lssd",
-            "c3d-standard-4-lssd",
         ]
         assert "rank-3" not in flex.instance_selections
-        vol = req.job.task_groups[0].task_spec.volumes[0]
-        assert list(vol.mount_options) == list(DEFAULT_NFS_MOUNT_OPTIONS)
+        # Phase 2 hard cut: zero NFS volumes attached to script jobs
+        assert list(req.job.task_groups[0].task_spec.volumes) == []
 
     def test_build_instance_flexibility_policy_n4_8_and_n4_16_msa_ladders(self):
         """n4-standard-8 and n4-standard-16 define 3-rank Gen 3/4 CPU MSA fallback ladders."""
@@ -544,7 +550,6 @@ class TestInstanceFlexibilityAndTemplates:
             "c4d-standard-16",
         ]
         assert list(p16.instance_selections["rank-3"].machine_types) == [
-            "c3-standard-16",
             "c3d-standard-16",
         ]
 
@@ -739,11 +744,14 @@ class TestInstanceFlexibilityAndTemplates:
 
     @patch("foldrun_app.core.batch.get_or_create_instance_template")
     @patch("foldrun_app.core.batch.batch_v1.BatchServiceClient")
-    def test_submit_batch_job_applies_custom_nfs_mount_options(self, mock_batch_cls, mock_get_tmpl):
+    def test_submit_batch_job_wires_scratch_disk_preamble_and_attached_disk(
+        self, mock_batch_cls, mock_get_tmpl
+    ):
+        """submit_batch_job mounts ephemeral /mnt/db-stage when scratch_disk_size_gb > 0 and forwards attached disks."""
         mock_get_tmpl.return_value = "projects/p/global/instanceTemplates/t"
         mock_client = MagicMock()
         mock_created = MagicMock()
-        mock_created.name = "projects/p/locations/us-central1/jobs/j-custom-nfs"
+        mock_created.name = "projects/p/locations/us-central1/jobs/j-stage"
         mock_client.create_job.return_value = mock_created
         mock_batch_cls.return_value = mock_client
 
@@ -751,20 +759,200 @@ class TestInstanceFlexibilityAndTemplates:
             project_id="p",
             region="us-central1",
             zone="us-central1-a",
-            job_id="j-custom-nfs",
-            script="echo ok",
+            job_id="j-stage",
+            script="echo downloading",
             machine_type="n4-standard-2",
-            filestore_ip="10.0.0.2",
-            filestore_network="projects/123/global/networks/default",
-            nfs_share="/datasets",
-            nfs_mount="/mnt/nfs/foldrun",
+            vpc_network="projects/123/global/networks/default",
             subnet_name="default",
-            nfs_mount_options="vers=3,nconnect=4,rsize=524288,hard",
+            scratch_disk_size_gb=250,
+            attached_disk_source="psp-ref-db-20261214-180000",
+            attached_disk_device_name="ref-db-hydrate",
+            attached_disk_mode="READ_WRITE",
         )
 
+        tmpl_kwargs = mock_get_tmpl.call_args.kwargs
+        assert tmpl_kwargs["scratch_disk_size_gb"] == 250
+        assert tmpl_kwargs["attached_disk_source"] == "psp-ref-db-20261214-180000"
+        assert tmpl_kwargs["attached_disk_device_name"] == "ref-db-hydrate"
+        assert tmpl_kwargs["attached_disk_mode"] == "READ_WRITE"
+
         req = mock_client.create_job.call_args.kwargs["request"]
-        vol = req.job.task_groups[0].task_spec.volumes[0]
-        assert list(vol.mount_options) == ["vers=3", "nconnect=4", "rsize=524288", "hard"]
+        script_text = req.job.task_groups[0].task_spec.runnables[0].script.text
+        assert "/dev/disk/by-id/google-db-stage" in script_text
+        assert "/mnt/db-stage" in script_text
+        assert "mkfs.ext4" in script_text
+        assert list(req.job.task_groups[0].task_spec.volumes) == []
+
+    @patch("google.cloud.compute_v1.InstanceTemplatesClient")
+    def test_hyperdisk_and_scratch_disk_template_attachments_isolation_and_matching(
+        self, mock_client_cls
+    ):
+        """Attached Hyperdisk ML & scratch disks isolate template names and enforce fail-closed matching."""
+        from google.cloud import compute_v1
+
+        from foldrun_app.core.batch import _template_boot_disk_matches
+
+        inserted = []
+        client = MagicMock()
+        mock_client_cls.return_value = client
+
+        def fake_get(project: str, instance_template: str):
+            for t in inserted:
+                if t.name == instance_template:
+                    m = _make_mock_template(
+                        name=t.name,
+                        network=t.properties.network_interfaces[0].network,
+                        subnet=t.properties.network_interfaces[0].subnetwork,
+                        self_link=f"projects/{project}/global/instanceTemplates/{t.name}",
+                        machine_type=t.properties.machine_type,
+                    )
+                    m.properties.disks = t.properties.disks
+                    return m
+            raise gexc.NotFound("NotFound")
+
+        def fake_insert(project: str, instance_template_resource):
+            inserted.append(instance_template_resource)
+            op = MagicMock()
+            op.result.return_value = None
+            return op
+
+        client.get.side_effect = fake_get
+        client.insert.side_effect = fake_insert
+
+        net = "projects/p/global/networks/vpc-1"
+        sub = "projects/p/regions/us-central1/subnetworks/sub-1"
+
+        # 1. Attached READ_ONLY Hyperdisk ML on n4-standard-8
+        ro_link = get_or_create_instance_template(
+            project_id="p",
+            machine_type="n4-standard-8",
+            network=net,
+            subnet=sub,
+            boot_disk_size_gb=150,
+            source_image=DEFAULT_BATCH_CONTAINER_IMAGE,
+            attached_disk_source="psp-ref-db-20261214-180000",
+            attached_disk_device_name="ref-db",
+            attached_disk_mode="READ_ONLY",
+        )
+        ro_tmpl = inserted[-1]
+        assert len(ro_tmpl.properties.disks) == 2
+        attached = ro_tmpl.properties.disks[1]
+        assert attached.boot is False
+        assert attached.auto_delete is False
+        assert attached.type_ == "PERSISTENT"
+        assert attached.mode == "READ_ONLY"
+        assert attached.source == "psp-ref-db-20261214-180000"
+        assert attached.device_name == "ref-db"
+
+        # Proto-plus AttachedDisk has empty AttachedDiskInitializeParams() (bool == False); must match!
+        assert (
+            _template_boot_disk_matches(
+                ro_tmpl,
+                "hyperdisk-balanced",
+                expected_disk_size_gb=150,
+                expected_source_image=DEFAULT_BATCH_CONTAINER_IMAGE,
+                expected_attached_disk_source="psp-ref-db-20261214-180000",
+                expected_attached_disk_device_name="ref-db",
+                expected_attached_disk_mode="READ_ONLY",
+            )
+            is True
+        )
+        # Mismatched source or mode fails closed
+        assert (
+            _template_boot_disk_matches(
+                ro_tmpl,
+                "hyperdisk-balanced",
+                expected_disk_size_gb=150,
+                expected_source_image=DEFAULT_BATCH_CONTAINER_IMAGE,
+                expected_attached_disk_source="psp-ref-db-other",
+                expected_attached_disk_device_name="ref-db",
+                expected_attached_disk_mode="READ_ONLY",
+            )
+            is False
+        )
+        assert (
+            _template_boot_disk_matches(
+                ro_tmpl,
+                "hyperdisk-balanced",
+                expected_disk_size_gb=150,
+                expected_source_image=DEFAULT_BATCH_CONTAINER_IMAGE,
+                expected_attached_disk_source="psp-ref-db-20261214-180000",
+                expected_attached_disk_device_name="ref-db",
+                expected_attached_disk_mode="READ_WRITE",
+            )
+            is False
+        )
+        # Real proto with populated initialize_params on an attached disk must fail closed
+        bad_proto = compute_v1.InstanceTemplate(properties=ro_tmpl.properties)
+        bad_proto.properties.disks[1].initialize_params.disk_size_gb = 100
+        assert (
+            _template_boot_disk_matches(
+                bad_proto,
+                "hyperdisk-balanced",
+                expected_disk_size_gb=150,
+                expected_source_image=DEFAULT_BATCH_CONTAINER_IMAGE,
+                expected_attached_disk_source="psp-ref-db-20261214-180000",
+                expected_attached_disk_device_name="ref-db",
+                expected_attached_disk_mode="READ_ONLY",
+            )
+            is False
+        )
+
+        # 2. Blue/green swap to a newer disk name produces a distinct template hash
+        ro_link_v2 = get_or_create_instance_template(
+            project_id="p",
+            machine_type="n4-standard-8",
+            network=net,
+            subnet=sub,
+            boot_disk_size_gb=150,
+            source_image=DEFAULT_BATCH_CONTAINER_IMAGE,
+            attached_disk_source="psp-ref-db-20261215-000000",
+            attached_disk_device_name="ref-db",
+            attached_disk_mode="READ_ONLY",
+        )
+        assert ro_link_v2 != ro_link
+
+        # 3. Ephemeral scratch disk for Filestore-free DB downloads
+        stage_link = get_or_create_instance_template(
+            project_id="p",
+            machine_type="n4-standard-2",
+            network=net,
+            subnet=sub,
+            scratch_disk_size_gb=600,
+        )
+        stage_tmpl = inserted[-1]
+        assert stage_link != ro_link
+        assert len(stage_tmpl.properties.disks) == 2
+        scratch = stage_tmpl.properties.disks[1]
+        assert scratch.boot is False
+        assert scratch.auto_delete is True
+        assert scratch.type_ == "PERSISTENT"
+        assert scratch.mode == "READ_WRITE"
+        assert scratch.device_name == "db-stage"
+        assert scratch.initialize_params.disk_type == "hyperdisk-balanced"
+        assert scratch.initialize_params.disk_size_gb == 600
+
+        # 4. Input validation: device-name collision, bad disk name, bad mode, bool scratch_disk_size_gb
+        for bad_kwargs in (
+            {
+                "scratch_disk_size_gb": 200,
+                "attached_disk_source": "psp-ref-db-1",
+                "attached_disk_device_name": "db-stage",
+            },
+            {"attached_disk_source": "zones/us-central1-a/disks/ref-db"},
+            {"attached_disk_source": "psp-ref-db-1", "attached_disk_mode": "READ_ONLY_MANY"},
+            {"attached_disk_source": "psp-ref-db-1", "attached_disk_device_name": "BAD;DEV"},
+            {"scratch_disk_size_gb": True},
+            {"scratch_disk_size_gb": 3},
+        ):
+            with pytest.raises(ValueError):
+                get_or_create_instance_template(
+                    project_id="p",
+                    machine_type="n4-standard-8",
+                    network=net,
+                    subnet=sub,
+                    **bad_kwargs,  # type: ignore[arg-type]
+                )
 
     @patch("google.cloud.compute_v1.InstanceTemplatesClient")
     def test_insert_http_409_conflict_recovers_concurrently_created_template(self, mock_client_cls):
@@ -1107,7 +1295,7 @@ class TestInstanceFlexibilityAndTemplates:
         norm_net, norm_sub = resolve_batch_network_and_subnet(
             project_id="p",
             region="us-central1",
-            filestore_network=f"https://www.googleapis.com/compute/v1/{net}",
+            vpc_network=f"https://www.googleapis.com/compute/v1/{net}",
             subnet_name=f"https://www.googleapis.com/compute/v1/{sub}",
         )
         assert norm_net == net
@@ -1345,3 +1533,214 @@ class TestInstanceFlexibilityAndTemplates:
                 subnet=sub,
             )
         client.insert.assert_not_called()
+
+    @patch("google.cloud.compute_v1.InstanceTemplatesClient")
+    def test_real_proto_disk_matching_rejects_tampered_ref_db_and_stage_disks(
+        self, mock_client_cls
+    ):
+        """Real compute_v1.InstanceTemplate proto verification rejects tampered ref-db and db-stage initialize_params."""
+        from google.cloud import compute_v1
+
+        from foldrun_app.core.batch import _template_boot_disk_matches
+
+        net = "projects/my-proj/global/networks/vpc-1"
+        sub = "projects/my-proj/regions/us-central1/subnetworks/sub-1"
+        sa_email = "batch-compute-sa@my-proj.iam.gserviceaccount.com"
+        boot_img = "projects/debian-cloud/global/images/family/debian-12"
+        disk_source = "psp-ref-db-20261214-180000"
+
+        def _build_real_template(
+            *,
+            name: str,
+            extra_disk: compute_v1.AttachedDisk,
+        ) -> compute_v1.InstanceTemplate:
+            boot = compute_v1.AttachedDisk(
+                boot=True,
+                auto_delete=True,
+                type_="PERSISTENT",
+                initialize_params=compute_v1.AttachedDiskInitializeParams(
+                    disk_type="hyperdisk-balanced",
+                    disk_size_gb=50,
+                    source_image=boot_img,
+                ),
+            )
+            props = compute_v1.InstanceProperties(
+                machine_type="n4-standard-8",
+                disks=[boot, extra_disk],
+                network_interfaces=[compute_v1.NetworkInterface(network=net, subnetwork=sub)],
+                service_accounts=[
+                    compute_v1.ServiceAccount(
+                        email=sa_email,
+                        scopes=["https://www.googleapis.com/auth/cloud-platform"],
+                    )
+                ],
+                shielded_instance_config=compute_v1.ShieldedInstanceConfig(
+                    enable_secure_boot=True,
+                    enable_vtpm=True,
+                    enable_integrity_monitoring=True,
+                ),
+                scheduling=compute_v1.Scheduling(
+                    provisioning_model="STANDARD",
+                    on_host_maintenance="MIGRATE",
+                ),
+            )
+            return compute_v1.InstanceTemplate(
+                name=name,
+                self_link=f"projects/my-proj/global/instanceTemplates/{name}",
+                properties=props,
+            )
+
+        # 1. Valid real proto ref-db template matches & is reused without insert
+        valid_ref_disk = compute_v1.AttachedDisk(
+            boot=False,
+            auto_delete=False,
+            type_="PERSISTENT",
+            mode="READ_ONLY",
+            device_name="ref-db",
+            source=disk_source,
+        )
+        valid_ref_tmpl = _build_real_template(name="valid-ref", extra_disk=valid_ref_disk)
+        assert (
+            _template_boot_disk_matches(
+                valid_ref_tmpl,
+                "hyperdisk-balanced",
+                expected_disk_size_gb=50,
+                expected_source_image=boot_img,
+                expected_attached_disk_source=disk_source,
+                expected_attached_disk_device_name="ref-db",
+                expected_attached_disk_mode="READ_ONLY",
+            )
+            is True
+        )
+
+        client = MagicMock()
+        mock_client_cls.return_value = client
+        client.get.return_value = valid_ref_tmpl
+        reused_link = get_or_create_instance_template(
+            project_id="my-proj",
+            machine_type="n4-standard-8",
+            network=net,
+            subnet=sub,
+            attached_disk_source=disk_source,
+            attached_disk_device_name="ref-db",
+            attached_disk_mode="READ_ONLY",
+        )
+        assert reused_link == valid_ref_tmpl.self_link
+        client.insert.assert_not_called()
+
+        # 2. Tampered ref-db initialize_params (source_snapshot, disk_name, provisioned_throughput) rejected
+        for tamper_kwargs in (
+            {"source_snapshot": "projects/my-proj/global/snapshots/evil-snap"},
+            {"disk_name": "tampered-disk-name"},
+            {"provisioned_throughput": 500},
+        ):
+            tampered_ref = compute_v1.AttachedDisk(
+                boot=False,
+                auto_delete=False,
+                type_="PERSISTENT",
+                mode="READ_ONLY",
+                device_name="ref-db",
+                source=disk_source,
+                initialize_params=compute_v1.AttachedDiskInitializeParams(**tamper_kwargs),
+            )
+            tampered_tmpl = _build_real_template(name="tampered-ref", extra_disk=tampered_ref)
+            assert (
+                _template_boot_disk_matches(
+                    tampered_tmpl,
+                    "hyperdisk-balanced",
+                    expected_disk_size_gb=50,
+                    expected_source_image=boot_img,
+                    expected_attached_disk_source=disk_source,
+                    expected_attached_disk_device_name="ref-db",
+                    expected_attached_disk_mode="READ_ONLY",
+                )
+                is False
+            ), f"Failed to reject tampered ref-db initialize_params: {tamper_kwargs}"
+
+            # get_or_create_instance_template must NOT reuse tampered template
+            client.reset_mock()
+            replacement = _build_real_template(name="fresh-ref-repl", extra_disk=valid_ref_disk)
+            client.get.side_effect = [tampered_tmpl, gexc.NotFound("no repl yet"), replacement]
+            op = MagicMock()
+            op.result.return_value = None
+            client.insert.return_value = op
+            link = get_or_create_instance_template(
+                project_id="my-proj",
+                machine_type="n4-standard-8",
+                network=net,
+                subnet=sub,
+                attached_disk_source=disk_source,
+                attached_disk_device_name="ref-db",
+                attached_disk_mode="READ_ONLY",
+            )
+            assert link == replacement.self_link
+            client.insert.assert_called_once()
+
+        # 3. Valid real proto db-stage scratch disk matches; tampered source_snapshot/size/type rejected
+        valid_stage_disk = compute_v1.AttachedDisk(
+            boot=False,
+            auto_delete=True,
+            type_="PERSISTENT",
+            mode="READ_WRITE",
+            device_name="db-stage",
+            initialize_params=compute_v1.AttachedDiskInitializeParams(
+                disk_type="hyperdisk-balanced",
+                disk_size_gb=200,
+            ),
+        )
+        valid_stage_tmpl = _build_real_template(name="valid-stage", extra_disk=valid_stage_disk)
+        assert (
+            _template_boot_disk_matches(
+                valid_stage_tmpl,
+                "hyperdisk-balanced",
+                expected_disk_size_gb=50,
+                expected_source_image=boot_img,
+                expected_scratch_disk_size_gb=200,
+            )
+            is True
+        )
+
+        for stage_init_kwargs in (
+            {
+                "disk_type": "hyperdisk-balanced",
+                "disk_size_gb": 200,
+                "source_snapshot": "projects/my-proj/global/snapshots/evil-snap",
+            },
+            {"disk_type": "hyperdisk-balanced", "disk_size_gb": 150},
+            {"disk_type": "pd-balanced", "disk_size_gb": 200},
+        ):
+            bad_stage_disk = compute_v1.AttachedDisk(
+                boot=False,
+                auto_delete=True,
+                type_="PERSISTENT",
+                mode="READ_WRITE",
+                device_name="db-stage",
+                initialize_params=compute_v1.AttachedDiskInitializeParams(**stage_init_kwargs),
+            )
+            bad_stage_tmpl = _build_real_template(name="bad-stage", extra_disk=bad_stage_disk)
+            assert (
+                _template_boot_disk_matches(
+                    bad_stage_tmpl,
+                    "hyperdisk-balanced",
+                    expected_disk_size_gb=50,
+                    expected_source_image=boot_img,
+                    expected_scratch_disk_size_gb=200,
+                )
+                is False
+            ), f"Failed to reject tampered db-stage initialize_params: {stage_init_kwargs}"
+
+            client.reset_mock()
+            stage_repl = _build_real_template(name="fresh-stage-repl", extra_disk=valid_stage_disk)
+            client.get.side_effect = [bad_stage_tmpl, gexc.NotFound("no repl yet"), stage_repl]
+            op = MagicMock()
+            op.result.return_value = None
+            client.insert.return_value = op
+            link = get_or_create_instance_template(
+                project_id="my-proj",
+                machine_type="n4-standard-8",
+                network=net,
+                subnet=sub,
+                scratch_disk_size_gb=200,
+            )
+            assert link == stage_repl.self_link
+            client.insert.assert_called_once()

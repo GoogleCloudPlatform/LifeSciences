@@ -25,7 +25,7 @@ Template support (use_templates=True, default):
     template alignment files (.sto) to GCS, and bundles matched mmCIF structures
     into a GCS templates.tar archive. The GPU predict step stages the checkpoint,
     MSAs, and matched template CIFs from GCS into local ephemeral storage with zero
-    VPC peering or NFS mounts.
+    VPC peering.
     See: https://openfold-3.readthedocs.io/en/latest/template_how_to.html
 """
 
@@ -75,7 +75,7 @@ def create_of3_inference_pipeline(strategy: str = "STANDARD"):
             When use_templates=True (default), the Cloud Batch MSA step generates
             template alignment files (.sto) in GCS and bundles matched mmCIF structures
             into a GCS tarball. The predict step extracts those structures locally via
-            a runner YAML, without requiring internet access or NFS mounts.
+            a runner YAML, without requiring internet access or VPC peering.
         """
 
         # Step 1: Generate seed configs for ParallelFor
@@ -107,7 +107,7 @@ def create_of3_inference_pipeline(strategy: str = "STANDARD"):
         ).set_display_name("Query JSON")
 
         ref_databases_import = dsl.importer(
-            artifact_uri=config.NFS_MOUNT_POINT,
+            artifact_uri=config.HYPERDISK_MOUNT_POINT,
             artifact_class=dsl.Dataset,
             reimport=False,
             metadata=db_metadata,
@@ -123,11 +123,9 @@ def create_of3_inference_pipeline(strategy: str = "STANDARD"):
             worker_image=config.OPENFOLD3_COMPONENTS_IMAGE or "",
             machine_type=config.MSA_MACHINE_TYPE,
             instance_template_url=config.BATCH_INSTANCE_TEMPLATE_URL or "",
-            filestore_ip=config.NFS_SERVER or "",
-            nfs_share=config.NFS_PATH or "",
-            nfs_mount=config.NFS_MOUNT_POINT,
-            nfs_mount_options=config.NFS_MOUNT_OPTIONS,
-            nfs_read_ahead_kb=config.NFS_READ_AHEAD_KB,
+            hyperdisk_device_name=config.HYPERDISK_DEVICE_NAME,
+            hyperdisk_mount_path=config.HYPERDISK_MOUNT_POINT,
+            hyperdisk_read_ahead_kb=config.HYPERDISK_READ_AHEAD_KB,
             model_format="of3",
             use_templates=use_templates,
             batch_msa_sa_email=config.BATCH_MSA_SA_EMAIL or "",

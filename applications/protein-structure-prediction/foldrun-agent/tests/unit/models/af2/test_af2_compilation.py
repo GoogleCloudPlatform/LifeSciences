@@ -29,14 +29,15 @@ def mock_env():
         "GCP_PROJECT_ID": "test-project",
         "GCP_REGION": "us-central1",
         "GCS_BUCKET_NAME": "test-bucket",
-        "FILESTORE_ID": "test-nfs",
+        "VPC_NETWORK": "projects/test-project/global/networks/foldrun-network",
         "ALPHAFOLD_COMPONENTS_IMAGE": "af2-image:latest",
         "BATCH_LAUNCHER_IMAGE": "us-central1-docker.pkg.dev/test-project/foldrun-repo/batch-launcher:latest",
         "BOLTZ2_COMPONENTS_IMAGE": "boltz2-image:stable",
         "OPENFOLD3_COMPONENTS_IMAGE": "of3-image:latest",
-        "NFS_SERVER": "10.1.0.2",
-        "NFS_PATH": "/datasets",
-        "NFS_MOUNT_POINT": "/mnt/nfs/foldrun",
+        "HYPERDISK_ML_DISK_NAME": "psp-ref-db-20261214-000000",
+        "HYPERDISK_DEVICE_NAME": "ref-db",
+        "HYPERDISK_MOUNT_POINT": "/mnt/disks/ref-db",
+        "HYPERDISK_READ_AHEAD_KB": "4096",
         "NETWORK": "projects/123/global/networks/test-net",
         "DATA_PIPELINE_MACHINE_TYPE": "n4-standard-8",
         "PREDICT_MACHINE_TYPE": "a2-highgpu-1g",
@@ -288,8 +289,10 @@ class TestAF2PipelineCompilation:
             msa_method == "mmseqs2"
         )
 
-    def test_empty_string_env_vars_fall_back_to_peering_free_defaults(self, tmp_path):
-        """Empty-string env overrides fall back safely to peering-free defaults (no ValueError)."""
+    def test_empty_string_env_vars_fall_back_to_hyperdisk_defaults_and_diskless_mode(
+        self, tmp_path
+    ):
+        """Empty-string env overrides fall back safely to Hyperdisk ML defaults and support diskless core mode."""
         from kfp import compiler
 
         from foldrun_app.models.af2.utils.pipeline_utils import load_vertex_pipeline
@@ -297,8 +300,8 @@ class TestAF2PipelineCompilation:
         with patch.dict(
             os.environ,
             {
-                "NFS_READ_AHEAD_KB": "",
-                "STORAGE_BACKEND": "",
+                "HYPERDISK_READ_AHEAD_KB": "",
+                "HYPERDISK_MOUNT_POINT": "",
                 "GCP_ZONE": "",
             },
             clear=False,
@@ -307,9 +310,11 @@ class TestAF2PipelineCompilation:
             pipeline = load_vertex_pipeline(enable_flex_start=False, msa_method="jackhmmer")
             from foldrun_app.models.af2.pipeline import config as af2_config
 
-            assert af2_config.NFS_READ_AHEAD_KB == 15360
-            assert af2_config.STORAGE_BACKEND == "nfs"
+            assert af2_config.HYPERDISK_READ_AHEAD_KB == 4096
+            assert af2_config.HYPERDISK_MOUNT_POINT == "/mnt/disks/ref-db"
             assert af2_config.GCP_ZONE == "us-central1-a"
+            assert not hasattr(af2_config, "STORAGE_BACKEND")
+            assert not hasattr(af2_config, "NFS_SERVER")
 
             out = tmp_path / "af2_empty_env.yaml"
             compiler.Compiler().compile(pipeline_func=pipeline, package_path=str(out))
@@ -317,6 +322,28 @@ class TestAF2PipelineCompilation:
         raw = out.read_text(encoding="utf-8")
         spec = yaml.safe_load(raw)
         _assert_peering_free(spec, raw)
+
+        # Diskless core mode: explicit empty HYPERDISK_DEVICE_NAME compiles with empty device name
+        with patch.dict(
+            os.environ,
+            {
+                "HYPERDISK_ML_DISK_NAME": "",
+                "HYPERDISK_DEVICE_NAME": "",
+            },
+            clear=False,
+        ):
+            _clear_config_cache()
+            dl_pipeline = load_vertex_pipeline(enable_flex_start=False, msa_method="jackhmmer")
+            from foldrun_app.models.af2.pipeline import config as af2_dl_config
+
+            assert af2_dl_config.HYPERDISK_DEVICE_NAME == ""
+            out_dl = tmp_path / "af2_diskless.yaml"
+            compiler.Compiler().compile(pipeline_func=dl_pipeline, package_path=str(out_dl))
+        dl_raw = out_dl.read_text(encoding="utf-8")
+        dl_spec = yaml.safe_load(dl_raw)
+        _assert_peering_free(dl_spec, dl_raw)
+        dp_inputs = dl_spec["root"]["dag"]["tasks"]["batch-data-pipeline"]["inputs"]["parameters"]
+        assert dp_inputs["hyperdisk_device_name"]["runtimeValue"]["constant"] == ""
 
 
 class TestAF2ConfigModuleIsolation:

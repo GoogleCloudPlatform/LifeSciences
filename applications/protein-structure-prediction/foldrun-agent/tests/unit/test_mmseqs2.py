@@ -120,7 +120,7 @@ class TestDownloadScriptsMMseqs2:
         assert "n4-standard-2" in source
 
     def test_index_splits_are_single_pass(self):
-        """All indexable databases use --split 1 (single-pass on n1-highmem-32)."""
+        """All indexable databases use --split 1 (single-pass on c4-highmem-32-lssd)."""
         from foldrun_app.core.download import MMSEQS2_INDEXABLE_DATABASES
 
         for db_name, info in MMSEQS2_INDEXABLE_DATABASES.items():
@@ -145,10 +145,7 @@ class TestDownloadScriptsMMseqs2:
                 project_id="proj",
                 region="us-central1",
                 zone="us-central1-a",
-                filestore_ip="10.0.0.1",
-                filestore_network="projects/123/global/networks/default",
-                nfs_share="/datasets",
-                nfs_mount="/mnt/nfs/foldrun",
+                vpc_network="projects/123/global/networks/default",
                 gcs_bucket="db-bucket",
             )
 
@@ -158,15 +155,15 @@ class TestDownloadScriptsMMseqs2:
 
 
 # ------------------------------------------------------------------ #
-# Network qualification
+# Storage config resolution (Hyperdisk ML — zero Filestore)
 # ------------------------------------------------------------------ #
 
 
-class TestNetworkQualification:
-    """Verify _get_filestore_info always returns fully qualified network."""
+class TestStorageConfigResolution:
+    """Verify _ensure_storage_config resolves VPC network + active Hyperdisk ML without Filestore."""
 
-    def test_short_network_name_gets_qualified(self, mock_env_vars):
-        """Filestore API returning short name gets fully qualified."""
+    def test_ensure_storage_config_resolves_vpc_and_active_hyperdisk(self, mock_env_vars):
+        """_ensure_storage_config returns (vpc_network, active_disk_name) and _get_filestore_info is removed."""
         with patch("google.cloud.aiplatform.init"), patch("google.cloud.storage.Client"):
             from foldrun_app.models.af2.base import AF2Tool
             from foldrun_app.models.af2.config import Config
@@ -179,56 +176,16 @@ class TestNetworkQualification:
             config = Config()
             tool = DummyTool(tool_config, config)
 
-            mock_instance = MagicMock()
-            mock_instance.networks = [MagicMock()]
-            mock_instance.networks[0].ip_addresses = ["10.1.0.2"]
-            mock_instance.networks[0].network = "foldrun-network"  # Short name
+            assert not hasattr(tool, "_get_filestore_info")
 
-            mock_project = MagicMock()
-            mock_project.name = "projects/1051554583006"
-
-            with patch("google.cloud.filestore_v1.CloudFilestoreManagerClient") as mock_fs:
-                mock_fs.return_value.get_instance.return_value = mock_instance
-                with patch("google.cloud.resourcemanager_v3.ProjectsClient") as mock_rm:
-                    mock_rm.return_value.get_project.return_value = mock_project
-
-                    ip, network = tool._get_filestore_info()
-
-                    assert ip == "10.1.0.2"
-                    assert network == "projects/1051554583006/global/networks/foldrun-network"
-
-    def test_full_path_network_gets_requalified(self, mock_env_vars):
-        """Filestore API returning project_id path gets converted to project_number."""
-        with patch("google.cloud.aiplatform.init"), patch("google.cloud.storage.Client"):
-            from foldrun_app.models.af2.base import AF2Tool
-            from foldrun_app.models.af2.config import Config
-
-            class DummyTool(AF2Tool):
-                def run(self, arguments):
-                    return {}
-
-            tool_config = {"name": "test", "description": "test"}
-            config = Config()
-            tool = DummyTool(tool_config, config)
-
-            mock_instance = MagicMock()
-            mock_instance.networks = [MagicMock()]
-            mock_instance.networks[0].ip_addresses = ["10.1.0.2"]
-            mock_instance.networks[
-                0
-            ].network = "projects/my-project/global/networks/foldrun-network"
-
-            mock_project = MagicMock()
-            mock_project.name = "projects/1051554583006"
-
-            with patch("google.cloud.filestore_v1.CloudFilestoreManagerClient") as mock_fs:
-                mock_fs.return_value.get_instance.return_value = mock_instance
-                with patch("google.cloud.resourcemanager_v3.ProjectsClient") as mock_rm:
-                    mock_rm.return_value.get_project.return_value = mock_project
-
-                    _ip, network = tool._get_filestore_info()
-
-                    assert network == "projects/1051554583006/global/networks/foldrun-network"
+            with patch(
+                "foldrun_app.core.hyperdisk.resolve_active_hyperdisk",
+                return_value={"name": "psp-ref-db-20261214-180000"},
+            ) as mock_resolve:
+                vpc_net, disk_name = tool._ensure_storage_config()
+                assert vpc_net == config.vpc_network
+                assert disk_name == "psp-ref-db-20261214-180000"
+                mock_resolve.assert_called_once()
 
 
 # ------------------------------------------------------------------ #
@@ -246,10 +203,7 @@ class TestSubmitMMseqs2Conversions:
             project_id="test-proj",
             region="us-central1",
             zone="us-central1-a",
-            filestore_ip="10.0.0.1",
-            filestore_network="projects/123/global/networks/default",
-            nfs_share="/datasets",
-            nfs_mount="/mnt/nfs/foldrun",
+            vpc_network="projects/123/global/networks/default",
             gcs_bucket="test-databases-bucket",
             databases=databases,
         )
@@ -319,7 +273,7 @@ class TestSubmitMMseqs2Conversions:
             assert "mdadm" in script
             assert "/mnt/localssd" in script
             assert "createdb" in script
-            assert "_tmp'" in script
+            assert "uniref90_mmseqs_tmp" in script
             assert "makepaddedseqdb" in script
             assert "createindex" in script
             assert "--split 1" in script
@@ -582,7 +536,7 @@ class TestCompileEnvMMseqs2:
         tool = self._make_tool(mock_env_vars)
         hw = tool._get_hardware_config("L4", msa_method="mmseqs2")
 
-        tool._setup_compile_env(hw, "10.0.0.1", "projects/123/global/networks/default")
+        tool._setup_compile_env(hw, "psp-ref-db-20261214-000000")
 
         assert os.environ.get("MMSEQS2_DATA_PIPELINE_MACHINE_TYPE") == "g2-standard-12"
         assert os.environ.get("MMSEQS2_ACCELERATOR_TYPE") == "NVIDIA_L4"
@@ -601,7 +555,7 @@ class TestCompileEnvMMseqs2:
         ]:
             os.environ.pop(key, None)
 
-        tool._setup_compile_env(hw, "10.0.0.1", "projects/123/global/networks/default")
+        tool._setup_compile_env(hw, "psp-ref-db-20261214-000000")
 
         assert "MMSEQS2_DATA_PIPELINE_MACHINE_TYPE" not in os.environ
 
@@ -672,8 +626,11 @@ class TestSubmitToolMMseqs2Validation:
             patch.object(tool, "_upload_to_gcs"),
             patch.object(
                 tool,
-                "_get_filestore_info",
-                return_value=("10.0.0.1", "projects/123/global/networks/default"),
+                "_ensure_storage_config",
+                return_value=(
+                    "projects/123/global/networks/default",
+                    "psp-ref-db-20261214-000000",
+                ),
             ),
             patch.object(
                 tool,
@@ -759,8 +716,11 @@ class TestSubmitToolMMseqs2Validation:
             patch.object(tool, "_upload_to_gcs"),
             patch.object(
                 tool,
-                "_get_filestore_info",
-                return_value=("10.0.0.1", "projects/123/global/networks/default"),
+                "_ensure_storage_config",
+                return_value=(
+                    "projects/123/global/networks/default",
+                    "psp-ref-db-20261214-000000",
+                ),
             ),
             patch.object(
                 tool,
@@ -788,7 +748,8 @@ class TestSubmitToolMMseqs2Validation:
             )
             mock_tmpl.assert_called_once_with(
                 machine_type="g2-standard-12",
-                filestore_network="projects/123/global/networks/default",
+                vpc_network="projects/123/global/networks/default",
+                attached_disk_source="psp-ref-db-20261214-000000",
                 is_gpu=True,
                 accelerator_type="NVIDIA_L4",
                 accelerator_count=1,
@@ -806,7 +767,8 @@ class TestSubmitToolMMseqs2Validation:
             )
             mock_tmpl.assert_called_once_with(
                 machine_type="g2-standard-12",
-                filestore_network="projects/123/global/networks/default",
+                vpc_network="projects/123/global/networks/default",
+                attached_disk_source="psp-ref-db-20261214-000000",
                 is_gpu=True,
                 accelerator_type="NVIDIA_L4",
                 accelerator_count=1,

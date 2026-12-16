@@ -23,7 +23,7 @@ def pytest_configure(config):
     os.environ["GCP_PROJECT_ID"] = "test-project"
     os.environ["GCP_REGION"] = "us-central1"
     os.environ["GCS_BUCKET_NAME"] = "test-bucket"
-    os.environ["FILESTORE_ID"] = "test-filestore"
+    os.environ["VPC_NETWORK"] = "projects/test-project/global/networks/foldrun-network"
 
     # Shared Cloud Batch launcher image
     os.environ["BATCH_LAUNCHER_IMAGE"] = (

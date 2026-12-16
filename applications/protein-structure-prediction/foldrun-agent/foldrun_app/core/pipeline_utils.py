@@ -23,20 +23,88 @@ import tempfile
 import threading
 from collections.abc import Generator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any, NamedTuple
 
+from batch_runner.batch_launcher import (
+    DEFAULT_HYPERDISK_DEVICE_NAME,
+    DEFAULT_HYPERDISK_MOUNT_PATH,
+    DEFAULT_HYPERDISK_READ_AHEAD_KB,
+    PINNED_FALLBACK_PYTHON_IMAGE,
+    resolve_launcher_image,
+)
 from foldrun_app.core.hardware import resolve_boot_disk_type
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
     "PIPELINE_COMPILE_LOCK",
+    "SharedPipelineEnv",
     "compile_pipeline",
     "get_configure_seeds_component",
     "load_kfp_inference_pipeline",
+    "load_shared_pipeline_env",
     "model_pipeline_load_context",
     "resolve_boot_disk_type",
 ]
+
+
+@dataclass(frozen=True)
+class SharedPipelineEnv:
+    """Typed snapshot of shared KFP pipeline compilation environment variables."""
+
+    hyperdisk_ml_disk_name: str
+    hyperdisk_device_name: str
+    hyperdisk_mount_point: str
+    hyperdisk_read_ahead_kb: int
+    gcs_bucket_name: str
+    gcs_databases_bucket: str
+    gcp_zone: str
+    batch_launcher_image: str
+    batch_msa_sa_email: str
+    batch_instance_template_url: str
+    dws_max_wait_hours: int
+    msa_machine_type: str
+    predict_machine_type: str
+    predict_accelerator_type: str
+    predict_accelerator_count: int
+    uniref90_path: str
+    mgnify_path: str
+    pdb_seqres_path: str
+    uniprot_path: str
+
+
+def load_shared_pipeline_env() -> SharedPipelineEnv:
+    """Read shared Hyperdisk ML, Cloud Batch, GCS, DWS, and DB path env vars fresh on each call."""
+    gcs_bucket = (os.getenv("GCS_BUCKET_NAME") or "").strip()
+    return SharedPipelineEnv(
+        hyperdisk_ml_disk_name=(os.getenv("HYPERDISK_ML_DISK_NAME") or "").strip(),
+        hyperdisk_device_name=os.getenv(
+            "HYPERDISK_DEVICE_NAME", DEFAULT_HYPERDISK_DEVICE_NAME
+        ).strip(),
+        hyperdisk_mount_point=(os.getenv("HYPERDISK_MOUNT_POINT") or "").strip()
+        or DEFAULT_HYPERDISK_MOUNT_PATH,
+        hyperdisk_read_ahead_kb=int(
+            (os.getenv("HYPERDISK_READ_AHEAD_KB") or "").strip()
+            or str(DEFAULT_HYPERDISK_READ_AHEAD_KB)
+        ),
+        gcs_bucket_name=gcs_bucket,
+        gcs_databases_bucket=(os.getenv("GCS_DATABASES_BUCKET") or "").strip() or gcs_bucket,
+        gcp_zone=(os.getenv("GCP_ZONE") or "").strip() or "us-central1-a",
+        batch_launcher_image=(os.getenv("BATCH_LAUNCHER_IMAGE") or "").strip(),
+        batch_msa_sa_email=(os.getenv("BATCH_MSA_SA_EMAIL") or "").strip(),
+        batch_instance_template_url=(os.getenv("BATCH_INSTANCE_TEMPLATE_URL") or "").strip(),
+        dws_max_wait_hours=int(os.getenv("DWS_MAX_WAIT_HOURS", "168")),
+        msa_machine_type=os.getenv("MSA_MACHINE_TYPE", "n4-standard-8"),
+        predict_machine_type=os.getenv("PREDICT_MACHINE_TYPE", "a2-highgpu-1g"),
+        predict_accelerator_type=os.getenv("PREDICT_ACCELERATOR_TYPE", "NVIDIA_TESLA_A100"),
+        predict_accelerator_count=int(os.getenv("PREDICT_ACCELERATOR_COUNT", "1")),
+        uniref90_path=os.getenv("UNIREF90_PATH", "uniref90/uniref90.fasta"),
+        mgnify_path=os.getenv("MGNIFY_PATH", "mgnify/mgy_clusters_2022_05.fa"),
+        pdb_seqres_path=os.getenv("PDB_SEQRES_PATH", "pdb_seqres/pdb_seqres.txt"),
+        uniprot_path=os.getenv("UNIPROT_PATH", "uniprot/uniprot.fasta"),
+    )
+
 
 # Process-wide lock for thread-safe pipeline compilation to prevent
 # concurrent compilations from racing on os.environ or sys.modules["config"]
@@ -151,9 +219,7 @@ def load_kfp_inference_pipeline(
         return factory(strategy=strategy)
 
 
-_PINNED_FALLBACK_PYTHON_IMAGE = (
-    "python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7"
-)
+_PINNED_FALLBACK_PYTHON_IMAGE = PINNED_FALLBACK_PYTHON_IMAGE
 _CONFIGURE_SEEDS_COMPONENTS: dict[tuple[str, bool], Any] = {}
 
 
@@ -169,37 +235,13 @@ def get_configure_seeds_component(
     ``allow_unpinned_fallback=True`` is passed explicitly.
     """
     with PIPELINE_COMPILE_LOCK:
-        raw_img = (
-            base_image if base_image is not None else os.getenv("BATCH_LAUNCHER_IMAGE", "")
-        ).strip()
-        if raw_img == "python:3.13-slim":
-            raise ValueError(
-                "Unpinned 'python:3.13-slim' image is not permitted; use a pre-baked Artifact "
-                "Registry batch-launcher image URI (or _PINNED_FALLBACK_PYTHON_IMAGE with "
-                "allow_unpinned_fallback=True for offline unit tests only)."
-            )
-        if not raw_img:
-            if not allow_unpinned_fallback:
-                raise ValueError(
-                    "BATCH_LAUNCHER_IMAGE must be set to a pre-baked Artifact Registry "
-                    "batch-launcher image URI (pass allow_unpinned_fallback=True "
-                    "only for local unit tests)."
-                )
-            img = _PINNED_FALLBACK_PYTHON_IMAGE
-            is_fallback = True
-        elif raw_img == _PINNED_FALLBACK_PYTHON_IMAGE:
-            if not allow_unpinned_fallback:
-                raise ValueError(
-                    "Fallback base image _PINNED_FALLBACK_PYTHON_IMAGE is not permitted when "
-                    "allow_unpinned_fallback=False; configure a pre-baked Artifact Registry "
-                    "batch-launcher image URI."
-                )
-            img = raw_img
-            is_fallback = True
-        else:
-            img = raw_img
-            is_fallback = False
-        install_kfp = is_fallback if install_kfp_package is None else bool(install_kfp_package)
+        raw_img = base_image if base_image is not None else os.getenv("BATCH_LAUNCHER_IMAGE", "")
+        img, install_kfp, _ = resolve_launcher_image(
+            raw_img,
+            install_kfp_package=install_kfp_package,
+            allow_unpinned_fallback=allow_unpinned_fallback,
+            context_label="configure_seeds",
+        )
         cache_key = (img, install_kfp)
         if cache_key in _CONFIGURE_SEEDS_COMPONENTS:
             return _CONFIGURE_SEEDS_COMPONENTS[cache_key]

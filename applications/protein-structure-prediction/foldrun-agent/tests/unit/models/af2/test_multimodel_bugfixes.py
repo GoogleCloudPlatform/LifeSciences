@@ -28,7 +28,7 @@ def _mock_env():
         "GCP_PROJECT_ID": "test-project",
         "GCP_REGION": "us-central1",
         "GCS_BUCKET_NAME": "test-bucket",
-        "FILESTORE_ID": "test-nfs",
+        "VPC_NETWORK": "projects/test-project/global/networks/foldrun-network",
         "ALPHAFOLD_COMPONENTS_IMAGE": "test-af2:latest",
         "OPENFOLD3_COMPONENTS_IMAGE": "test-of3:latest",
         "BOLTZ2_COMPONENTS_IMAGE": "test-boltz2:latest",

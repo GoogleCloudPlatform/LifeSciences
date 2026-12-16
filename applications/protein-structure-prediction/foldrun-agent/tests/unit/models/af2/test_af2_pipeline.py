@@ -80,11 +80,13 @@ class TestAF2PipelineSource:
         assert src.count(".set_retry(") >= 2
 
     def test_pipeline_peering_free_zero_nfs_mounts(self):
-        """AF2 KFP pipeline tasks are peering-free (zero nfs_mounts= and zero network=)."""
+        """AF2 KFP pipeline tasks are peering-free (zero nfs_mounts= and zero network=) and wire Hyperdisk ML."""
         src = _read_pipeline_source()
         assert "nfs_mounts=" not in src
         assert "network=" not in src
         assert "batch_data_pipeline" in src
+        assert "hyperdisk_device_name=" in src
+        assert "hyperdisk_mount_path=" in src
 
     def test_pipeline_accepts_model_preset(self):
         """Pipeline accepts model_preset parameter (monomer/multimer)."""

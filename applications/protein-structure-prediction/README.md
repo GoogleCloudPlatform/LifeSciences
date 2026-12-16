@@ -28,7 +28,7 @@
 - **A2A**: Native Agent-to-Agent protocol integration for agent interoperability
 - **AI**: Gemini 3.8 Flash (agent orchestration) & Gemini 4 Argon (multimodal structural expert analysis)
 - **Compute**: Agent Platform Pipelines (KFP v2), Vertex AI Dedicated Endpoints (`a3-highgpu-1g` H100 80GB), Cloud Run, Cloud Batch
-- **Storage**: GCS (artifacts, V4 signed bundles, AF3 630 GB MSA bundle), Filestore (NFS genetic databases)
+- **Storage**: GCS (artifacts, V4 signed bundles, canonical reference databases, model weights, AF3 630 GB MSA bundle), Zonal Hyperdisk ML (`READ_ONLY_MANY`, ~$304/mo, Zero Filestore / Zero PSA)
 - **Infrastructure**: Terraform, Cloud Build
 - **Language**: Python 3.13+
 
@@ -128,9 +128,9 @@ The script will:
 
 | Option | Time | Use when |
 |--------|------|----------|
-| 1. Download from internet | 2-4 hours | First-time setup, no existing backups |
-| 2. Restore from GCS bucket | ~15 min | Colleague shared their bucket, or re-hydrating after rebuild |
-| 3. Skip | 0 min | Deploy agent now, add databases later |
+| 1. Download from internet | 2-4 hours | First-time setup, no existing GCS copy (stages to GCS, then auto-hydrates Hyperdisk ML) |
+| 2. Restore from GCS bucket | ~10-15 min | Colleague shared their bucket, or rehydrating Zonal Hyperdisk ML from this project's bucket |
+| 3. Skip | 0 min | Deploy agent now, hydrate databases later (or set `ALLOW_DISKLESS_CORE_MODE=true`) |
 
 **Fast setup from a shared GCS bucket** (skip the interactive prompt):
 ```bash
@@ -216,10 +216,12 @@ Now run the deployment script regularly to build containers and deploy the appli
 ### Other deploy options
 ```bash
 ./deploy-all.sh YOUR_PROJECT_ID us-central1 --enable-af3  # Full deploy + AlphaFold 3 Model Garden Dedicated Endpoint
-./deploy-all.sh YOUR_PROJECT_ID --steps infra    # Only Terraform
-./deploy-all.sh YOUR_PROJECT_ID --steps build    # Only Cloud Build (all containers)
-./deploy-all.sh YOUR_PROJECT_ID --steps data     # Only database downloads
-DOWNLOAD_MODE=full ./deploy-all.sh YOUR_PROJECT_ID  # Full BFD database (~272GB)
+./deploy-all.sh YOUR_PROJECT_ID --steps infra             # Only Terraform (Zero Filestore / Zero PSA)
+./deploy-all.sh YOUR_PROJECT_ID --steps build             # Only Cloud Build (all containers)
+./deploy-all.sh YOUR_PROJECT_ID --steps data              # Download to GCS + auto-hydrate Zonal Hyperdisk ML
+./deploy-all.sh YOUR_PROJECT_ID --steps hydrate           # Hydrate Zonal Hyperdisk ML from existing GCS (~5-15 min)
+./deploy-all.sh YOUR_PROJECT_ID --steps convert,hydrate   # Build MMseqs2 indexes in GCS, wait, then hydrate
+DOWNLOAD_MODE=full ./deploy-all.sh YOUR_PROJECT_ID        # Full BFD database (~272GB compressed)
 
 # Deploy and register the agent with a Gemini Enterprise app
 ./deploy-all.sh YOUR_PROJECT_ID --gemini-enterprise-app-id YOUR_GEMINI_ENTERPRISE_APP_ID
@@ -267,9 +269,11 @@ Available `--build-target` values:
 | Target | What rebuilds |
 |--------|--------------|
 | `all` | Everything (default) |
+| `launcher` | batch-launcher container + agent |
 | `of3` | openfold3-components container + agent |
 | `af2` | alphafold-components container + agent |
 | `boltz2` | boltz2-components container + agent |
+| `esmfold2` | esmfold2-components container + agent |
 | `viewer` | foldrun-viewer Cloud Run service + agent |
 | `agent` | Agent Runtime only (no container rebuilds) |
 | `analysis` | foldrun-analysis-job Cloud Run Job only |
@@ -303,10 +307,11 @@ Expected output:
    🔗 Reasoning Engine: projects/YOUR_PROJECT_NUMBER/locations/us-central1/reasoningEngines/YOUR_ENGINE_ID
    🔗 A2A Endpoint:     https://us-central1-aiplatform.googleapis.com/reasoningEngines/v1/projects/YOUR_PROJECT_NUMBER/locations/us-central1/reasoningEngines/YOUR_ENGINE_ID/api/a2a/foldrun_app
    🔗 A2A Agent Card:   https://us-central1-aiplatform.googleapis.com/reasoningEngines/v1/projects/YOUR_PROJECT_NUMBER/locations/us-central1/reasoningEngines/YOUR_ENGINE_ID/api/a2a/foldrun_app/.well-known/agent-card.json
-✅ [Data] Databases present (12 folders)
+✅ [Data] Databases present (14 folders)
    ✅ AF2 core databases (uniref90 etc.)
    ✅ OF3 weights + CCD
-   ⚠️  Boltz-2 databases not downloaded (optional)
+   ✅ Boltz-2 cache (weights + mols)
+✅ [Hyperdisk ML] Active READ_ONLY_MANY disk 'psp-ref-db-YYYYMMDD-HHMMSS' in us-central1-a (2000 GiB, 1200 MiB/s, status=READY)
 ```
 
 ### Step 4: Use the Agent (Console, Gemini CLI, `a2a-cli`, and Antigravity `agy`)
@@ -480,12 +485,13 @@ Then invoke directly:
 gemini -a foldrun "Predict the structure of ubiquitin with AlphaFold 3"
 ```
 
-### Step 5: Wait for Databases
+### Step 5: Wait for Databases & Hyperdisk ML Hydration
 
-Database downloads run as Cloud Batch jobs in the background. Structure predictions will fail until the required databases are available on NFS.
+`--steps data` stages genomic databases onto `gs://{project}-foldrun-gdbs/` via parallel Cloud Batch jobs, waits for them to finish, and automatically hydrates and promotes a sealed Zonal Hyperdisk ML (`READ_ONLY_MANY`) volume in `GCP_ZONE` (default `<region>-a`).
 
-- **From GCS restore**: ~15 minutes
-- **From internet**: 2-4 hours
+- **From GCS restore + hydrate**: ~10–15 minutes
+- **Standalone `--steps hydrate` (same-project GCS)**: ~5–10 minutes
+- **From internet + hydrate**: 2–4 hours
 
 Monitor progress:
 ```bash
@@ -498,14 +504,14 @@ Or check the [Cloud Batch console](https://console.cloud.google.com/batch/jobs).
 
 | Resource | Name | Purpose |
 |----------|------|---------|
-| VPC + Subnet | `foldrun-network` | Private network for Filestore + pipelines |
-| Filestore | `foldrun-nfs` | NFS for genetic databases (2.5TB Basic SSD default; `ZONAL` / `REGIONAL` opt-in) |
-| GCS Bucket | `{project}-foldrun-data` | Pipeline outputs, AF3 results, analysis bundles |
-| GCS Bucket | `{project}-foldrun-gdbs` | Genomic database backups + AF3 630 GB MSA bundle |
-| Artifact Registry | `foldrun-repo` | Container images |
+| VPC + Subnet + Cloud NAT | `foldrun-network` | Private network for Cloud Batch + Cloud Run (**Zero PSA peering**) |
+| Zonal Hyperdisk ML *(managed via `--steps hydrate`)* | `psp-ref-db-<YYYYMMDD-HHMMSS>` | Versioned `READ_ONLY_MANY` reference database disk in `GCP_ZONE` (`2,000 GiB`, `1,200 MiB/s`, `~$304/mo`) |
+| GCS Bucket | `{project}-foldrun-data` | Pipeline outputs, AF3 results, cross-model GCS MSA/feature caches, analysis bundles |
+| GCS Bucket | `{project}-foldrun-gdbs` | Canonical genetic databases, GPU model weights, Boltz-2 `mols.tar`, AF3 630 GB MSA bundle |
+| Artifact Registry | `foldrun-repo` | Container images (`batch-launcher`, model components, viewer, analysis) |
 | Vertex AI Endpoint | `alphafold3-endpoint` | Managed AlphaFold 3 endpoint (`a3-highgpu-1g` H100 80GB, scales to `$0.00/hr` when idle) |
-| Cloud Run Service | `foldrun-viewer` | 3D structure viewer (AF2 + AF3 + OF3 + Boltz-2) |
-| Cloud Run Job | `foldrun-analysis-job` | Parallel prediction analysis (AF2 + OF3 + Boltz-2) |
+| Cloud Run Service | `foldrun-viewer` | 3D structure viewer (AF2 + AF3 + OF3 + Boltz-2 + ESMFold 2) |
+| Cloud Run Job | `foldrun-analysis-job` | Parallel prediction analysis (AF2 + OF3 + Boltz-2 + ESMFold 2) |
 | Service Account | `foldrun-agent-sa` | Agent's GCP identity |
 | Agent Runtime | `Protein Structure Prediction Agent` | Deployed Gemini agent (via Cloud Build; engine `displayName` `FoldRun_Agent`) |
 
@@ -528,8 +534,8 @@ uv run adk web foldrun_app
 
 | Component | Estimated Cost |
 |-----------|---------------|
-| Filestore (2.5TB Basic SSD) | ~$770/mo |
-| GCS (~1TB database backups + AF3 630 GB MSA tar.gz) | ~$25/mo |
+| Zonal Hyperdisk ML (`2,000 GiB`, `1,200 MiB/s`) | ~$304/mo |
+| GCS (~1TB canonical databases + AF3 630 GB MSA tar.gz) | ~$25/mo |
 | Artifact Registry (~16GB) | ~$2/mo |
 | Agent Runtime (idle) | ~$0 (pay per query) |
 | Cloud Run (viewer, idle) | ~$0 (scale to zero) |
@@ -541,51 +547,36 @@ uv run adk web foldrun_app
 | Boltz-2 prediction (per job, A100) | ~$13 per job (MSA + 5 seeds predict) |
 | Gemini 4 Argon API (per expert analysis) | ~$0.01-0.05 per analysis |
 
-The dominant fixed cost is Filestore (~$770/mo). Default databases (`af2`, `of3`, `boltz`) plus in-place decompression scratch and runtime MSA caches fit comfortably within the 2.5 TB provisioned, leaving room for full BFD (~272 GB) and GPU MMseqs2 index databases (~460 GB). `BASIC_SSD` avoids write/read throughput throttling during concurrent database downloads and CPU MSA scans. Prices in this section are `us-central1` list prices from the [Filestore pricing page](https://cloud.google.com/filestore/pricing). AlphaFold 3 mounts its 630 GB MSA bundle directly onto the H100 VM's 3 TB local NVMe SSD at endpoint startup and automatically undeploys back to `$0.00/hr` after 20 minutes of inactivity. Terraform ignores Filestore capacity changes after provisioning, so you can resize via Console or gcloud without drift. To stop fixed storage costs completely, delete the Filestore instance when not in use and restore databases from the GCS backup bucket when needed.
+The primary fixed storage cost is **Zonal Hyperdisk ML (`~$304/mo`)**, `us-central1` list price (`$0.08/GiB-mo × 2,000 GiB = $160/mo` capacity + `$0.12/(MiB/s)-mo × 1,200 MiB/s = $144/mo` provisioned throughput) — ~60% lower than legacy Filestore `BASIC_SSD` (~$768/mo) with **Zero PSA** peering overhead. AlphaFold 3 mounts its 630 GB MSA bundle directly onto the H100 VM's 3 TB local NVMe SSD at endpoint startup and automatically undeploys back to `$0.00/hr` after 20 minutes of inactivity.
 
-### Filestore Tier
+### Reference Database Storage (Zonal Hyperdisk ML)
 
-The agent provisions a **`BASIC_SSD`** Filestore instance (`2,560 GiB`) by default (`filestore_tier = "BASIC_SSD"`, `filestore_capacity_gb = 2560`), and supports opting into **`ZONAL`** or **`REGIONAL`** tiers (plus optional custom performance via `filestore_max_iops`) through environment variables or Terraform variables.
+MSA and template reference databases are stored canonically in `gs://{project}-foldrun-gdbs/` and hydrated onto versioned **Zonal Hyperdisk ML (`READ_ONLY_MANY`)** disks (`psp-ref-db-<YYYYMMDD-HHMMSS>`) in `GCP_ZONE` (default `<region>-a`), managed outside Terraform via blue/green hydration:
 
-| Tier | Capacity | Location | Read / Write IOPS | Read / Write throughput | Est. monthly (`us-central1`) |
-|------|----------|----------|-------------------|-------------------------|------------------------------|
-| **`BASIC_SSD` (default)** | **2.5 TiB min (`2,560 GiB`)** | **Single zone** | **~60,000 / ~25,000** | **~1,200 / ~350 MiB/s** | **~$768** |
-| `ZONAL` (opt-in, capacity-based) | 1.5 TiB (`1,536 GiB`) | Single zone | ~13,800 / ~3,900 | ~390 / ~132 MiB/s | ~$384 |
-| `ZONAL` (opt-in, fits MMseqs2 + full BFD) | 2.0 TiB (`2,048 GiB`) | Single zone | ~18,400 / ~5,200 | ~520 / ~176 MiB/s | ~$512 |
-| `REGIONAL` (opt-in, multi-zone HA) | 1.5 TiB (`1,536 GiB`) | Region (replicated across zones) | ~18,000 / ~6,000 | ~180 / ~150 MiB/s | ~$691 |
-| `REGIONAL` (opt-in, fits MMseqs2 + full BFD) | 2.0 TiB (`2,048 GiB`) | Region (replicated across zones) | ~24,000 / ~8,000 | ~240 / ~200 MiB/s | ~$922 |
-| `REGIONAL` + `filestore_max_iops = 4000` | 1.0 TiB (`1,024 GiB`) | Region | 4,000 / 1,200 | ~94 / **~32 MiB/s** | ~$363 |
+| Configuration | Capacity | Provisioned Throughput | Est. Monthly (`us-central1`) | Best For |
+|---|---|---|---|---|
+| **Default (`2,000 GiB`, `1,200 MiB/s`)** | `2,000 GiB` | `1,200 MiB/s` | **~$304/mo** | Full AF2 + OF3 + Boltz-2 + ESMFold 2 + optional MMseqs2 indexes (~735 MiB/s across concurrent VMs) |
+| Auto-sized (`HYPERDISK_ML_SIZE_GB=auto`) | GCS prefix bytes + 20% headroom (≥500 GiB) | `1,200 MiB/s` (or custom) | Varies (e.g., `1,000 GiB / 600 MiB/s` ≈ ~$152/mo) | Right-sized reduced DB sets |
+| Diskless Core Mode (`ALLOW_DISKLESS_CORE_MODE=true`) | None (`0 GiB`) | None | **$0/mo** | Weights-only / single-sequence (`DOWNLOAD_MODE=core`) or pre-cached GCS MSA workloads |
 
-Choosing a tier and capacity:
+#### Blue/Green Refresh & Pruning
 
-- **`BASIC_SSD` (`2,560 GiB`, default)** gives the highest single-zone read/write bandwidth (`1,200 / 350 MiB/s`) for concurrent Cloud Batch database download/decompression jobs (`--steps data`) and uncached CPU MSA scans (`jackhmmer` / `hhblits` / `nhmmer`), with enough headroom for both `DOWNLOAD_MODE=full` (+272 GB) and GPU MMseqs2 indexes (+460 GB).
-- **`ZONAL` (`1,536` or `2,048 GiB`)** is the lowest-cost SSD scale-out option (`$0.25/GiB-mo` for 1–9.75 TiB, resizable up or down in 256 GiB steps) when `gs://{project}-foldrun-gdbs` already serves as your regional backup and synchronous multi-zone NFS replication is unnecessary.
-- **`REGIONAL` (`1,536` or `2,048 GiB`)** replicates data synchronously across zones in `var.region` and resizes up or down in 1 GiB steps (`$0.45/GiB-mo`), at lower throughput per TiB (`120 MiB/s` read / `100 MiB/s` write per TiB; scale-out tiers also require 4+ client VMs to reach aggregate bandwidth).
-
-> [!WARNING]
-> **Capacity & write-throughput sizing.** Avoid `1,024 GiB` (`1 TiB`) when downloading the full model set (`af2,of3,boltz`), running `DOWNLOAD_MODE=full` (+272 GB), or building GPU MMseqs2 indexes (`--steps convert` writes `uniref90_mmseqs`, `mgnify_mmseqs`, and `small_bfd_mmseqs` — **~460 GB** alongside the FASTA files, bringing total NFS usage to **~1.4+ TB**, which requires **at least `2,048 GiB`**). Also note that custom performance (`filestore_max_iops > 0`) weights writes at 3.33x IOPS: at `4,000` IOPS, write throughput drops to `~32 MiB/s`, heavily throttling concurrent `--steps data` setup.
-
-Custom performance (`filestore_max_iops > 0`, supported on `ZONAL` and `REGIONAL`) is billed separately: `ZONAL` is ~$20/instance-mo + $0.12/GiB-mo + ~$0.0145/IOPS-mo, and `REGIONAL` is ~$40/instance-mo + $0.21/GiB-mo + ~$0.027/IOPS-mo (`us-central1` list prices; 4,000–17,000 IOPS per TiB in multiples of 100 for `< 10 TiB`, minimum 2,000 IOPS).
-
-#### Switching Filestore tiers (e.g., opting into `ZONAL` or `REGIONAL`)
-
-Changing `filestore_tier` **replaces** the Filestore instance: Terraform deletes the existing share (including all databases and `*_cache/` directories) and creates a new empty share. Because databases are backed up to `gs://{project}-foldrun-gdbs` during download, switching tiers is a restore:
+Because GCP's `READ_WRITE_SINGLE` → `READ_ONLY_MANY` transition is irreversible, database updates create a fresh versioned disk, verify `ext4` cleanly (`e2fsck -fy`), seal it `READ_ONLY_MANY`, promote `psp-state=active`, demote the previous disk to `retired`, and automatically delete unattached retired disks:
 
 ```bash
-# 1. Confirm the GCS backup has every database you need (the NFS copy is about to be deleted)
-gcloud storage ls gs://YOUR_PROJECT_ID-foldrun-gdbs/
+# 1. Hydrate a new Zonal Hyperdisk ML disk from gs://{project}-foldrun-gdbs/ (~5-15 min)
+./deploy-all.sh YOUR_PROJECT_ID us-central1 --steps hydrate
 
-# 2. Replace the Filestore with your chosen tier and capacity (e.g. 2 TiB ZONAL).
-#    deploy-all.sh detects that the plan deletes the instance and asks you to type REPLACE
-#    (or set ALLOW_FILESTORE_REPLACE=true in non-interactive CI).
-FILESTORE_TIER=ZONAL FILESTORE_CAPACITY_GB=2048 \
-  ./deploy-all.sh YOUR_PROJECT_ID us-central1 --steps infra
+# 2. Optional: auto-size capacity from GCS prefixes (+20% headroom)
+HYPERDISK_ML_SIZE_GB=auto ./deploy-all.sh YOUR_PROJECT_ID us-central1 --steps hydrate
 
-# 3. Restore the databases from GCS onto the new share (option 2: "Restore from a GCS bucket")
-./deploy-all.sh YOUR_PROJECT_ID us-central1 --steps data
+# 3. Optional: keep previous active disk for staged rollback, or prune retired/failed disks later
+cd foldrun-agent
+uv run python scripts/setup_data.py --hydrate --keep-old-disks
+uv run python scripts/setup_data.py --prune-old-disks
 ```
 
-Cached MSAs and features (`af2_features_cache/`, `shared_msas_cache/`, `of3_msas_cache/`) are not backed up to GCS and are rebuilt on demand. Protein MSAs in `shared_msas_cache/protein_<sha256>/` are shared across all four KFP models — AlphaFold2, OpenFold 3, Boltz-2, and ESMFold2 (legacy `boltz2_msas_cache/`, `esmfold2_msas_cache/`, and old `of3_msas_cache/protein_*` directories on existing Filestore instances can be safely deleted to reclaim space). Pipelines and Batch jobs discover the instance automatically in either location (`FILESTORE_LOCATION` if set, otherwise `GCP_REGION` then `GCP_ZONE`). If you pinned `FILESTORE_IP` / `FILESTORE_NETWORK` in `foldrun-agent/.env`, update or remove them after replacement.
+Cross-model MSA and feature caches (`caches/shared_msas_cache/`, `caches/of3_msas_cache/`, `caches/af2_features_cache/`) live in `gs://{project}-foldrun-data/` and persist transparently across Hyperdisk ML rebuilds. To stop fixed disk charges when idle, delete the active disk and rehydrate from GCS in ~5–15 minutes with `--steps hydrate`. For Phase 1 → Phase 2 upgrade instructions (including the one-time Agent Runtime env-var scrub and Terraform Filestore/PSA teardown), see [`docs/cloud-batch-execution-design.md`](docs/cloud-batch-execution-design.md) and [`DEPLOYMENT_GUIDE.md`](DEPLOYMENT_GUIDE.md).
 
 ## Project Structure
 
@@ -595,14 +586,16 @@ protein-structure-prediction/
 │   ├── foldrun_app/
 │   │   ├── agent.py            # Agent definition (Gemini + SkillToolset)
 │   │   ├── core/               # Shared infrastructure (model-agnostic)
-│   │   │   ├── base_tool.py    # BaseTool (GCS, Agent Platform, NFS)
-│   │   │   ├── config.py       # GCP project, NFS, GCS config
-│   │   │   ├── dispatch.py     # Polymorphic job_id dispatch across all 4 models
-│   │   │   ├── download_utils.py # V4 Signed URL artifact & ZIP bundle generator
-│   │   │   ├── hardware.py     # GPU quota & GCE reservation auto-detection + fallback
-│   │   │   ├── kfp_tools.py    # Shared KFP base tool classes (AF2, OF3, Boltz-2)
+│   │   │   ├── base_tool.py    # BaseTool (GCS, Gemini Platform)
 │   │   │   ├── batch.py        # Cloud Batch job submission
-│   │   │   ├── download.py     # YAML-driven database downloader
+│   │   │   ├── batch_templates.py # Shielded VM GCE InstanceTemplate builder
+│   │   │   ├── config.py       # CoreConfig (GCP project, VPC, Hyperdisk ML, GCS)
+│   │   │   ├── dispatch.py     # Polymorphic job_id dispatch across models
+│   │   │   ├── download.py     # YAML-driven GCS database downloader & MMseqs2 converter
+│   │   │   ├── download_utils.py # V4 Signed URL artifact & ZIP bundle generator
+│   │   │   ├── hardware.py     # GPU quota, GCE reservations & Hyperdisk-compatible CPU ladders
+│   │   │   ├── hyperdisk.py    # Zonal Hyperdisk ML discovery, blue/green hydration & pruning
+│   │   │   ├── kfp_tools.py    # Shared KFP base tool classes (AF2, OF3, Boltz-2, ESMFold 2)
 │   │   │   ├── model_registry.py # Typed ModelDescriptor plugin registry
 │   │   │   └── tools/          # 11 cross-model platform tools (status, list, details, delete, quota, GCS cleanup, AlphaFold DB)
 │   │   ├── models/
@@ -675,7 +668,7 @@ but don't meet enterprise requirements for drug discovery pipelines:
 |---|---|---|
 | **Data sovereignty** | Sequences sent to external servers | Everything stays in your GCP project — VPC, no egress |
 | **Small-molecule SMILES & custom ligands** | AlphaFold Server restricts arbitrary SMILES | Full support for custom SMILES inhibitors, CCD cofactors, ions, dsDNA & RNA in AF3, OF3, and Boltz-2 |
-| **MSA computation** | ColabFold MMseqs2 server (external) | Local Jackhmmer/nhmmer on NVMe SSD (AF3 630 GB) or Filestore NFS |
+| **MSA computation** | ColabFold MMseqs2 server (external) | Local Jackhmmer/nhmmer on NVMe SSD (AF3 630 GB) or Zonal Hyperdisk ML (Cloud Batch, Zero PSA) |
 | **Audit trail** | None | Full Agent Platform pipeline lineage, Cloud Logging |
 | **IP protection** | No control over sequence retention | Your GCS bucket, your retention policies |
 | **Regulatory** | Not GxP-compatible | Runs in your compliant GCP org with IAM controls |
@@ -701,50 +694,65 @@ downloaded once. Installing OF3 after AF2 only downloads the OF3-specific data.
 ```bash
 cd foldrun-agent
 
-# Check what's downloaded vs missing (per model)
+# Check what's in GCS + active/retired Zonal Hyperdisk ML volumes
 uv run python scripts/setup_data.py --status
 
 # Preview what would be downloaded for OF3
 uv run python scripts/setup_data.py --models of3 --dry-run
 
-# Download OF3 data (skips shared DBs already present from AF2)
+# Download OF3 data to GCS + auto-hydrate Zonal Hyperdisk ML
 uv run python scripts/setup_data.py --models of3
 
-# Download Boltz-2 data (weights + CCD mols, plus shared protein MSA databases)
+# Download Boltz-2 data (weights/CCD to GCS + shared protein MSA databases)
 uv run python scripts/setup_data.py --models boltz
 
-# Download AF2 reduced set
+# Download AF2 reduced set + auto-hydrate Hyperdisk ML
 uv run python scripts/setup_data.py --models af2 --mode reduced
 
-# Download everything for all models
+# Download everything for all models (use --no-hydrate to defer Hyperdisk ML creation)
 uv run python scripts/setup_data.py --models af2,of3,boltz
 
-# Re-download a specific database
+# Hydrate a fresh versioned Zonal Hyperdisk ML volume from GCS (~5-15 min)
+uv run python scripts/setup_data.py --hydrate
+uv run python scripts/setup_data.py --hydrate --size-gb auto --keep-old-disks
+
+# Prune any unattached retired or failed Hyperdisk ML volumes
+uv run python scripts/setup_data.py --prune-old-disks
+
+# Re-download a specific database + refresh full Hyperdisk ML volume
 uv run python scripts/setup_data.py --db uniref90 --force
 
 # List all available databases
 uv run python scripts/setup_data.py --list
 ```
 
-### Database layout on NFS
+### Database layout (GCS & Zonal Hyperdisk ML)
+
+Canonical databases and weights live in `gs://{project}-foldrun-gdbs/`. Only MSA/template reference databases (`hydrate_to_hyperdisk: true`) are hydrated onto Zonal Hyperdisk ML (`READ_ONLY_MANY`, mounted `:ro` at `/mnt/disks/ref-db` on host / `/mnt/ref-db` in worker containers); GPU weights stay GCS-only and cross-model caches live in `gs://{project}-foldrun-data/caches/`:
 
 ```
-/mnt/nfs/foldrun/
-  uniref90/              # Shared (AF2, OF3, Boltz-2, ESMFold2)
-  mgnify/                # Shared (AF2, OF3, Boltz-2, ESMFold2)
+/mnt/disks/ref-db/       # Hydrated Zonal Hyperdisk ML (READ_ONLY_MANY, mounted /mnt/ref-db:ro)
+  uniref90/              # Shared (AF2, OF3, Boltz-2, ESMFold 2)
+  mgnify/                # Shared (AF2, OF3, Boltz-2, ESMFold 2)
   pdb_seqres/            # Shared (AF2, OF3) — also used for OF3 template search
   uniprot/               # Shared (AF2, OF3)
   pdb_mmcif/             # Shared (AF2, OF3) — CIF structures for OF3 template featurization
-  alphafold2/params/     # AF2 only
   small_bfd/             # AF2 only
   pdb70/                 # AF2 only
-  of3/params/            # OF3 only (~2GB OpenBind v0 weights: of3-ob-2025-06-30-174k.pt)
-  of3/ccd/               # OF3 only (~500MB Chemical Component Dictionary)
-  shared_msas_cache/     # Shared protein MSA + template cache across AF2, OF3, Boltz-2, ESMFold2 (auto-created)
-  of3_msas_cache/        # OF3 runtime — RNA MSA and core-mode fallback cache (auto-created)
   rfam/                  # OF3 only (RNA MSA via nhmmer)
   rnacentral/            # OF3 only (RNA MSA via nhmmer)
-  boltz2/cache/          # Boltz-2 only — boltz2_conf.ckpt, boltz2_aff.ckpt, mols/ (CCD)
+
+gs://{project}-foldrun-gdbs/   # Canonical store (all DBs above + GCS-only GPU weights/CCD)
+  alphafold2/params/     # AF2 weights (GCS-only, staged on GPU Predict)
+  of3/params/            # OF3 OpenBind v0 weights: of3-ob-2025-06-30-174k.pt (GCS-only)
+  of3/ccd/               # OF3 Chemical Component Dictionary (GCS-only)
+  boltz2/cache/          # Boltz-2 weights + mols.tar (GCS-only)
+  esmfold2/              # ESMFold 2 / Fast safetensors + ccd.pkl (GCS-only)
+
+gs://{project}-foldrun-data/caches/   # Cross-model runtime caches (auto-created)
+  shared_msas_cache/     # Shared protein MSA + template cache across AF2, OF3, Boltz-2, ESMFold 2
+  of3_msas_cache/        # OF3 RNA MSA cache
+  af2_features_cache/    # AF2 full feature pickle cache
 ```
 
 Monitor download progress in the [Cloud Batch console](https://console.cloud.google.com/batch/jobs).

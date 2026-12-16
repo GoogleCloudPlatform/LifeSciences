@@ -43,7 +43,7 @@ class OF3SubmitPredictionTool(OF3Tool):
                 'gpu_type': 'auto', 'A100', 'A100_80GB', or 'RTX_PRO_6000',
                 'enable_flex_start': Enable DWS FLEX_START (default: true),
                 'use_templates': Use PDB template structures (default: true).
-                    Requires pdb_seqres and pdb_mmcif on NFS. Adds ~10-20 min
+                    Requires pdb_seqres and pdb_mmcif hydrated onto Hyperdisk ML. Adds ~10-20 min
                     to the MSA step but improves prediction quality for proteins
                     with known structural homologs.,
                 'use_cueq_triangle_kernels': Enable NVIDIA cuEquivariance
@@ -176,7 +176,7 @@ class OF3SubmitPredictionTool(OF3Tool):
             gcs_query_path = f"gs://{self.config.bucket_name}/of3_queries/{job_name}.json"
             self._upload_to_gcs(temp_json.name, gcs_query_path)
 
-            filestore_ip, filestore_network = self._ensure_filestore_config()
+            vpc_network, hyperdisk_disk_name = self._ensure_storage_config()
 
             # Setup hardware configuration
             hardware_config = self._get_hardware_config(
@@ -242,8 +242,8 @@ class OF3SubmitPredictionTool(OF3Tool):
                 pipeline_loader=lambda: load_vertex_pipeline(enable_flex_start=enable_flex_start),
                 package_path=pipeline_path,
                 hardware_config=hardware_config,
-                filestore_ip=filestore_ip,
-                filestore_network=filestore_network,
+                vpc_network=vpc_network,
+                hyperdisk_disk_name=hyperdisk_disk_name,
                 job_kwargs=job_kwargs,
                 service_account=self.config.pipelines_sa_email,
                 extra_temp_paths=[temp_json.name],

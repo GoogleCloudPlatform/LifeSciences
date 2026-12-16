@@ -412,7 +412,6 @@ dependencies = [
     { name = "google-cloud-artifact-registry" },
     { name = "google-cloud-batch" },
     { name = "google-cloud-compute" },
-    { name = "google-cloud-filestore" },
     { name = "google-cloud-logging" },
     { name = "google-cloud-pipeline-components" },
     { name = "google-cloud-resource-manager" },
@@ -461,7 +460,6 @@ requires-dist = [
     { name = "google-cloud-artifact-registry", specifier = ">=1.11.0" },
     { name = "google-cloud-batch", specifier = ">=0.22.5" },
     { name = "google-cloud-compute", specifier = ">=1.19.0" },
-    { name = "google-cloud-filestore", specifier = ">=1.8.0" },
     { name = "google-cloud-logging", specifier = ">=3.12.0,<4.0.0" },
     { name = "google-cloud-pipeline-components", specifier = ">=2.20.0" },
     { name = "google-cloud-resource-manager", specifier = ">=1.12.0" },
@@ -900,22 +898,6 @@ wheels = [
 ]
 
 [[package]]
-name = "google-cloud-common"
-version = "1.10.0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "google-api-core", extra = ["grpc"] },
-    { name = "google-auth" },
-    { name = "grpcio" },
-    { name = "proto-plus" },
-    { name = "protobuf" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/a2/97/121d9ba3026cd5f7ffe1a90712d6d151f11c4c6bb51f0f441df81b2f890d/google_cloud_common-1.10.0.tar.gz", hash = "sha256:9363f8bc5ef828f879aca12e412fcd1a595146e79de91a4e27b92829104921ce", size = 14979, upload-time = "2026-06-03T15:13:17.709Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/8f/d8/bc8965c02b2ccb46dc0905388f401a7853cb6dc25fcd7ad1a85822e29afe/google_cloud_common-1.10.0-py3-none-any.whl", hash = "sha256:63397c90f2761d0213781e5299ef394333f7d6d3027cda3e0ba41c1d49cae675", size = 14018, upload-time = "2026-06-03T15:12:36.089Z" },
-]
-
-[[package]]
 name = "google-cloud-compute"
 version = "1.51.0"
 source = { registry = "https://pypi.org/simple" }
@@ -990,23 +972,6 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/f6/95/9460d80b813834796ca747f27bc017409e7ec424af4c2e362b61118f93e5/google_cloud_eventarc_publishing-0.10.1.tar.gz", hash = "sha256:dad93d1c203b85ab1eec9a66b5353ae4031e0f80940d25d77680f4eb4c66611d", size = 53448, upload-time = "2026-06-22T23:21:13.572Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/ca/50/41702a07dce11731ebfe0c4cf031470a20449ac417646d6c26211987ec4a/google_cloud_eventarc_publishing-0.10.1-py3-none-any.whl", hash = "sha256:6ac3ddb148da8e93ba06492794af6c9f4c99b357a3a14edbb48ca3e1464dca1e", size = 56787, upload-time = "2026-06-22T23:18:53.208Z" },
-]
-
-[[package]]
-name = "google-cloud-filestore"
-version = "1.17.1"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "google-api-core", extra = ["grpc"] },
-    { name = "google-auth" },
-    { name = "google-cloud-common" },
-    { name = "grpcio" },
-    { name = "proto-plus" },
-    { name = "protobuf" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/e5/9b/9d6ddc9cf2dacbbc14af269f1ff2abf6e1aa13236df88942502933323b68/google_cloud_filestore-1.17.1.tar.gz", hash = "sha256:c210a5f975594a7ee74db1f2688eb361167bf66cc399c3cd9308f4c75a3887da", size = 118054, upload-time = "2026-08-06T06:24:22.559Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/82/5b/478b94b2eb496bc55ef77a83110b361f7653452a96fc275fa31c8f7b26c6/google_cloud_filestore-1.17.1-py3-none-any.whl", hash = "sha256:4758b9d1ebb590d2ccb7afcfc71fe8bd85f9ed6a28e8528bd218b891c857c4ec", size = 88701, upload-time = "2026-08-06T06:23:14.04Z" },
 ]
 
 [[package]]

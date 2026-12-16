@@ -56,8 +56,7 @@ class AF2Tool(KFPModelTool):
     def _setup_compile_env(
         self,
         hardware_config: dict[str, Any],
-        filestore_ip: str | None = None,
-        filestore_network: str | None = None,
+        hyperdisk_disk_name: str | None = None,
     ) -> _CompileEnvContext:
         """Set up environment variables for AF2 pipeline compilation.
 
@@ -67,8 +66,7 @@ class AF2Tool(KFPModelTool):
         """
         env_vars = self._build_base_compile_env(
             hardware_config,
-            filestore_ip=filestore_ip,
-            filestore_network=filestore_network,
+            hyperdisk_disk_name=hyperdisk_disk_name,
             default_machine="g2-standard-12",
             default_accel="NVIDIA_L4",
         )

@@ -43,20 +43,29 @@ HYPERDISK_ONLY_MACHINE_FAMILIES: frozenset[str] = frozenset(
     }
 )
 
-# Generation-compensated fallback ladder for Vertex AI KFP CPU MSA / Data Pipeline tasks:
-# Gen 4/3 shapes are right-sized to 8 vCPUs (matching jackhmmer/hhblits --cpu 8 and
-# saturating Filestore's 9.6 Gbps read cap), while stepping down to Gen 2/1 scales
-# back up to the full 16-vCPU legacy baseline (60-64 GiB RAM page cache + 16-32 Gbps).
-# Note: c3d-* and c2d-* are omitted here because Vertex AI CustomJob rejects them.
+# Compute Engine machine families that support attaching Zonal Hyperdisk ML.
+HYPERDISK_ML_SUPPORTED_FAMILIES: frozenset[str] = frozenset(
+    {"n4", "n4a", "n4d", "c4", "c4a", "c4d", "c3", "c3d", "g2", "g4", "a2", "a3", "a4"}
+)
+
+
+def is_hyperdisk_ml_supported_machine(machine_type: str) -> bool:
+    """Return True if ``machine_type``'s GCE family supports attaching Hyperdisk ML."""
+    family = (machine_type or "").strip().lower().split("-", 1)[0]
+    return family in HYPERDISK_ML_SUPPORTED_FAMILIES
+
+
+# Generation-compensated fallback ladder for Cloud Batch CPU MSA / Data Pipeline tasks:
+# Restricted strictly to Hyperdisk-ML-compatible Gen 3/4 machine families (legacy Gen 1/2
+# families such as c2, n2d, and n1 cannot attach Hyperdisk ML). Shapes are right-sized to
+# 8 vCPUs to match jackhmmer/hhblits --cpu 8 and pair with high-throughput Zonal Hyperdisk ML.
 MSA_CPU_FALLBACK_LADDER: tuple[str, ...] = (
     "n4-standard-8",
     "n4d-standard-8",
     "c4-standard-8",
     "c4d-standard-8",
     "c3-standard-8",
-    "c2-standard-16",
-    "n2d-standard-16",
-    "n1-standard-16",
+    "c3d-standard-8",
 )
 
 # GCE Region.quotas (compute_v1.RegionsClient().get) only reports legacy non-dimensional
@@ -526,12 +535,11 @@ def resolve_cpu_machine_type(
 ) -> str:
     """Resolve a CPU machine type across ``candidates`` using regional ``cpu_quotas``.
 
-    Each candidate is evaluated against its own vCPU count (e.g. 8 vCPUs for
-    Gen 4/3 ``n4-standard-8`` / ``n4d-standard-8`` / ``c4-standard-8`` /
-    ``c4d-standard-8`` / ``c3-standard-8`` vs. 16 vCPUs for Gen 2/1
-    ``c2-standard-16`` / ``n2d-standard-16`` / ``n1-standard-16``). Returns
-    ``preferred`` when ``cpu_quotas`` is None/empty or when ``preferred`` has
-    sufficient quota.
+    Each candidate is evaluated against its own vCPU count (e.g. 8 vCPUs across
+    the Hyperdisk-ML-compatible Gen 4/3 shapes ``n4-standard-8``, ``n4d-standard-8``,
+    ``c4-standard-8``, ``c4d-standard-8``, ``c3-standard-8``, and ``c3d-standard-8``).
+    Returns ``preferred`` when ``cpu_quotas`` is None/empty or when ``preferred``
+    has sufficient quota.
     """
     if not cpu_quotas:
         return preferred

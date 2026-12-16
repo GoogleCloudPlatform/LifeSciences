@@ -286,7 +286,6 @@ _VALID_PIPELINE_JOB_ID_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
 # GCP service IDs (Cloud Billing Catalog)
 # ---------------------------------------------------------------------------
 COMPUTE_ENGINE_SERVICE = "services/6F81-5844-456A"
-FILESTORE_SERVICE = "services/D97E-AB26-5D95"
 CLOUD_STORAGE_SERVICE = "services/95FF-2EF5-5EA1"
 
 # ---------------------------------------------------------------------------
@@ -358,24 +357,10 @@ DEFAULT_PRICES = {
     "nvidia_a100_80gb_spot": 1.964000,
     "nvidia_rtx_pro_6000_spot": 1.015600,
     "nvidia_h100_spot": 3.273900,
-    # --- Storage (per GiB-month, us-central1 list prices) ---
-    # Filestore Basic SSD (default tier, 2.5 TiB minimum)
-    "filestore_basic_ssd_gib_mo": 0.300000,
-    # Filestore Basic HDD (1 TiB minimum)
-    "filestore_basic_hdd_gib_mo": 0.160000,
-    # Filestore Zonal (capacity-based performance: 1-9.75 TiB vs 10-100 TiB)
-    "filestore_zonal_gib_mo": 0.250000,
-    "filestore_zonal_high_scale_gib_mo": 0.225000,
-    # Filestore Zonal custom performance ($20/instance-mo + $0.12/GiB-mo + $0.0145/IOPS-mo)
-    "filestore_zonal_custom_instance_mo": 20.000000,
-    "filestore_zonal_custom_gib_mo": 0.120000,
-    "filestore_zonal_custom_iops_mo": 0.014500,
-    # Filestore Regional / Enterprise (capacity-based performance)
-    "filestore_regional_gib_mo": 0.450000,
-    # Filestore Regional custom performance ($40/instance-mo + $0.21/GiB-mo + $0.027/IOPS-mo)
-    "filestore_regional_custom_instance_mo": 40.000000,
-    "filestore_regional_custom_gib_mo": 0.210000,
-    "filestore_regional_custom_iops_mo": 0.027000,
+    # --- Storage (per GiB-month or MiB/s-month, us-central1 list prices) ---
+    # Zonal Hyperdisk ML (READ_ONLY_MANY reference databases; default 2,000 GiB + 1,200 MiB/s = $304/mo)
+    "hyperdisk_ml_gib_mo": 0.080000,
+    "hyperdisk_ml_throughput_mib_mo": 0.120000,
     "gcs_standard_gib_mo": 0.020000,
 }
 
@@ -453,9 +438,9 @@ GPU_PRICE_KEYS = {
 # Anchors derived from production benchmarks and FoldRun documentation.
 # ---------------------------------------------------------------------------
 _OF3_ANCHORS = {
-    # Cold CPU MSA anchors reflect empirical tuned-NFSv3 Cloud Batch n4-standard-8
-    # timings (nconnect=7, rsize=1M, wsize=512K, read_ahead_kb=15360: ~12.3 min at
-    # 76-100 aa, ~13 min at 300 aa); warm GCS shared_msas_cache hits finish in <2 min.
+    # Cold CPU MSA anchors reflect empirical Zonal Hyperdisk ML (read_ahead_kb=4096)
+    # Cloud Batch n4-standard-8 timings (~12 min at 76-100 aa, ~13 min at 300 aa);
+    # warm GCS shared_msas_cache hits finish in <2 min.
     # predict_per_task is per seed (each seed runs num_diffusion_samples).
     "A100": [
         (100, 12, 1.5, 0),
@@ -488,8 +473,8 @@ _OF3_ANCHORS = {
 DURATION_ANCHORS = {
     "af2_monomer": {
         # Parallelized HMMER MSA (mgnify/uniref90/small_bfd + overlapped template search)
-        # running on Cloud Batch n4-standard-8 with tuned NFSv3 (nconnect=7,
-        # read_ahead_kb=15360) cuts cold MSA wall-clock to ~12-28 min, and AMBER
+        # running on Cloud Batch n4-standard-8 with Zonal Hyperdisk ML
+        # (read_ahead_kb=4096) cuts cold MSA wall-clock to ~12-28 min, and AMBER
         # relaxation runs inline inside the predict GPU task (relax_per_task_min=0;
         # marginal inline relax time folded into predict_per_task_min). Warm GCS
         # shared_msas_cache / af2_features_cache hits reduce MSA further to <10s-5 min.
@@ -521,9 +506,10 @@ DURATION_ANCHORS = {
         ],
     },
     "af2_multimer": {
-        # Parallel Cloud Batch n4-standard-8 tuned-NFS MSA (incl. uniprot & pdb_seqres);
-        # predict_per_task is per individual prediction (of 25 total by default),
-        # including inline AMBER relaxation on the same GPU (relax_per_task_min=0).
+        # Parallel Cloud Batch n4-standard-8 Zonal Hyperdisk ML (read_ahead_kb=4096) MSA
+        # (incl. uniprot & pdb_seqres); predict_per_task is per individual prediction
+        # (of 25 total by default), including inline AMBER relaxation on the same GPU
+        # (relax_per_task_min=0).
         "A100": [
             (300, 16, 15.5, 0),
             (1000, 21, 23, 0),
@@ -606,8 +592,9 @@ DURATION_ANCHORS = {
         ],
     },
     "esmfold2": {
-        # Full ESMFold2 (biohub/ESMFold2, 48-block trunk) with tuned-NFS Cloud Batch
-        # n4-standard-8 Jackhmmer CPU MSA and cross-model GCS shared_msas_cache
+        # Full ESMFold2 (biohub/ESMFold2, 48-block trunk) with Zonal Hyperdisk ML
+        # (read_ahead_kb=4096) Cloud Batch n4-standard-8 Jackhmmer CPU MSA and
+        # cross-model GCS shared_msas_cache
         "L4": [
             (100, 12, 2.5, 0),
             (300, 13, 4.5, 0),
@@ -661,7 +648,10 @@ DEFAULT_PREDICT_TASKS = {
 
 # Infrastructure monthly costs (always-on, independent of job volume)
 INFRASTRUCTURE_MONTHLY = {
-    "filestore_2_5tb_basic_ssd": {"description": "Filestore (2.5 TB Basic SSD)", "cost": 768.00},
+    "hyperdisk_ml_2tb": {
+        "description": "Hyperdisk ML (2,000 GiB, 1,200 MiB/s)",
+        "cost": 304.00,
+    },
     "gcs_storage": {"description": "Cloud Storage (~1 TB backups + results)", "cost": 25.00},
     "artifact_registry": {"description": "Artifact Registry", "cost": 5.00},
     "agent_engine": {"description": "Agent Runtime", "cost": 50.00},
@@ -806,16 +796,8 @@ _GPU_SKU_PATTERNS: tuple[tuple[tuple[str, ...], str], ...] = (
     (("nvidia tesla a100 gpu",), "nvidia_a100"),
 )
 
-_FILESTORE_SINGLE_RATE_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
-    (("instance capacity", "regional"), "filestore_regional_custom_gib_mo"),
-    (("instance capacity", "zonal"), "filestore_zonal_custom_gib_mo"),
-    (("instance count", "regional"), "filestore_regional_custom_instance_mo"),
-    (("instance count", "zonal"), "filestore_zonal_custom_instance_mo"),
-    (("instance iops", "regional"), "filestore_regional_custom_iops_mo"),
-    (("instance iops", "zonal"), "filestore_zonal_custom_iops_mo"),
-    (("capacity", "basic", "ssd"), "filestore_basic_ssd_gib_mo"),
-    (("capacity", "basic", "hdd"), "filestore_basic_hdd_gib_mo"),
-    (("capacity", "regional", "enterprise"), "filestore_regional_gib_mo"),
+_HYPERDISK_ML_MONTHLY_KEYS: frozenset[str] = frozenset(
+    {"hyperdisk_ml_gib_mo", "hyperdisk_ml_throughput_mib_mo"}
 )
 
 
@@ -841,42 +823,16 @@ def fetch_live_prices(region: str = "us-central1") -> dict | None:
 
             key = _match_sku(sku.description.lower())
             if key:
+                if key in _HYPERDISK_ML_MONTHLY_KEYS:
+                    raw_unit = getattr(expr, "usage_unit", "")
+                    raw_unit_desc = getattr(expr, "usage_unit_description", "")
+                    usage_unit = raw_unit.lower() if isinstance(raw_unit, str) else ""
+                    usage_unit_desc = (
+                        raw_unit_desc.lower() if isinstance(raw_unit_desc, str) else ""
+                    )
+                    if usage_unit.endswith(".h") or usage_unit == "h" or "hour" in usage_unit_desc:
+                        price *= 730.0
                 prices[key] = price
-
-        # Fetch Filestore prices
-        for sku in client.list_skus(parent=FILESTORE_SERVICE):
-            if region not in sku.service_regions or not sku.pricing_info:
-                continue
-            desc = sku.description.lower()
-            if any(term in desc for term in ("backup", "snapshot", "small instance")):
-                continue
-            expr = sku.pricing_info[0].pricing_expression
-            if not expr.tiered_rates:
-                continue
-            rate = expr.tiered_rates[-1]
-            unit_price = int(rate.unit_price.units) + rate.unit_price.nanos / 1e9
-
-            matched_key = next(
-                (
-                    key
-                    for tokens, key in _FILESTORE_SINGLE_RATE_RULES
-                    if all(t in desc for t in tokens)
-                ),
-                None,
-            )
-            if matched_key:
-                prices[matched_key] = unit_price
-            elif "capacity" in desc and "zonal" in desc:
-                first_nonzero = next(
-                    (
-                        int(r.unit_price.units) + r.unit_price.nanos / 1e9
-                        for r in expr.tiered_rates
-                        if r.unit_price.units or r.unit_price.nanos
-                    ),
-                    unit_price,
-                )
-                prices["filestore_zonal_gib_mo"] = first_nonzero
-                prices["filestore_zonal_high_scale_gib_mo"] = unit_price
 
         if len(prices) >= 10:
             logger.info(f"Fetched {len(prices)} live prices for {region}")
@@ -892,6 +848,18 @@ def fetch_live_prices(region: str = "us-central1") -> dict | None:
 def _match_sku(desc: str) -> str | None:
     """Match a SKU description to a price key."""
     if any(term in desc for term in ("commitment", "sole", "virtual workstation")):
+        return None
+
+    if "hyperdisk ml" in desc:
+        if any(
+            term in desc
+            for term in ("commitment", "snapshot", "backup", "regional", "storage pool")
+        ):
+            return None
+        if "capacity" in desc or "space" in desc:
+            return "hyperdisk_ml_gib_mo"
+        if "throughput" in desc:
+            return "hyperdisk_ml_throughput_mib_mo"
         return None
 
     suffix = "_spot" if ("spot" in desc or "preemptible" in desc) else ""
@@ -1222,74 +1190,60 @@ def _compute_items_for_mode(
     return items, round(total, 2)
 
 
-def estimate_filestore_monthly_cost(
-    tier: str = "BASIC_SSD",
-    capacity_gb: int | None = None,
-    max_iops: int = 0,
+def _parse_positive_int_env(
+    env_var: str,
+    default: int,
+    *,
+    ignore_values: tuple[str, ...] = (),
+) -> int:
+    """Parse a positive integer environment variable, falling back to ``default``."""
+    raw = (os.getenv(env_var) or "").strip()
+    if not raw or raw.lower() in ignore_values:
+        return default
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return default
+    return parsed if parsed > 0 else default
+
+
+def estimate_hyperdisk_ml_monthly_cost(
+    size_gb: int | None = None,
+    throughput_mbps: int | None = None,
     prices: dict | None = None,
 ) -> tuple[str, float]:
-    """Calculate monthly Filestore cost and line-item label for a given tier, capacity, and IOPS.
+    """Calculate monthly Zonal Hyperdisk ML cost and line-item label.
 
-    Default BASIC_SSD pricing is $0.30/GiB-month (2560 GiB minimum = $768.00/mo).
-    Capacity-based opt-in tiers (us-central1 defaults):
-      - BASIC_HDD: $0.16/GiB-month (min 1024 GiB)
-      - ZONAL: $0.25/GiB-month (1-9.75 TiB) or $0.225/GiB-month (10-100 TiB)
-      - REGIONAL / ENTERPRISE: $0.45/GiB-month
-    Custom performance (max_iops > 0):
-      - REGIONAL: $40/instance-month + $0.21/GiB-month + $0.027/IOPS-month
-      - ZONAL: $20/instance-month + $0.12/GiB-month + $0.0145/IOPS-month
+    Default us-central1 list pricing:
+      - Capacity: $0.08/GiB-month
+      - Provisioned throughput: $0.12/(MiB/s)-month
+    Default 2,000 GiB + 1,200 MiB/s = $160.00 + $144.00 = $304.00/mo.
     """
+    from foldrun_app.core.hyperdisk import (
+        DEFAULT_HYPERDISK_SIZE_GB,
+        DEFAULT_HYPERDISK_THROUGHPUT_MBPS,
+    )
+
     eff_prices = prices if prices is not None else DEFAULT_PRICES
-    eff_tier = (tier or "BASIC_SSD").strip().upper()
-    default_cap = 2560 if eff_tier == "BASIC_SSD" else 1024
-    cap_gib = capacity_gb if capacity_gb is not None and capacity_gb > 0 else default_cap
-
-    if max_iops > 0 and eff_tier == "REGIONAL":
-        inst_fee = eff_prices.get(
-            "filestore_regional_custom_instance_mo",
-            eff_prices.get("filestore_custom_instance_mo", 40.0),
-        )
-        gib_rate = eff_prices.get("filestore_regional_custom_gib_mo", 0.21)
-        iops_rate = eff_prices.get(
-            "filestore_regional_custom_iops_mo",
-            eff_prices.get("filestore_custom_iops_mo", 0.027),
-        )
-        cost = round(inst_fee + cap_gib * gib_rate + max_iops * iops_rate, 2)
-        return f"Filestore ({cap_gib} GiB Regional, {max_iops} IOPS)", cost
-
-    if max_iops > 0 and eff_tier == "ZONAL":
-        inst_fee = eff_prices.get("filestore_zonal_custom_instance_mo", 20.0)
-        gib_rate = eff_prices.get("filestore_zonal_custom_gib_mo", 0.12)
-        iops_rate = eff_prices.get("filestore_zonal_custom_iops_mo", 0.0145)
-        cost = round(inst_fee + cap_gib * gib_rate + max_iops * iops_rate, 2)
-        return f"Filestore ({cap_gib} GiB Zonal, {max_iops} IOPS)", cost
-
-    if eff_tier == "BASIC_SSD":
-        rate = eff_prices.get("filestore_basic_ssd_gib_mo", 0.30)
-        cost = round(cap_gib * rate, 2)
-        if cap_gib == 2560:
-            return "Filestore (2.5 TB Basic SSD)", cost
-        return f"Filestore ({cap_gib} GiB Basic SSD)", cost
-
-    if eff_tier == "BASIC_HDD":
-        rate = eff_prices.get("filestore_basic_hdd_gib_mo", 0.16)
-        return f"Filestore ({cap_gib} GiB Basic HDD)", round(cap_gib * rate, 2)
-
-    if eff_tier == "ZONAL":
-        if cap_gib >= 10240:
-            rate = eff_prices.get(
-                "filestore_zonal_high_scale_gib_mo",
-                eff_prices.get("filestore_zonal_gib_mo", 0.225),
-            )
-        else:
-            rate = eff_prices.get("filestore_zonal_gib_mo", 0.25)
-        return f"Filestore ({cap_gib} GiB Zonal)", round(cap_gib * rate, 2)
-
-    rate = eff_prices.get("filestore_regional_gib_mo", 0.45)
-    tier_label = "Regional" if eff_tier == "REGIONAL" else eff_tier.title()
-    if eff_tier == "REGIONAL" and cap_gib == 1024:
-        return "Filestore (1 TiB Regional)", round(cap_gib * rate, 2)
-    return f"Filestore ({cap_gib} GiB {tier_label})", round(cap_gib * rate, 2)
+    cap_gib = (
+        size_gb
+        if isinstance(size_gb, int) and not isinstance(size_gb, bool) and size_gb > 0
+        else DEFAULT_HYPERDISK_SIZE_GB
+    )
+    tp_mib = (
+        throughput_mbps
+        if isinstance(throughput_mbps, int)
+        and not isinstance(throughput_mbps, bool)
+        and throughput_mbps > 0
+        else DEFAULT_HYPERDISK_THROUGHPUT_MBPS
+    )
+    cap_rate = eff_prices.get("hyperdisk_ml_gib_mo", DEFAULT_PRICES["hyperdisk_ml_gib_mo"])
+    tp_rate = eff_prices.get(
+        "hyperdisk_ml_throughput_mib_mo",
+        DEFAULT_PRICES["hyperdisk_ml_throughput_mib_mo"],
+    )
+    cost = round(cap_gib * cap_rate + tp_mib * tp_rate, 2)
+    return f"Hyperdisk ML ({cap_gib:,} GiB, {tp_mib:,} MiB/s)", cost
 
 
 def estimate_monthly(
@@ -1362,28 +1316,24 @@ def estimate_monthly(
     infra_total = 0.0
     infra_items = []
     if include_infrastructure:
-        filestore_tier = (os.getenv("FILESTORE_TIER") or "").strip().upper()
-        filestore_cap_str = (os.getenv("FILESTORE_CAPACITY_GB") or "").strip()
-        filestore_iops_str = (os.getenv("FILESTORE_MAX_IOPS") or "").strip()
-        for key, item in INFRASTRUCTURE_MONTHLY.items():
+        from foldrun_app.core.hyperdisk import (
+            DEFAULT_HYPERDISK_SIZE_GB,
+            DEFAULT_HYPERDISK_THROUGHPUT_MBPS,
+        )
+
+        hd_size_gb = _parse_positive_int_env(
+            "HYPERDISK_ML_SIZE_GB", DEFAULT_HYPERDISK_SIZE_GB, ignore_values=("auto",)
+        )
+        hd_throughput_mbps = _parse_positive_int_env(
+            "HYPERDISK_ML_THROUGHPUT_MBPS", DEFAULT_HYPERDISK_THROUGHPUT_MBPS
+        )
+        for infra_name, item in INFRASTRUCTURE_MONTHLY.items():
             desc = str(item["description"])
             cost = float(item["cost"])
-            if key in ("filestore_1tib_regional", "filestore_2_5tb_basic_ssd"):
-                eff_tier = filestore_tier or (
-                    "REGIONAL" if key == "filestore_1tib_regional" else "BASIC_SSD"
-                )
-                try:
-                    cap_gib = int(filestore_cap_str) if filestore_cap_str else None
-                except ValueError:
-                    cap_gib = None
-                try:
-                    max_iops = int(filestore_iops_str) if filestore_iops_str else 0
-                except ValueError:
-                    max_iops = 0
-                desc, cost = estimate_filestore_monthly_cost(
-                    tier=eff_tier,
-                    capacity_gb=cap_gib,
-                    max_iops=max_iops,
+            if infra_name == "hyperdisk_ml_2tb":
+                desc, cost = estimate_hyperdisk_ml_monthly_cost(
+                    size_gb=hd_size_gb,
+                    throughput_mbps=hd_throughput_mbps,
                     prices=prices,
                 )
             infra_total += cost

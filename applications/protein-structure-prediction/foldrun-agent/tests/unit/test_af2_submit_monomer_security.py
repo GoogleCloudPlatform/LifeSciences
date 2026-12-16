@@ -29,20 +29,28 @@ def _make_mock_tool(databases_bucket_name: str = "my-db-bucket") -> AF2SubmitMon
     config = MagicMock()
     config.bucket_name = "my-work-bucket"
     config.databases_bucket_name = databases_bucket_name
-    config.filestore_ip = "10.0.0.2"
-    config.filestore_network = "projects/test-proj/global/networks/default"
+    config.vpc_network = "projects/test-proj/global/networks/default"
+    config.hyperdisk_ml_disk_name = "psp-ref-db-20261214-000000"
+    config.hyperdisk_mount_point = "/mnt/disks/ref-db"
+    config.hyperdisk_read_ahead_kb = 4096
+    config.allow_diskless_core_mode = False
     config.project_id = "test-proj"
     config.region = "us-central1"
+    config.zone = "us-central1-a"
     config.pipelines_sa_email = "sa@test-proj.iam.gserviceaccount.com"
     config.base_image = "gcr.io/test/af2:latest"
-    config.nfs_share = "/datasets"
-    config.nfs_mount_point = "/mnt/nfs/foldrun"
     config.parallelism = 5
     config.dws_max_wait_hours = 168
     config.supported_gpus = ["L4", "A100", "A100_80GB"]
     tool.config = config
     tool.storage_client = MagicMock()
     tool._upload_to_gcs = MagicMock()
+    tool._ensure_storage_config = MagicMock(
+        return_value=(
+            "projects/test-proj/global/networks/default",
+            "psp-ref-db-20261214-000000",
+        )
+    )
     tool._prepare_batch_msa_template = MagicMock(
         return_value="projects/test-proj/global/instanceTemplates/tmpl-1"
     )

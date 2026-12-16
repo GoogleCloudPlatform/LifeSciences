@@ -498,7 +498,7 @@ class TestAf2RunnerAndSecurityBoundaries:
 
         with (
             mock.patch("batch_runner.af2_runner.os.access", return_value=False),
-            pytest.raises(PermissionError, match=r"setup_data\.py --fix-permissions"),
+            pytest.raises(PermissionError, match=r"setup_data\.py --hydrate"),
         ):
             af2_runner.run_af2_request(
                 {
@@ -681,10 +681,10 @@ class TestAf2RunnerAndSecurityBoundaries:
             )
         assert not work_root.exists() or list(work_root.iterdir()) == []
 
-        # 2. Unreadable 0600 reference DB raises actionable --fix-permissions PermissionError
+        # 2. Unreadable 0600 reference DB raises actionable --hydrate PermissionError
         with (
             mock.patch("batch_runner.msa_runner.os.access", return_value=False),
-            pytest.raises(PermissionError, match=r"setup_data\.py --fix-permissions"),
+            pytest.raises(PermissionError, match=r"setup_data\.py --hydrate"),
         ):
             msa_runner.run_msa_request(
                 {

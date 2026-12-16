@@ -8,7 +8,7 @@ All container build, Cloud Run update, Agent Runtime deployment, and Gemini Ente
 |---|---|---|
 | [`versions.sh`](../scripts/ci/versions.sh) | POSIX `sh` | Single source of truth for pinned defaults (`AGENTS_CLI_VERSION`, `AF2_VERSION`, `OF3_VERSION`, `IMAGE_TAG`, `CACHE_TAG`). |
 | [`common.sh`](../scripts/ci/common.sh) | POSIX `sh` | Shared helpers (`require_env`, `to_lower_ascii`, `target_selected`, `agent_selected`, `resolve_registry`). |
-| [`build-image.sh`](../scripts/ci/build-image.sh) | POSIX `sh` | Build (and optionally push) one container image (`viewer`, `analysis`, `af2`, `of3`, `boltz2`, `esmfold2`) with BuildKit inline registry layer caching. |
+| [`build-image.sh`](../scripts/ci/build-image.sh) | POSIX `sh` | Build (and optionally push) one container image (`viewer`, `analysis`, `launcher`, `af2`, `of3`, `boltz2`, `esmfold2`) with BuildKit inline registry layer caching. |
 | [`deploy-cloudrun.sh`](../scripts/ci/deploy-cloudrun.sh) | POSIX `sh` | Update Terraform-provisioned Cloud Run service (`viewer`) or job (`analysis`) without drifting memory, IAP, or VPC settings. |
 | [`deploy-agent.sh`](../scripts/ci/deploy-agent.sh) | Portable `bash` | Write `deployment_metadata.json` and deploy `foldrun-agent` to Agent Runtime via `uvx google-agents-cli`. |
 | [`register-agent.sh`](../scripts/ci/register-agent.sh) | Portable `bash` | Optionally publish the deployed Agent Runtime to Gemini Enterprise when `GEMINI_ENTERPRISE_APP_ID` is set. |
@@ -23,7 +23,7 @@ All container build, Cloud Run update, Agent Runtime deployment, and Gemini Ente
 | `REGION` | All scripts (except `register-agent.sh`) | — | Deployment GCP region (e.g., `us-central1`). |
 | `AR_REPO` | `build-image`, `deploy-cloudrun`, `deploy-agent` | `foldrun-repo` | Artifact Registry Docker repository name (ignored if `REGISTRY` is set). |
 | `REGISTRY` | `build-image`, `deploy-cloudrun`, `deploy-agent` | `${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}` | Optional full registry prefix override for custom/mirrored registries (e.g., `ghcr.io/my-org/foldrun`). |
-| `BUILD_TARGET` | All scripts | `all` | Comma-separated targets: `all`, `viewer`, `analysis`, `af2`, `of3`, `boltz2`, `esmfold2`, `agent`. |
+| `BUILD_TARGET` | All scripts | `all` | Comma-separated targets: `all`, `viewer`, `analysis`, `launcher`, `af2`, `of3`, `boltz2`, `esmfold2`, `agent`. |
 | `SKIP_AGENT` | `deploy-agent`, `register-agent` | `false` | Set to `true` to skip agent deploy/registration even when building non-analysis targets. |
 | `IMAGE_TAG` | `build-image`, `deploy-cloudrun`, `deploy-agent` | `latest` | Tag to build, push, and reference (e.g., git SHA). For non-`latest` tags, `deploy-agent.sh` only updates `*_COMPONENTS_IMAGE` for model targets in `BUILD_TARGET` so `--update-env-vars` preserves existing tags for unbuilt models (run an initial deploy with `BUILD_TARGET=all`, and continue passing a non-`latest` `IMAGE_TAG` on subsequent partial or `agent`-only redeploys so the default `latest` does not overwrite pinned tags). |
 | `CACHE_TAG` | `build-image` | `latest` | Registry tag used for `docker pull` / `--cache-from` layer cache warm-up. Because `build-image.sh` only pushes `:${IMAGE_TAG}`, pipelines using immutable SHA tags should also retag/push `:latest` (or another rolling `CACHE_TAG`, e.g., on `main`) to avoid cold or stale-cache builds. |
@@ -33,15 +33,19 @@ All container build, Cloud Run update, Agent Runtime deployment, and Gemini Ente
 | `AGENTS_CLI_VERSION` | `deploy-agent`, `register-agent` | `versions.sh` | Pinned `google-agents-cli` version executed via `uvx`. |
 | `BUCKET_NAME` | `deploy-cloudrun`, `deploy-agent` | — | Pipeline data GCS bucket (`{project}-foldrun-data`). |
 | `MODEL_ENDPOINT_LOCATION` | `deploy-cloudrun` (`analysis`), `deploy-agent` | `global` | Gemini endpoint location (`GOOGLE_CLOUD_LOCATION`). |
-| `DATABASES_BUCKET` | `deploy-agent` | — | Genomic databases backup GCS bucket (`{project}-foldrun-gdbs`). |
-| `FILESTORE_ID` | `deploy-agent` | — | Filestore instance ID (`foldrun-nfs`). |
-| `FILESTORE_LOCATION` | `deploy-agent` | `""` | Optional Filestore region/zone override. |
-| `ZONE` | `deploy-agent` | `${REGION}-a` | Default compute zone. |
+| `DATABASES_BUCKET` | `deploy-agent` | — | Canonical genomic databases & model weights GCS bucket (`{project}-foldrun-gdbs`). |
+| `NETWORK_ID` | `deploy-agent` | — | **Required.** VPC network full resource path (emitted as `VPC_NETWORK=${NETWORK_ID}`; e.g., `projects/${PROJECT_ID}/global/networks/foldrun-network` or Shared VPC host network). |
+| `SUBNET_ID`, `NETWORK_PROJECT_NUMBER` | `deploy-agent` | `""` | Optional custom VPC / Shared VPC subnet path and host project number from Terraform outputs. |
+| `HYPERDISK_ML_DISK_NAME` | `deploy-agent` | `""` | Optional explicit Zonal Hyperdisk ML disk pin (RFC-1035 lowercase name; auto-discovers active `READ_ONLY_MANY` disk in `ZONE` when empty). |
+| `HYPERDISK_ML_SIZE_GB` | `deploy-agent` | `""` (`2000` default at runtime) | Optional Hyperdisk ML capacity override (`auto` or positive integer GiB). |
+| `HYPERDISK_ML_THROUGHPUT_MBPS` | `deploy-agent` | `""` (`1200` default at runtime) | Optional Hyperdisk ML provisioned throughput override (positive integer MiB/s). |
+| `ALLOW_DISKLESS_CORE_MODE` | `deploy-agent` | `""` (`false` default at runtime) | Optional opt-in (`true`/`false`/`1`/`0`/`yes`/`no`) to allow predictions without an active Hyperdisk ML disk (`$0/mo` weights-only core mode). |
+| `ZONE` | `deploy-agent` | `${REGION}-a` | Default compute zone (also where Zonal Hyperdisk ML volumes are discovered). |
 | `AGENT_SA_EMAIL` | `deploy-agent` | — | Agent Runtime service account email. |
 | `PIPELINES_SA_EMAIL` | `deploy-agent` | — | Vertex AI Pipelines service account email. |
+| `BATCH_MSA_SA_EMAIL` | `deploy-agent` | `batch-msa-sa@${PROJECT_ID}.iam.gserviceaccount.com` | Dedicated least-privilege service account for Cloud Batch MSA worker VMs. |
 | `AGENT_RUNTIME_ID` | `deploy-agent`, `register-agent` | `""` (required for `register-agent`) | Full Reasoning Engine resource name from Terraform output `agent_runtime_id`. |
 | `FOLDRUN_VIEWER_URL` | `deploy-agent` | `""` | Viewer Cloud Run URL (or custom domain). |
-| `NETWORK_ID`, `SUBNET_ID`, `NETWORK_PROJECT_NUMBER` | `deploy-agent` | `""` | Optional custom VPC / Shared VPC identifiers from Terraform outputs. |
 | `AF3_ENDPOINT`, `AF3_MODEL_ID`, `AF3_ENDPOINT_LOCATION` | `deploy-agent` | `auto`, `auto`, `${REGION}` | AlphaFold 3 Dedicated Endpoint settings (`global` falls back to `REGION`). |
 | `GEMINI_ENTERPRISE_APP_ID` | `register-agent` | `""` | Optional Gemini Enterprise app ID; step skips when empty. |
 
@@ -86,7 +90,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [viewer, analysis, af2, of3, boltz2, esmfold2]
+        target: [viewer, analysis, launcher, af2, of3, boltz2, esmfold2]
     defaults:
       run:
         working-directory: applications/protein-structure-prediction
@@ -131,9 +135,11 @@ jobs:
           REGION: ${{ vars.GCP_REGION }}
           BUCKET_NAME: ${{ vars.GCS_BUCKET }}
           DATABASES_BUCKET: ${{ vars.DATABASES_BUCKET }}
-          FILESTORE_ID: ${{ vars.FILESTORE_ID || 'foldrun-nfs' }}
+          NETWORK_ID: ${{ vars.NETWORK_ID }}
+          SUBNET_ID: ${{ vars.SUBNET_ID }}
           AGENT_SA_EMAIL: ${{ vars.AGENT_SA_EMAIL }}
           PIPELINES_SA_EMAIL: ${{ vars.PIPELINES_SA_EMAIL }}
+          BATCH_MSA_SA_EMAIL: ${{ vars.BATCH_MSA_SA_EMAIL }}
           AGENT_RUNTIME_ID: ${{ vars.AGENT_RUNTIME_ID }}
           FOLDRUN_VIEWER_URL: ${{ vars.FOLDRUN_VIEWER_URL }}
           BUILD_TARGET: ${{ inputs.build_target || 'all' }}
@@ -152,7 +158,7 @@ Run the same commands sequentially in one job via `./deploy-all.sh "$PROJECT_ID"
 
 ```sh
 cd applications/protein-structure-prediction
-sh scripts/ci/build-image.sh <target>          # viewer | analysis | af2 | of3 | boltz2 | esmfold2
+sh scripts/ci/build-image.sh <target>          # viewer | analysis | launcher | af2 | of3 | boltz2 | esmfold2
 sh scripts/ci/deploy-cloudrun.sh viewer
 sh scripts/ci/deploy-cloudrun.sh analysis
 bash scripts/ci/deploy-agent.sh

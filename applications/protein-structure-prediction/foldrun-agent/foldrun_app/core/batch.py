@@ -12,11 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared Cloud Batch job submission, Filestore/network resolution, and template helpers.
+"""Shared Cloud Batch job submission, VPC/subnet resolution, and template helpers.
 
-Provides NFS-mounted Batch job submission for database downloads and re-exports the
-canonical container job helpers from ``batch_runner.batch_launcher`` as well as
-Shielded VM template management from ``foldrun_app.core.batch_templates``.
+Provides Cloud Batch script job submission (for database downloads, MMseqs2 index
+conversion, and Zonal Hyperdisk ML hydration) and re-exports the canonical container
+job helpers from ``batch_runner.batch_launcher`` as well as Shielded VM template
+management from ``foldrun_app.core.batch_templates``.
 """
 
 import logging
@@ -28,18 +29,18 @@ from google.cloud import batch_v1alpha as batch_v1
 from batch_runner.batch_launcher import (
     BATCH_INSTANCE_SELECTIONS,
     CONTAINER_HARDENING_OPTIONS,
-    DEFAULT_NFS_MOUNT_OPTIONS,
-    DEFAULT_NFS_READ_AHEAD_KB,
-    READONLY_NFS_HARDENING_OPTIONS,
+    DEFAULT_HYPERDISK_DEVICE_NAME,
+    DEFAULT_HYPERDISK_MOUNT_PATH,
+    DEFAULT_HYPERDISK_READ_AHEAD_KB,
+    READONLY_HYPERDISK_MOUNT_OPTIONS,
     build_batch_console_url,
     build_batch_logs_explorer_url,
+    build_hyperdisk_tune_script,
     build_instance_flexibility_policy,
-    build_nfs_tune_script,
     cancel_batch_job,
-    ensure_readonly_nfs_mount_options,
-    parse_nfs_mount_options,
     poll_batch_job,
     submit_container_batch_job,
+    validate_device_name,
 )
 from batch_runner.batch_launcher import (
     extract_job_state_name as _extract_job_state_name,
@@ -69,6 +70,7 @@ from foldrun_app.core.batch_templates import (
     _template_service_account_matches,
     _truncate_template_name,
     get_or_create_instance_template,
+    resolve_default_batch_sa,
 )
 from foldrun_app.core.hardware import resolve_boot_disk_type
 
@@ -78,9 +80,10 @@ __all__ = [
     "BATCH_INSTANCE_SELECTIONS",
     "CONTAINER_HARDENING_OPTIONS",
     "DEFAULT_BATCH_CONTAINER_IMAGE",
-    "DEFAULT_NFS_MOUNT_OPTIONS",
-    "DEFAULT_NFS_READ_AHEAD_KB",
-    "READONLY_NFS_HARDENING_OPTIONS",
+    "DEFAULT_HYPERDISK_DEVICE_NAME",
+    "DEFAULT_HYPERDISK_MOUNT_PATH",
+    "DEFAULT_HYPERDISK_READ_AHEAD_KB",
+    "READONLY_HYPERDISK_MOUNT_OPTIONS",
     "_DEFAULT_LEGACY_SOURCE_IMAGE",
     "_PROJECT_NUMBER_CACHE",
     "_extract_job_state_name",
@@ -100,38 +103,33 @@ __all__ = [
     "_validate_mount_path",
     "build_batch_console_url",
     "build_batch_logs_explorer_url",
+    "build_hyperdisk_tune_script",
     "build_instance_flexibility_policy",
-    "build_nfs_tune_script",
     "cancel_batch_job",
-    "ensure_readonly_nfs_mount_options",
-    "filestore_location_candidates",
-    "get_filestore_info",
-    "get_filestore_instance",
     "get_or_create_instance_template",
     "get_project_number",
-    "parse_nfs_mount_options",
     "poll_batch_job",
     "resolve_batch_network_and_subnet",
+    "resolve_default_batch_sa",
     "resolve_subnet",
     "submit_batch_job",
     "submit_container_batch_job",
+    "validate_device_name",
 ]
 
 
 def resolve_batch_network_and_subnet(
     project_id: str,
     region: str,
-    filestore_network: str,
+    vpc_network: str,
     subnet_name: str | None = None,
 ) -> tuple[str, str]:
     """Resolve canonical Cloud Batch ``(network, subnetwork)`` resource paths."""
     if not subnet_name:
-        subnet_name = os.getenv("SUBNET_ID") or resolve_subnet(
-            project_id, region, filestore_network
-        )
+        subnet_name = os.getenv("SUBNET_ID") or resolve_subnet(project_id, region, vpc_network)
 
     _compute_v1_prefix = "https://www.googleapis.com/compute/v1/"
-    norm_network = filestore_network.strip().removeprefix(_compute_v1_prefix)
+    norm_network = vpc_network.strip().removeprefix(_compute_v1_prefix)
     norm_subnet = subnet_name.strip().removeprefix(_compute_v1_prefix)
 
     host_project = _extract_network_project(norm_network, project_id)
@@ -147,118 +145,6 @@ def resolve_batch_network_and_subnet(
         batch_subnet = f"projects/{host_project}/regions/{region}/subnetworks/{norm_subnet}"
 
     return batch_network, batch_subnet
-
-
-def filestore_location_candidates(
-    location: str | None = None,
-    region: str | None = None,
-    zone: str | None = None,
-) -> list[str]:
-    """Ordered, de-duplicated Filestore locations to try.
-
-    REGIONAL/ENTERPRISE instances live in a region and BASIC/ZONAL instances in
-    a zone. An explicit FILESTORE_LOCATION wins. Otherwise the region is tried
-    before the zone so both regional and zonal instances resolve automatically.
-    """
-    candidates: list[str] = []
-    for loc in (location, region, zone):
-        if loc and loc not in candidates:
-            candidates.append(loc)
-    return candidates
-
-
-def get_filestore_instance(client, project_id: str, filestore_id: str, locations: list[str]):
-    """Fetch a Filestore instance, trying each candidate location in order.
-
-    Raises the last NotFound error if the instance is not found in any location.
-    """
-    from google.api_core import exceptions as gexc
-
-    if not locations:
-        raise ValueError("No Filestore location candidates provided")
-
-    last_error: Exception | None = None
-    for loc in locations:
-        name = f"projects/{project_id}/locations/{loc}/instances/{filestore_id}"
-        try:
-            instance = client.get_instance(name=name)
-            logger.info(f"Found Filestore instance {filestore_id} in {loc}")
-            return instance
-        except gexc.NotFound as e:
-            logger.debug(f"Filestore {filestore_id} not found in {loc}")
-            last_error = e
-    assert last_error is not None
-    raise last_error
-
-
-def get_filestore_info(
-    project_id: str,
-    zone: str,
-    filestore_id: str,
-    filestore_ip: str | None = None,
-    filestore_network: str | None = None,
-    region: str | None = None,
-    filestore_location: str | None = None,
-    network_project_number: str | None = None,
-):
-    """Get Filestore IP and network, from env vars or Filestore API.
-
-    The instance is looked up in ``filestore_location`` if set, otherwise in
-    ``region`` (opt-in REGIONAL/ENTERPRISE tiers) and then ``zone`` (default
-    BASIC_SSD and ZONAL/BASIC_HDD tiers).
-
-    Returns:
-        Tuple of (filestore_ip, filestore_network) where network is fully
-        qualified as projects/{number}/global/networks/{name}.
-    """
-    if filestore_ip and filestore_network:
-        return filestore_ip, filestore_network
-
-    from google.cloud import filestore_v1
-
-    client = filestore_v1.CloudFilestoreManagerClient()
-    instance = get_filestore_instance(
-        client,
-        project_id,
-        filestore_id,
-        filestore_location_candidates(filestore_location, region, zone),
-    )
-    ip = instance.networks[0].ip_addresses[0]
-    network = instance.networks[0].network
-
-    parts = network.split("/")
-    if len(parts) >= 5:
-        network_project = parts[1]
-        network_name = parts[4]
-        if network_project.isdigit():
-            network = f"projects/{network_project}/global/networks/{network_name}"
-        elif network_project_number:
-            network = f"projects/{network_project_number}/global/networks/{network_name}"
-        else:
-            try:
-                net_project_number = get_project_number(network_project)
-                network = f"projects/{net_project_number}/global/networks/{network_name}"
-            except Exception as e:
-                logger.warning(
-                    f"Failed to get project number for {network_project}: {e}. Using project ID."
-                )
-                network = f"projects/{network_project}/global/networks/{network_name}"
-    else:
-        network_name = parts[-1]
-        if network_project_number:
-            proj_num = network_project_number
-        else:
-            try:
-                proj_num = get_project_number(project_id)
-            except Exception as e:
-                logger.warning(
-                    f"Failed to get project number for {project_id}: {e}. Using project ID."
-                )
-                proj_num = project_id
-        network = f"projects/{proj_num}/global/networks/{network_name}"
-
-    logger.info(f"Retrieved Filestore info: IP={ip}, Network={network}")
-    return ip, network
 
 
 def get_project_number(project_id: str) -> str:
@@ -298,7 +184,7 @@ def resolve_subnet(project_id: str, region: str, network: str) -> str:
     if not matching:
         raise RuntimeError(
             f"No subnets found for VPC '{vpc_name}' in {region}. "
-            "Batch VMs need a subnet on the same VPC as Filestore."
+            "Batch VMs require a subnet in the target VPC."
         )
     return matching[0].name
 
@@ -308,10 +194,9 @@ def _build_lssd_mount_preamble(local_ssd_count: int) -> str:
 
     Only creates ``/mnt/scratch*`` when the underlying Titanium NVMe block device
     (``/dev/disk/by-id/google-local-nvme-ssd-N``) is present on the provisioned VM.
-    If ``instance_flexibility_policy`` falls back to a non-``-lssd`` shape (such as
-    ``n4-standard-4``), ``/mnt/scratch`` is left uncreated so the download script's
-    ``if [ ! -d /mnt/scratch ]`` fallback symlinks ``/mnt/scratch`` to ``{dest}/scratch``
-    on Filestore NFS.
+    If ``instance_flexibility_policy`` falls back to a non-``-lssd`` shape,
+    ``/mnt/scratch`` is left uncreated so downstream download scripts fall back to
+    the ephemeral staging disk under ``/mnt/db-stage``.
     """
     if local_ssd_count <= 0:
         return ""
@@ -334,6 +219,38 @@ def _build_lssd_mount_preamble(local_ssd_count: int) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _build_stage_disk_mount_preamble() -> str:
+    """Build an idempotent bash preamble mounting ephemeral ``db-stage`` disk at ``/mnt/db-stage``."""
+    return (
+        "# Format (if needed) and mount ephemeral staging disk at /mnt/db-stage\n"
+        "if ! mountpoint -q /mnt/db-stage 2>/dev/null; then\n"
+        "  _STAGE_DEV=/dev/disk/by-id/google-db-stage\n"
+        "  for _ in $(seq 1 30); do\n"
+        '    [ -b "$_STAGE_DEV" ] && break\n'
+        "    sleep 1\n"
+        "  done\n"
+        '  if [ ! -b "$_STAGE_DEV" ]; then\n'
+        '    echo "ERROR: Ephemeral staging disk ${_STAGE_DEV} not found after 30s" >&2\n'
+        "    exit 1\n"
+        "  fi\n"
+        "  mkdir -p /mnt/db-stage || {\n"
+        '    echo "ERROR: Failed to create staging mount directory /mnt/db-stage" >&2\n'
+        "    exit 1\n"
+        "  }\n"
+        '  if ! blkid "$_STAGE_DEV" >/dev/null 2>&1; then\n'
+        '    mkfs.ext4 -m 0 -F -q "$_STAGE_DEV" || {\n'
+        '      echo "ERROR: Failed to format ephemeral staging disk ${_STAGE_DEV}" >&2\n'
+        "      exit 1\n"
+        "    }\n"
+        "  fi\n"
+        '  mount -o rw,noatime "$_STAGE_DEV" /mnt/db-stage || {\n'
+        '    echo "ERROR: Failed to mount ephemeral staging disk ${_STAGE_DEV} at /mnt/db-stage" >&2\n'
+        "    exit 1\n"
+        "  }\n"
+        "fi\n"
+    )
+
+
 def submit_batch_job(
     project_id: str,
     region: str,
@@ -341,20 +258,27 @@ def submit_batch_job(
     job_id: str,
     script: str,
     machine_type: str,
-    filestore_ip: str,
-    filestore_network: str,
-    nfs_share: str,
-    nfs_mount: str,
+    vpc_network: str,
     labels: dict[str, str] | None = None,
     subnet_name: str | None = None,
     local_ssd_count: int = 0,
-    nfs_mount_options: str | list[str] | None = None,
+    scratch_disk_size_gb: int = 0,
+    attached_disk_source: str | None = None,
+    attached_disk_device_name: str = DEFAULT_HYPERDISK_DEVICE_NAME,
+    attached_disk_mode: str = "READ_ONLY",
+    max_run_duration_seconds: int = 86400,
+    max_retry_count: int = 1,
+    client: Any | None = None,
 ) -> dict[str, Any]:
-    """Submit a Cloud Batch job with NFS volume mount and Gen 3/4 InstanceFlexibilityPolicy.
+    """Submit a Cloud Batch script job with optional ephemeral scratch or Hyperdisk ML attachment.
 
-    Returns dict with job_id, job_name, console_url, machine_type.
+    Used for database downloads (staging on ephemeral ``hyperdisk-balanced``), MMseqs2
+    index conversions (Titanium NVMe RAID-0), and Zonal Hyperdisk ML hydration.
+
+    Returns dict with ``job_id``, ``job_name``, ``job_uid``, ``console_url``, ``logs_url``,
+    and ``machine_type``.
     """
-    client = batch_v1.BatchServiceClient()
+    batch_client = client if client is not None else batch_v1.BatchServiceClient()
 
     primary_machine = (machine_type or "n4-standard-2").strip().lower()
     uses_hyperdisk = (
@@ -374,24 +298,22 @@ def submit_batch_job(
         if lssd_mount_count > 0 and template_ssd_count == 0
         else ""
     )
+    stage_preamble = _build_stage_disk_mount_preamble() if scratch_disk_size_gb > 0 else ""
+
+    script_body = script
+    if script_body.startswith("#!/bin/bash\n"):
+        script_body = script_body[len("#!/bin/bash\n") :]
 
     runnable = batch_v1.Runnable()
     runnable.script = batch_v1.Runnable.Script()
-    runnable.script.text = f"#!/bin/bash\n{lssd_preamble}{script}"
+    runnable.script.text = f"#!/bin/bash\n{stage_preamble}{lssd_preamble}{script_body}"
 
     task_spec = batch_v1.TaskSpec()
     task_spec.runnables = [runnable]
-    task_spec.max_retry_count = 1
-    task_spec.max_run_duration = "86400s"
+    task_spec.max_retry_count = max_retry_count
+    task_spec.max_run_duration = f"{max_run_duration_seconds}s"
 
-    nfs_volume = batch_v1.Volume()
-    nfs_volume.nfs = batch_v1.NFS()
-    nfs_volume.nfs.server = filestore_ip
-    nfs_volume.nfs.remote_path = nfs_share
-    nfs_volume.mount_path = nfs_mount
-    nfs_volume.mount_options = parse_nfs_mount_options(nfs_mount_options)
-
-    volumes = [nfs_volume]
+    volumes: list[Any] = []
     for i in range(template_ssd_count):
         ssd_volume = batch_v1.Volume()
         ssd_volume.device_name = f"local-ssd-{i}"
@@ -408,7 +330,7 @@ def submit_batch_job(
     batch_network, batch_subnet = resolve_batch_network_and_subnet(
         project_id=project_id,
         region=region,
-        filestore_network=filestore_network,
+        vpc_network=vpc_network,
         subnet_name=subnet_name,
     )
 
@@ -418,6 +340,10 @@ def submit_batch_job(
         network=batch_network,
         subnet=batch_subnet,
         local_ssd_count=template_ssd_count,
+        scratch_disk_size_gb=scratch_disk_size_gb,
+        attached_disk_source=attached_disk_source,
+        attached_disk_device_name=attached_disk_device_name,
+        attached_disk_mode=attached_disk_mode,
     )
 
     instances = batch_v1.AllocationPolicy.InstancePolicyOrTemplate()
@@ -432,11 +358,8 @@ def submit_batch_job(
     allocation_policy.location.allowed_locations = [f"zones/{zone}"]
 
     # Match the service account from the instance template to avoid mismatch error
-    sa_project_id = (
-        (_resolve_gcp_project_id(project_id) or project_id) if project_id.isdigit() else project_id
-    )
     sa = batch_v1.ServiceAccount()
-    sa.email = f"batch-compute-sa@{sa_project_id}.iam.gserviceaccount.com"
+    sa.email = resolve_default_batch_sa(project_id)
     allocation_policy.service_account = sa
 
     logs_policy = batch_v1.LogsPolicy()
@@ -447,23 +370,31 @@ def submit_batch_job(
     job.allocation_policy = allocation_policy
     job.logs_policy = logs_policy
     if labels:
-        job.labels = labels
+        job.labels = _sanitize_gcp_labels(labels)
 
     request = batch_v1.CreateJobRequest(
         parent=f"projects/{project_id}/locations/{region}",
         job_id=job_id,
         job=job,
     )
-    created_job = client.create_job(request=request)
+    created_job = batch_client.create_job(request=request)
 
-    console_url = (
-        f"https://console.cloud.google.com/batch/jobsDetail/regions/"
-        f"{region}/jobs/{job_id}?project={project_id}"
-    )
+    console_url = build_batch_console_url(project_id, region, job_id)
+    raw_uid = getattr(created_job, "uid", None)
+    job_uid = raw_uid.strip() if isinstance(raw_uid, str) else ""
+    logs_url = ""
+    if job_uid:
+        try:
+            logs_url = build_batch_logs_explorer_url(project_id, job_uid)
+        except ValueError:
+            logs_url = ""
 
     return {
         "job_id": job_id,
         "job_name": created_job.name,
+        "job_uid": job_uid,
         "console_url": console_url,
+        "logs_url": logs_url,
         "machine_type": primary_machine,
+        "instance_template_url": instance_template_url,
     }

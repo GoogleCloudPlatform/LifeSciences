@@ -49,7 +49,7 @@ def isolated_env():
         "GCP_PROJECT_ID": "test-project",
         "GCP_REGION": "us-central1",
         "GCS_BUCKET_NAME": "test-bucket",
-        "FILESTORE_ID": "test-nfs",
+        "VPC_NETWORK": "projects/test-project/global/networks/foldrun-network",
         "ALPHAFOLD_COMPONENTS_IMAGE": "us-central1-docker.pkg.dev/test-project/foldrun-repo/af2:latest",
         "OPENFOLD3_COMPONENTS_IMAGE": "us-central1-docker.pkg.dev/test-project/foldrun-repo/of3:latest",
         "BOLTZ2_COMPONENTS_IMAGE": "us-central1-docker.pkg.dev/test-project/foldrun-repo/boltz2:latest",
@@ -374,8 +374,8 @@ class TestPolymorphicDispatch:
         )
 
 
-class TestKFPSubmissionAndFilestoreNetwork:
-    """Verify PipelineJob submission omits VPC network peering and validates Filestore info."""
+class TestKFPSubmissionAndHyperdiskStorage:
+    """Verify PipelineJob submission omits VPC network peering and resolves Hyperdisk ML storage."""
 
     def test_compile_and_submit_omits_pipeline_job_network(self, isolated_env, tmp_path):
         """PipelineJob.submit omits network= so lightweight pods are not peered to the VPC."""
@@ -384,6 +384,7 @@ class TestKFPSubmissionAndFilestoreNetwork:
         cfg = OF3Config()
         tool = OF3Tool({"name": "of3_test"}, cfg)
         expected_net = "projects/123456/global/networks/foldrun-network"
+        expected_disk = "psp-ref-db-20261214-180000"
         pkg_path = str(tmp_path / "test_pipeline.yaml")
         observed_env: dict[str, str | None] = {}
 
@@ -391,6 +392,8 @@ class TestKFPSubmissionAndFilestoreNetwork:
             observed_env["NETWORK"] = os.environ.get("NETWORK")
             observed_env["NFS_SERVER"] = os.environ.get("NFS_SERVER")
             observed_env["STORAGE_BACKEND"] = os.environ.get("STORAGE_BACKEND")
+            observed_env["HYPERDISK_ML_DISK_NAME"] = os.environ.get("HYPERDISK_ML_DISK_NAME")
+            observed_env["HYPERDISK_DEVICE_NAME"] = os.environ.get("HYPERDISK_DEVICE_NAME")
             observed_env["BATCH_INSTANCE_TEMPLATE_URL"] = os.environ.get(
                 "BATCH_INSTANCE_TEMPLATE_URL"
             )
@@ -419,8 +422,8 @@ class TestKFPSubmissionAndFilestoreNetwork:
                 pipeline_loader=lambda: MagicMock(),
                 package_path=pkg_path,
                 hardware_config={"predict_machine": "a2-highgpu-1g"},
-                filestore_ip="10.1.0.2",
-                filestore_network=expected_net,
+                vpc_network=expected_net,
+                hyperdisk_disk_name=expected_disk,
                 job_kwargs={
                     "display_name": "test-run",
                     "template_path": pkg_path,
@@ -432,13 +435,16 @@ class TestKFPSubmissionAndFilestoreNetwork:
         assert result is mock_pipeline_job
         mock_prepare_tmpl.assert_called_once_with(
             machine_type="n4-standard-8",
-            filestore_network=expected_net,
+            vpc_network=expected_net,
+            attached_disk_source=expected_disk,
             is_gpu=False,
         )
         assert observed_env == {
             "NETWORK": None,
-            "NFS_SERVER": "10.1.0.2",
-            "STORAGE_BACKEND": "nfs",
+            "NFS_SERVER": None,
+            "STORAGE_BACKEND": None,
+            "HYPERDISK_ML_DISK_NAME": expected_disk,
+            "HYPERDISK_DEVICE_NAME": "ref-db",
             "BATCH_INSTANCE_TEMPLATE_URL": expected_template_url,
         }
         mock_pj_cls.assert_called_once()
@@ -447,57 +453,82 @@ class TestKFPSubmissionAndFilestoreNetwork:
         )
         assert "network" not in mock_pipeline_job.submit.call_args.kwargs
 
-    @pytest.mark.parametrize(
-        ("filestore_ip", "filestore_network"),
-        [
-            (None, None),
-            ("10.1.0.2", None),
-            ("10.1.0.2", ""),
-            (None, "projects/123456/global/networks/foldrun-network"),
-            ("", "projects/123456/global/networks/foldrun-network"),
-        ],
-    )
-    def test_ensure_filestore_config_queries_api_when_incomplete(
-        self, isolated_env, monkeypatch, filestore_ip, filestore_network
+    def test_compile_and_submit_rejects_unsupported_msa_machine_env_override_with_preset_template(
+        self, isolated_env, monkeypatch, tmp_path
     ):
-        """When either FILESTORE_IP or FILESTORE_NETWORK is missing/empty, query _get_filestore_info."""
+        """Unsupported MSA_MACHINE_TYPE env override (e.g. c2-standard-16) raises ValueError even when BATCH_INSTANCE_TEMPLATE_URL is pre-set."""
         from foldrun_app.models.of3.base import OF3Tool
 
-        if filestore_ip is None:
-            monkeypatch.delenv("FILESTORE_IP", raising=False)
-        else:
-            monkeypatch.setenv("FILESTORE_IP", filestore_ip)
-        if filestore_network is None:
-            monkeypatch.delenv("FILESTORE_NETWORK", raising=False)
-        else:
-            monkeypatch.setenv("FILESTORE_NETWORK", filestore_network)
+        monkeypatch.setenv("MSA_MACHINE_TYPE", "c2-standard-16")
+        monkeypatch.setenv(
+            "BATCH_INSTANCE_TEMPLATE_URL",
+            "projects/test-project/global/instanceTemplates/pre-set-tmpl",
+        )
+        cfg = OF3Config()
+        tool = OF3Tool({"name": "of3_test"}, cfg)
+        pkg_path = str(tmp_path / "should_not_compile.yaml")
 
-        tool = OF3Tool({"name": "of3_test"}, OF3Config())
-        with patch.object(
-            tool,
-            "_get_filestore_info",
-            return_value=("10.1.0.2", "projects/123456/global/networks/foldrun-network"),
-        ) as mock_info:
-            ip, net = tool._ensure_filestore_config()
+        with (
+            patch("kfp.compiler.Compiler.compile") as mock_compile,
+            patch("foldrun_app.core.kfp_tools.vertex_ai.PipelineJob") as mock_pj_cls,
+            pytest.raises(ValueError, match="c2-standard-16"),
+        ):
+            tool._compile_and_submit_kfp_pipeline(
+                pipeline_loader=lambda: MagicMock(),
+                package_path=pkg_path,
+                hardware_config={"predict_machine": "a2-highgpu-1g"},
+                vpc_network="projects/123456/global/networks/foldrun-network",
+                hyperdisk_disk_name="psp-ref-db-20261214-180000",
+                job_kwargs={
+                    "display_name": "bad-env-msa",
+                    "template_path": pkg_path,
+                    "pipeline_root": "gs://test-bucket/runs/bad",
+                },
+            )
 
-        mock_info.assert_called_once_with()
-        assert (ip, net) == ("10.1.0.2", "projects/123456/global/networks/foldrun-network")
+        mock_compile.assert_not_called()
+        mock_pj_cls.assert_not_called()
 
-    def test_ensure_filestore_config_uses_cached_values_when_both_present(
+    def test_ensure_storage_config_resolves_active_hyperdisk_and_supports_diskless_core_mode(
         self, isolated_env, monkeypatch
     ):
-        """When both FILESTORE_IP and FILESTORE_NETWORK are set, skip the Filestore API call."""
+        """_ensure_storage_config resolves VPC network + active Hyperdisk ML disk (or '' in diskless core mode)."""
         from foldrun_app.models.of3.base import OF3Tool
 
-        monkeypatch.setenv("FILESTORE_IP", "10.1.0.2")
-        monkeypatch.setenv("FILESTORE_NETWORK", "projects/123456/global/networks/foldrun-network")
+        monkeypatch.setenv("VPC_NETWORK", "projects/123456/global/networks/foldrun-network")
+        monkeypatch.delenv("HYPERDISK_ML_DISK_NAME", raising=False)
+        monkeypatch.setenv("ALLOW_DISKLESS_CORE_MODE", "false")
 
         tool = OF3Tool({"name": "of3_test"}, OF3Config())
-        with patch.object(tool, "_get_filestore_info") as mock_info:
-            ip, net = tool._ensure_filestore_config()
+        assert not hasattr(tool, "_ensure_filestore_config")
+        with patch(
+            "foldrun_app.core.hyperdisk.resolve_active_hyperdisk",
+            return_value={"name": "psp-ref-db-20261214-180000"},
+        ) as mock_resolve:
+            vpc_net, disk_name = tool._ensure_storage_config()
 
-        mock_info.assert_not_called()
-        assert (ip, net) == ("10.1.0.2", "projects/123456/global/networks/foldrun-network")
+        assert (vpc_net, disk_name) == (
+            "projects/123456/global/networks/foldrun-network",
+            "psp-ref-db-20261214-180000",
+        )
+        mock_resolve.assert_called_once_with(
+            project_id="test-project",
+            zone="us-central1-a",
+            explicit_disk_name="",
+            allow_missing=False,
+        )
+
+        # Diskless core mode returns (vpc_network, "") when resolve_active_hyperdisk returns None
+        monkeypatch.setenv("ALLOW_DISKLESS_CORE_MODE", "true")
+        tool_dl = OF3Tool({"name": "of3_test"}, OF3Config())
+        with patch("foldrun_app.core.hyperdisk.resolve_active_hyperdisk", return_value=None):
+            vpc_dl, disk_dl = tool_dl._ensure_storage_config()
+        assert (vpc_dl, disk_dl) == ("projects/123456/global/networks/foldrun-network", "")
+
+        # Empty vpc_network raises ValueError
+        empty_vpc_tool = OF3Tool({"name": "of3_test"}, MagicMock(vpc_network=""))
+        with pytest.raises(ValueError):
+            empty_vpc_tool._ensure_storage_config()
 
     def test_validate_embedded_alignment_path_fails_closed_on_missing_bucket_and_whitespace(
         self, isolated_env, monkeypatch

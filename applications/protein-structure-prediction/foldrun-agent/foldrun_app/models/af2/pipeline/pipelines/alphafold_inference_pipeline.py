@@ -104,7 +104,7 @@ def create_alphafold_inference_pipeline(strategy: str = "STANDARD", msa_method: 
         }
 
         ref_databases_import = dsl.importer(
-            artifact_uri=config.NFS_MOUNT_POINT,
+            artifact_uri=config.HYPERDISK_MOUNT_POINT,
             artifact_class=dsl.Dataset,
             reimport=False,
             metadata=db_metadata,
@@ -123,14 +123,12 @@ def create_alphafold_inference_pipeline(strategy: str = "STANDARD", msa_method: 
             worker_image=config.ALPHAFOLD_COMPONENTS_IMAGE or "",
             machine_type=dp_machine_type,
             instance_template_url=config.BATCH_INSTANCE_TEMPLATE_URL or "",
-            filestore_ip=config.NFS_SERVER or "",
-            nfs_share=config.NFS_PATH or "",
-            nfs_mount=config.NFS_MOUNT_POINT,
-            nfs_mount_options=config.NFS_MOUNT_OPTIONS,
-            nfs_read_ahead_kb=config.NFS_READ_AHEAD_KB,
             use_small_bfd=use_small_bfd,
             max_template_date=max_template_date,
             msa_method=msa_method,
+            hyperdisk_device_name=config.HYPERDISK_DEVICE_NAME,
+            hyperdisk_mount_path=config.HYPERDISK_MOUNT_POINT,
+            hyperdisk_read_ahead_kb=config.HYPERDISK_READ_AHEAD_KB,
             model_preset=model_preset,
             is_gpu=(msa_method == "mmseqs2"),
             enable_flex_start=(strategy == "FLEX_START" and msa_method == "mmseqs2"),

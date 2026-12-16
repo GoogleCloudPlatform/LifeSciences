@@ -119,10 +119,12 @@ class TestOF3PipelineSource:
         assert retry_count == 2, f"Expected 2 set_retry() calls (MSA, predict), found {retry_count}"
 
     def test_peering_free_zero_nfs_mounts(self):
-        """KFP pipeline tasks have zero VPC peering network= and zero nfs_mounts=."""
+        """KFP pipeline tasks have zero VPC peering network= and zero nfs_mounts=, and wire Hyperdisk ML."""
         source = self._read_pipeline_source()
         assert "nfs_mounts=" not in source
         assert "network=" not in source
+        assert "hyperdisk_device_name=" in source
+        assert "hyperdisk_mount_path=" in source
 
     def test_flex_start_on_predict(self):
         """Predict step uses configurable strategy (STANDARD or FLEX_START)."""
@@ -879,7 +881,14 @@ class TestOF3SubmitPredictionToolCuEq:
         with (
             patch.dict(os.environ, env),
             patch.object(tool, "_upload_to_gcs"),
-            patch.object(tool, "_get_filestore_info", return_value=("10.0.0.1", "test-net")),
+            patch.object(
+                tool,
+                "_ensure_storage_config",
+                return_value=(
+                    "projects/123/global/networks/test-net",
+                    "psp-ref-db-20261214-000000",
+                ),
+            ),
             patch.object(
                 tool,
                 "_prepare_batch_msa_template",

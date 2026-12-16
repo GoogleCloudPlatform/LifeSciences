@@ -32,14 +32,20 @@ from urllib.parse import quote_plus
 from google.cloud import aiplatform as vertex_ai
 from google.cloud import run_v2, storage
 
+from foldrun_app.core import hyperdisk
 from foldrun_app.core.base_tool import BaseTool
-from foldrun_app.core.batch import DEFAULT_NFS_MOUNT_OPTIONS, DEFAULT_NFS_READ_AHEAD_KB
+from foldrun_app.core.batch import (
+    DEFAULT_HYPERDISK_DEVICE_NAME,
+    DEFAULT_HYPERDISK_MOUNT_PATH,
+    DEFAULT_HYPERDISK_READ_AHEAD_KB,
+)
 from foldrun_app.core.compile_lock import (
     GLOBAL_COMPILE_LOCK,
     CompileEnvContext,
     setup_compile_env_vars,
 )
 from foldrun_app.core.download_utils import build_agent_downloads_dict
+from foldrun_app.core.hardware import is_hyperdisk_ml_supported_machine
 from foldrun_app.core.vertex_utils import extract_short_job_id, get_pipeline_job
 from foldrun_common import (
     JOB_ID_PATTERN as _JOB_ID_PATTERN,
@@ -141,11 +147,17 @@ class KFPModelTool(BaseTool):
         val = getattr(self.config, attr, None)
         return val if isinstance(val, int) and not isinstance(val, bool) else default
 
+    def _cfg_bool(self, attr: str, default: bool = False) -> bool:
+        """Safely extract a boolean attribute from ``self.config`` (MagicMock-safe)."""
+        val = getattr(self.config, attr, None)
+        return val if isinstance(val, bool) else default
+
     def _prepare_batch_msa_template(
         self,
         *,
         machine_type: str,
-        filestore_network: str,
+        vpc_network: str,
+        attached_disk_source: str | None = None,
         is_gpu: bool = False,
         accelerator_type: str | None = None,
         accelerator_count: int = 0,
@@ -160,39 +172,48 @@ class KFPModelTool(BaseTool):
         batch_network, batch_subnet = batch.resolve_batch_network_and_subnet(
             project_id=project_id,
             region=region,
-            filestore_network=filestore_network,
+            vpc_network=vpc_network,
             subnet_name=subnet_id,
         )
         custom_img = self._cfg_str("batch_container_image", "")
-        sa_project_id = (
-            (batch._resolve_gcp_project_id(project_id) or project_id)
-            if project_id.isdigit()
-            else project_id
+        batch_msa_sa = batch.resolve_default_batch_sa(
+            project_id,
+            sa_prefix="batch-msa-sa",
+            explicit_email=self._cfg_str("batch_msa_sa_email", ""),
         )
-        batch_msa_sa = (
-            self._cfg_str("batch_msa_sa_email", "")
-            or f"batch-msa-sa@{sa_project_id}.iam.gserviceaccount.com"
-        )
-        return batch.get_or_create_instance_template(
-            project_id=project_id,
-            machine_type=machine_type,
-            network=batch_network,
-            subnet=batch_subnet,
-            boot_disk_size_gb=200 if is_gpu else 150,
-            source_image=custom_img or batch.DEFAULT_BATCH_CONTAINER_IMAGE,
-            accelerator_type=accelerator_type if is_gpu else None,
-            accelerator_count=accelerator_count if is_gpu else 0,
-            enable_flex_start=enable_flex_start if is_gpu else False,
-            service_account_email=batch_msa_sa,
-        )
+        template_kwargs: dict[str, Any] = {
+            "project_id": project_id,
+            "machine_type": machine_type,
+            "network": batch_network,
+            "subnet": batch_subnet,
+            "boot_disk_size_gb": 200 if is_gpu else 150,
+            "source_image": custom_img or batch.DEFAULT_BATCH_CONTAINER_IMAGE,
+            "accelerator_type": accelerator_type if is_gpu else None,
+            "accelerator_count": accelerator_count if is_gpu else 0,
+            "enable_flex_start": enable_flex_start if is_gpu else False,
+            "service_account_email": batch_msa_sa,
+        }
+        clean_disk_source = (attached_disk_source or "").strip()
+        if clean_disk_source:
+            template_kwargs["attached_disk_source"] = clean_disk_source
+            template_kwargs["attached_disk_device_name"] = hyperdisk.HYPERDISK_DEVICE_NAME
+            template_kwargs["attached_disk_mode"] = "READ_ONLY"
+        return batch.get_or_create_instance_template(**template_kwargs)
 
-    def _ensure_filestore_config(self) -> tuple[str, str]:
-        """Return ``(filestore_ip, filestore_network)``, looking up Filestore if not yet cached."""
-        filestore_ip = self.config.filestore_ip
-        filestore_network = self.config.filestore_network
-        if not filestore_ip or not filestore_network:
-            return self._get_filestore_info()
-        return filestore_ip, filestore_network
+    def _ensure_storage_config(self) -> tuple[str, str]:
+        """Return ``(vpc_network, hyperdisk_disk_name)``, resolving the active Hyperdisk ML disk."""
+        vpc_network = self._cfg_str("vpc_network", "").strip()
+        if not vpc_network:
+            raise ValueError(
+                "VPC network is not configured. Set VPC_NETWORK (or NETWORK_ID) in the environment."
+            )
+        disk_info = hyperdisk.resolve_active_hyperdisk(
+            project_id=self.config.project_id,
+            zone=self.config.zone,
+            explicit_disk_name=self._cfg_str("hyperdisk_ml_disk_name", "").strip(),
+            allow_missing=self._cfg_bool("allow_diskless_core_mode", False),
+        )
+        return vpc_network, disk_info["name"] if disk_info else ""
 
     def _compile_and_submit_kfp_pipeline(
         self,
@@ -200,8 +221,8 @@ class KFPModelTool(BaseTool):
         pipeline_loader: Callable[[], Any],
         package_path: str,
         hardware_config: dict[str, Any],
-        filestore_ip: str | None,
-        filestore_network: str | None,
+        vpc_network: str | None,
+        hyperdisk_disk_name: str | None,
         job_kwargs: dict[str, Any],
         service_account: str | None = None,
         extra_temp_paths: list[str] | None = None,
@@ -216,44 +237,71 @@ class KFPModelTool(BaseTool):
             effective_hw = hardware_config
             with GLOBAL_COMPILE_LOCK:
                 env_template_url = os.getenv("BATCH_INSTANCE_TEMPLATE_URL", "")
-                eff_network = filestore_network or self._cfg_str("filestore_network", "")
+                env_msa_machine = os.getenv("MSA_MACHINE_TYPE", "").strip()
+                eff_network = vpc_network or self._cfg_str("vpc_network", "")
+                eff_disk = (
+                    self._cfg_str("hyperdisk_ml_disk_name", "")
+                    if hyperdisk_disk_name is None
+                    else hyperdisk_disk_name
+                ).strip()
 
-            if (
-                hardware_config.get("use_msa", True) is not False
-                and not hardware_config.get("batch_instance_template_url")
-                and not env_template_url
-                and eff_network
-            ):
+            if hardware_config.get("use_msa", True) is not False:
                 is_gpu = hardware_config.get("msa_method") == "mmseqs2"
                 if is_gpu:
-                    msa_machine = str(hardware_config.get("dp_machine") or "g2-standard-12")
-                    template_url = self._prepare_batch_msa_template(
-                        machine_type=msa_machine,
-                        filestore_network=eff_network,
-                        is_gpu=True,
-                        accelerator_type=str(hardware_config.get("dp_accel") or "NVIDIA_L4"),
-                        accelerator_count=int(hardware_config.get("dp_accel_count", 1)),
-                        enable_flex_start=bool(hardware_config.get("enable_flex_start", True)),
+                    msa_machine = (
+                        str(hardware_config.get("dp_machine") or "").strip() or "g2-standard-12"
                     )
                 else:
-                    msa_machine = str(
-                        hardware_config.get("msa_machine")
-                        or hardware_config.get("data_pipeline")
+                    msa_machine = (
+                        str(hardware_config.get("msa_machine") or "").strip()
+                        or str(hardware_config.get("data_pipeline") or "").strip()
+                        or env_msa_machine
                         or self.DEFAULT_MSA_MACHINE
                     )
-                    template_url = self._prepare_batch_msa_template(
-                        machine_type=msa_machine,
-                        filestore_network=eff_network,
-                        is_gpu=False,
+
+                if eff_disk and not is_hyperdisk_ml_supported_machine(msa_machine):
+                    raise ValueError(
+                        f"MSA machine type '{msa_machine}' does not support attaching Hyperdisk ML "
+                        f"disk '{eff_disk}'. Use a Hyperdisk-ML-compatible Gen 3/4 CPU family "
+                        "(n4, n4a, n4d, c4, c4a, c4d, c3, c3d) or GPU family (g2, g4, a2, a3, a4)."
                     )
-                effective_hw = {
-                    **hardware_config,
-                    "batch_instance_template_url": template_url,
-                }
+
+                if not is_gpu:
+                    effective_hw = {
+                        **effective_hw,
+                        "msa_machine": msa_machine,
+                    }
+
+                if (
+                    not hardware_config.get("batch_instance_template_url")
+                    and not env_template_url
+                    and eff_network
+                ):
+                    if is_gpu:
+                        template_url = self._prepare_batch_msa_template(
+                            machine_type=msa_machine,
+                            vpc_network=eff_network,
+                            attached_disk_source=eff_disk or None,
+                            is_gpu=True,
+                            accelerator_type=str(hardware_config.get("dp_accel") or "NVIDIA_L4"),
+                            accelerator_count=int(hardware_config.get("dp_accel_count", 1)),
+                            enable_flex_start=bool(hardware_config.get("enable_flex_start", True)),
+                        )
+                    else:
+                        template_url = self._prepare_batch_msa_template(
+                            machine_type=msa_machine,
+                            vpc_network=eff_network,
+                            attached_disk_source=eff_disk or None,
+                            is_gpu=False,
+                        )
+                    effective_hw = {
+                        **effective_hw,
+                        "batch_instance_template_url": template_url,
+                    }
 
             with (
                 GLOBAL_COMPILE_LOCK,
-                self._setup_compile_env(effective_hw, filestore_ip, filestore_network)  # type: ignore[attr-defined]
+                self._setup_compile_env(effective_hw, hyperdisk_disk_name)  # type: ignore[attr-defined]
                 or contextlib.nullcontext(),
             ):
                 pipeline = pipeline_loader()
@@ -371,34 +419,37 @@ class KFPModelTool(BaseTool):
     def _build_base_compile_env(
         self,
         hardware_config: dict[str, Any],
-        filestore_ip: str | None = None,
-        filestore_network: str | None = None,
+        hyperdisk_disk_name: str | None = None,
         *,
         default_machine: str = "a2-highgpu-1g",
         default_accel: str = "NVIDIA_TESLA_A100",
     ) -> dict[str, str]:
         """Build common KFP compilation environment variables (pure, side-effect-free)."""
-        nfs_server = filestore_ip or self._cfg_str("filestore_ip", "")
+        eff_disk = (
+            self._cfg_str("hyperdisk_ml_disk_name", "")
+            if hyperdisk_disk_name is None
+            else hyperdisk_disk_name
+        ).strip()
         bucket_name = self._cfg_str("bucket_name", "")
         databases_bucket = self._cfg_str("databases_bucket_name", "") or bucket_name
         env = {
-            "NFS_SERVER": nfs_server,
-            "NFS_PATH": self._cfg_str("nfs_share", "/datasets"),
-            "NFS_MOUNT_POINT": self._cfg_str("nfs_mount_point", "/mnt/nfs/foldrun"),
+            "HYPERDISK_ML_DISK_NAME": eff_disk,
+            "HYPERDISK_DEVICE_NAME": DEFAULT_HYPERDISK_DEVICE_NAME if eff_disk else "",
+            "HYPERDISK_MOUNT_POINT": self._cfg_str(
+                "hyperdisk_mount_point", DEFAULT_HYPERDISK_MOUNT_PATH
+            ),
+            "HYPERDISK_READ_AHEAD_KB": str(
+                self._cfg_int("hyperdisk_read_ahead_kb", DEFAULT_HYPERDISK_READ_AHEAD_KB)
+            ),
             "PREDICT_MACHINE_TYPE": hardware_config.get("predict_machine", default_machine),
             "PREDICT_ACCELERATOR_TYPE": hardware_config.get("predict_accel", default_accel),
             "PREDICT_ACCELERATOR_COUNT": str(hardware_config.get("predict_count", 1)),
             "DWS_MAX_WAIT_HOURS": str(hardware_config.get("dws_max_wait_hours", 168)),
-            "STORAGE_BACKEND": self._cfg_str("storage_backend", "nfs"),
             "GCS_BUCKET_NAME": bucket_name,
             "GCS_DATABASES_BUCKET": databases_bucket,
             "GCP_PROJECT_ID": self._cfg_str("project_id", ""),
             "GCP_REGION": self._cfg_str("region", "us-central1"),
             "GCP_ZONE": self._cfg_str("zone", "us-central1-a"),
-            "NFS_MOUNT_OPTIONS": self._cfg_str(
-                "nfs_mount_options", ",".join(DEFAULT_NFS_MOUNT_OPTIONS)
-            ),
-            "NFS_READ_AHEAD_KB": str(self._cfg_int("nfs_read_ahead_kb", DEFAULT_NFS_READ_AHEAD_KB)),
             "BATCH_LAUNCHER_IMAGE": self._cfg_str("batch_launcher_image", "")
             or os.getenv("BATCH_LAUNCHER_IMAGE", ""),
             "BATCH_MSA_SA_EMAIL": self._cfg_str("batch_msa_sa_email", "")
@@ -408,8 +459,13 @@ class KFPModelTool(BaseTool):
                 or os.getenv("BATCH_INSTANCE_TEMPLATE_URL", "")
             ),
         }
-        if "msa_machine" in hardware_config:
-            env["MSA_MACHINE_TYPE"] = str(hardware_config["msa_machine"])
+        if hardware_config.get("use_msa", True) is not False:
+            env["MSA_MACHINE_TYPE"] = (
+                str(hardware_config.get("msa_machine") or "").strip()
+                or str(hardware_config.get("data_pipeline") or "").strip()
+                or os.getenv("MSA_MACHINE_TYPE", "").strip()
+                or self.DEFAULT_MSA_MACHINE
+            )
         return env
 
     def _validate_embedded_alignment_path(

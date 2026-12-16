@@ -228,6 +228,7 @@ def test_ci_scripts_headers_strict_mode_permissions_and_portability():
     bash_paths = [
         *(CI_SCRIPTS_DIR / n for n in BASH_CI_SCRIPTS),
         FOLDRUN_ROOT / "deploy-all.sh",
+        FOLDRUN_ROOT / "check-status.sh",
         FOLDRUN_ROOT / "src/foldrun-viewer/deploy.sh",
         FOLDRUN_ROOT / "src/foldrun-analysis-job/deploy.sh",
     ]
@@ -666,7 +667,7 @@ def test_deploy_and_register_agent_scripts(tmp_path: Path):
         "REGION": "us-central1",
         "BUCKET_NAME": "test-project-foldrun-data",
         "DATABASES_BUCKET": "test-project-foldrun-gdbs",
-        "FILESTORE_ID": "foldrun-nfs",
+        "NETWORK_ID": "projects/test-project/global/networks/foldrun-network",
         "AGENT_SA_EMAIL": "foldrun-agent-sa@test-project.iam.gserviceaccount.com",
         "PIPELINES_SA_EMAIL": "pipelines-sa@test-project.iam.gserviceaccount.com",
         "AGENT_RUNTIME_ID": 'projects/123/locations/us-central1/reasoningEngines/456"quoted',
@@ -727,6 +728,9 @@ def test_deploy_and_register_agent_scripts(tmp_path: Path):
     assert "esmfold2-components:sha-999" in env_flag
     assert "AF3_ENDPOINT_LOCATION=us-central1" in env_flag
     assert "GCP_PROJECT_ID=test-project" in env_flag
+    assert "VPC_NETWORK=projects/test-project/global/networks/foldrun-network" in env_flag
+    assert "FILESTORE_ID=" not in env_flag
+    assert "STORAGE_BACKEND=" not in env_flag
     assert "BATCH_MSA_SA_EMAIL=batch-msa-sa@test-project.iam.gserviceaccount.com" in env_flag
 
     assert uvx_calls[1]["argv"][1:3] == ["publish", "gemini-enterprise"]
@@ -825,7 +829,7 @@ def test_deploy_agent_partial_build_target_preserves_unbuilt_custom_tags(
             "REGION": "us-central1",
             "BUCKET_NAME": "test-project-foldrun-data",
             "DATABASES_BUCKET": "test-project-foldrun-gdbs",
-            "FILESTORE_ID": "foldrun-nfs",
+            "NETWORK_ID": "projects/test-project/global/networks/foldrun-network",
             "AGENT_SA_EMAIL": "foldrun-agent-sa@test-project.iam.gserviceaccount.com",
             "PIPELINES_SA_EMAIL": "pipelines-sa@test-project.iam.gserviceaccount.com",
             "BUILD_TARGET": build_target,
@@ -1635,21 +1639,42 @@ def test_dockerignore_recursively_excludes_nested_secrets_and_env_files():
         assert required in dockerignore_lines, f".dockerignore missing recursive rule {required!r}"
 
 
-def test_deploy_all_and_cloudbuild_forward_storage_backend_override(tmp_path: Path):
-    """STORAGE_BACKEND override propagates through both Cloud Build and local runners."""
+def test_deploy_all_and_cloudbuild_forward_hyperdisk_and_vpc_without_filestore(tmp_path: Path):
+    """Hyperdisk ML overrides & VPC_NETWORK propagate through Cloud Build and local runners; Filestore/STORAGE_BACKEND removed."""
     cfg = yaml.safe_load(CLOUDBUILD_YAML_PATH.read_text(encoding="utf-8"))
     deploy_agent_step = next(s for s in cfg["steps"] if s["id"] == "deploy-agent-runtime")
-    assert "STORAGE_BACKEND=${_STORAGE_BACKEND}" in deploy_agent_step["env"]
-    assert "_STORAGE_BACKEND" in cfg["substitutions"]
-    for removed in ("_MSA_EXECUTION_BACKEND", "_PREDICT_EXECUTION_BACKEND"):
+    for required_env in (
+        "HYPERDISK_ML_DISK_NAME=${_HYPERDISK_ML_DISK_NAME}",
+        "HYPERDISK_ML_SIZE_GB=${_HYPERDISK_ML_SIZE_GB}",
+        "HYPERDISK_ML_THROUGHPUT_MBPS=${_HYPERDISK_ML_THROUGHPUT_MBPS}",
+        "ALLOW_DISKLESS_CORE_MODE=${_ALLOW_DISKLESS_CORE_MODE}",
+    ):
+        assert required_env in deploy_agent_step["env"]
+    for required_sub in (
+        "_HYPERDISK_ML_DISK_NAME",
+        "_HYPERDISK_ML_SIZE_GB",
+        "_HYPERDISK_ML_THROUGHPUT_MBPS",
+        "_ALLOW_DISKLESS_CORE_MODE",
+    ):
+        assert required_sub in cfg["substitutions"]
+    for removed in (
+        "_FILESTORE_ID",
+        "_FILESTORE_LOCATION",
+        "_STORAGE_BACKEND",
+        "_MSA_EXECUTION_BACKEND",
+        "_PREDICT_EXECUTION_BACKEND",
+    ):
         assert removed not in cfg["substitutions"]
 
     override_env = {
-        "STORAGE_BACKEND": "nfs",
+        "HYPERDISK_ML_DISK_NAME": "psp-ref-db-20261214-180000",
+        "HYPERDISK_ML_SIZE_GB": "auto",
+        "HYPERDISK_ML_THROUGHPUT_MBPS": "1600",
+        "ALLOW_DISKLESS_CORE_MODE": "true",
     }
 
-    # 1. Default --runner=cloudbuild forwards _STORAGE_BACKEND substitution
-    cb_dir = tmp_path / "cb_backends"
+    # 1. Default --runner=cloudbuild forwards Hyperdisk ML substitutions
+    cb_dir = tmp_path / "cb_hyperdisk"
     cb_dir.mkdir()
     res_cb, cb_args, _ = _run_deploy_all(
         cb_dir,
@@ -1660,12 +1685,15 @@ def test_deploy_all_and_cloudbuild_forward_storage_backend_override(tmp_path: Pa
     subs_raw = _flag_value(cb_args, "--substitutions")
     assert subs_raw is not None
     subs = _parse_substitutions_flag(subs_raw)
-    assert subs["_STORAGE_BACKEND"] == "nfs"
-    assert "_MSA_EXECUTION_BACKEND" not in subs
-    assert "_PREDICT_EXECUTION_BACKEND" not in subs
+    assert subs["_HYPERDISK_ML_DISK_NAME"] == "psp-ref-db-20261214-180000"
+    assert subs["_HYPERDISK_ML_SIZE_GB"] == "auto"
+    assert subs["_HYPERDISK_ML_THROUGHPUT_MBPS"] == "1600"
+    assert subs["_ALLOW_DISKLESS_CORE_MODE"] == "true"
+    for removed in ("_FILESTORE_ID", "_FILESTORE_LOCATION", "_STORAGE_BACKEND"):
+        assert removed not in subs
 
-    # 2. --runner=local passes STORAGE_BACKEND override to deploy-agent.sh -> --update-env-vars
-    local_dir = tmp_path / "local_backends"
+    # 2. --runner=local passes VPC_NETWORK & Hyperdisk ML overrides to deploy-agent.sh -> --update-env-vars
+    local_dir = tmp_path / "local_hyperdisk"
     local_dir.mkdir()
     res_local, _, local_mocks = _run_deploy_all(
         local_dir,
@@ -1684,22 +1712,43 @@ def test_deploy_all_and_cloudbuild_forward_storage_backend_override(tmp_path: Pa
     assert uvx_calls, "Expected deploy-agent.sh to invoke uvx deploy"
     env_flag = _flag_value(uvx_calls[0]["argv"], "--update-env-vars")
     assert env_flag is not None
-    assert "STORAGE_BACKEND=nfs" in env_flag
-    assert "MSA_EXECUTION_BACKEND=" not in env_flag
-    assert "PREDICT_EXECUTION_BACKEND=" not in env_flag
+    assert "VPC_NETWORK=projects/test-project/global/networks/foldrun-network" in env_flag
+    assert "HYPERDISK_ML_DISK_NAME=psp-ref-db-20261214-180000" in env_flag
+    assert "HYPERDISK_ML_SIZE_GB=auto" in env_flag
+    assert "HYPERDISK_ML_THROUGHPUT_MBPS=1600" in env_flag
+    assert "ALLOW_DISKLESS_CORE_MODE=true" in env_flag
+    assert "FILESTORE_ID=" not in env_flag
+    assert "STORAGE_BACKEND=" not in env_flag
 
 
 @pytest.mark.parametrize(
-    ("env_key", "bad_val", "err_match"),
+    ("env_key", "bad_val"),
     [
-        ("STORAGE_BACKEND", "hyperdisk_ml", "Invalid STORAGE_BACKEND"),
-        ("STORAGE_BACKEND", "nfs,EVIL=1", "Invalid STORAGE_BACKEND"),
+        ("HYPERDISK_ML_DISK_NAME", "psp-ref-db,EVIL=1"),
+        ("HYPERDISK_ML_DISK_NAME", "psp-ref-db;EVIL=1"),
+        ("HYPERDISK_ML_DISK_NAME", "psp-ref-db\nEVIL=1"),
+        ("HYPERDISK_ML_DISK_NAME", "UPPERCASE-DISK"),
+        ("HYPERDISK_ML_DISK_NAME", "zones/us-central1-a/disks/ref-db"),
+        ("HYPERDISK_ML_SIZE_GB", "2000,EVIL=1"),
+        ("HYPERDISK_ML_SIZE_GB", "2000;EVIL=1"),
+        ("HYPERDISK_ML_SIZE_GB", "2000\nEVIL=1"),
+        ("HYPERDISK_ML_SIZE_GB", "0"),
+        ("HYPERDISK_ML_SIZE_GB", "not-a-size"),
+        ("HYPERDISK_ML_THROUGHPUT_MBPS", "1200,EVIL=1"),
+        ("HYPERDISK_ML_THROUGHPUT_MBPS", "1200;EVIL=1"),
+        ("HYPERDISK_ML_THROUGHPUT_MBPS", "1200\nEVIL=1"),
+        ("HYPERDISK_ML_THROUGHPUT_MBPS", "0"),
+        ("HYPERDISK_ML_THROUGHPUT_MBPS", "fast"),
+        ("ALLOW_DISKLESS_CORE_MODE", "true,EVIL=1"),
+        ("ALLOW_DISKLESS_CORE_MODE", "true;EVIL=1"),
+        ("ALLOW_DISKLESS_CORE_MODE", "true\nEVIL=1"),
+        ("ALLOW_DISKLESS_CORE_MODE", "maybe"),
     ],
 )
-def test_deploy_scripts_reject_invalid_storage_backend_env_vars(
-    tmp_path: Path, env_key: str, bad_val: str, err_match: str
+def test_deploy_scripts_reject_invalid_hyperdisk_env_vars_and_delimiter_injection(
+    tmp_path: Path, env_key: str, bad_val: str
 ):
-    """deploy-all.sh and scripts/ci/deploy-agent.sh reject unallowlisted STORAGE_BACKEND overrides."""
+    """deploy-all.sh and scripts/ci/deploy-agent.sh reject invalid/injected Hyperdisk ML env vars (CWE-88)."""
     cb_dir = tmp_path / "cb_bad"
     cb_dir.mkdir()
     res_cb, _, _ = _run_deploy_all(
@@ -1708,7 +1757,7 @@ def test_deploy_scripts_reject_invalid_storage_backend_env_vars(
         extra_env={env_key: bad_val},
     )
     assert res_cb.returncode != 0
-    assert err_match in res_cb.stderr
+    assert env_key in res_cb.stderr
 
     local_dir = tmp_path / "local_bad"
     local_dir.mkdir()
@@ -1720,7 +1769,7 @@ def test_deploy_scripts_reject_invalid_storage_backend_env_vars(
         "REGION": "us-central1",
         "BUCKET_NAME": "test-bucket",
         "DATABASES_BUCKET": "test-dbs-bucket",
-        "FILESTORE_ID": "test-nfs",
+        "NETWORK_ID": "projects/test-project/global/networks/foldrun-network",
         "AGENT_SA_EMAIL": "foldrun-agent-sa@test-project.iam.gserviceaccount.com",
         "PIPELINES_SA_EMAIL": "pipelines-sa@test-project.iam.gserviceaccount.com",
         "BUILD_TARGET": "agent",
@@ -1736,8 +1785,83 @@ def test_deploy_scripts_reject_invalid_storage_backend_env_vars(
         check=False,
     )
     assert res_agent.returncode != 0
-    assert err_match in res_agent.stderr
+    assert env_key in res_agent.stderr
     assert _read_jsonl(mocks["uvx_log"]) == []
+
+
+@pytest.mark.parametrize(
+    ("steps_arg", "expected_hydrate_source", "expect_data_no_hydrate"),
+    [
+        ("convert,hydrate", "test-project-foldrun-gdbs", False),
+        ("data,hydrate", "test-project-foldrun-gdbs", True),
+        ("hydrate", "other-bucket", False),
+    ],
+)
+def test_deploy_all_hydrate_source_bucket_precedence(
+    tmp_path: Path,
+    steps_arg: str,
+    expected_hydrate_source: str,
+    expect_data_no_hydrate: bool,
+):
+    """--steps convert,hydrate and data,hydrate hydrate from DATABASES_BUCKET; standalone hydrate honors GCS_SOURCE_BUCKET."""
+    case_dir = tmp_path / steps_arg.replace(",", "_")
+    case_dir.mkdir()
+    mocks = _setup_mock_bin(case_dir)
+    app_dir = _copy_isolated_app(case_dir)
+
+    uv_log = case_dir / "uv.jsonl"
+    mock_uv = mocks["bin_dir"] / "uv"
+    mock_uv.write_text(
+        "#!/usr/bin/env bash\n"
+        'python3 -c \'import json,os,sys; open(sys.argv[1],"a").write('
+        'json.dumps({"argv":sys.argv[2:]})+"\\n")\' '
+        f'"{uv_log}" "$@"\n',
+        encoding="utf-8",
+    )
+    mock_uv.chmod(0o755)
+
+    env = {
+        "PATH": f"{mocks['bin_dir']}:/usr/bin:/bin",
+        "HOME": str(case_dir),
+        "GCS_SOURCE_BUCKET": "other-bucket",
+        "FOLDRUN_VIEWER_URL": "https://foldrun-viewer.example.com",
+        "AGENT_RUNTIME_ID": "projects/123/locations/us-central1/reasoningEngines/456",
+    }
+    res = subprocess.run(
+        [
+            "bash",
+            str(app_dir / "deploy-all.sh"),
+            "test-project",
+            "us-central1",
+            "--steps",
+            steps_arg,
+        ],
+        cwd=app_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+
+    uv_calls = _read_jsonl(uv_log)
+    hydrate_calls = [
+        c["argv"]
+        for c in uv_calls
+        if "scripts/setup_data.py" in c["argv"] and "--hydrate" in c["argv"]
+    ]
+    assert len(hydrate_calls) == 1, f"Expected 1 hydrate call, got: {uv_calls}"
+    assert _flag_value(hydrate_calls[0], "--source-bucket") == expected_hydrate_source
+
+    if expect_data_no_hydrate:
+        data_calls = [
+            c["argv"]
+            for c in uv_calls
+            if "scripts/setup_data.py" in c["argv"] and "--hydrate" not in c["argv"]
+        ]
+        assert len(data_calls) == 1, f"Expected 1 data call, got: {uv_calls}"
+        assert "--no-hydrate" in data_calls[0]
+        assert _flag_value(data_calls[0], "--source-bucket") == "other-bucket"
 
 
 def test_kfp_components_avoid_metadata_preserving_shutil_copies():

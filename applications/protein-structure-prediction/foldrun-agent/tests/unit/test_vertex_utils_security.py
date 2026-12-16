@@ -189,9 +189,8 @@ class TestGetPipelineJobSecurity:
             region="us-central1",
             bucket_name="my-bucket",
             databases_bucket_name="my-dbs",
-            filestore_id="nfs",
-            filestore_ip="10.0.0.2",
-            filestore_network="default",
+            vpc_network="default",
+            hyperdisk_ml_disk_name="psp-ref-db-20261214-000000",
         )
         full_num_id = "projects/123456789012/locations/us-central1/pipelineJobs/boltz2-inference-pipeline-2026"
         with patch("foldrun_app.core.base_tool._ensure_clients"):

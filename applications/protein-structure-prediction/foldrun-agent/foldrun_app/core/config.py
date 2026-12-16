@@ -54,20 +54,16 @@ class CoreConfig:
         self._validate()
 
     def _validate(self):
-        """Validate required shared environment variables and execution backends.
+        """Validate required shared environment variables and Hyperdisk ML settings.
 
         GCP_PROJECT_ID and GCP_REGION can be provided by Agent Runtime as
         GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION respectively.
         """
-        storage_backend = self.storage_backend
-
         required_checks = {
             "GCP_PROJECT_ID": ("GCP_PROJECT_ID", "GOOGLE_CLOUD_PROJECT"),
             "GCP_REGION": ("GCP_REGION", "GOOGLE_CLOUD_LOCATION"),
             "GCS_BUCKET_NAME": ("GCS_BUCKET_NAME",),
         }
-        if storage_backend == "nfs":
-            required_checks["FILESTORE_ID"] = ("FILESTORE_ID",)
 
         missing = []
         for name, alternatives in required_checks.items():
@@ -77,17 +73,12 @@ class CoreConfig:
         if missing:
             raise ValueError(f"Missing required environment variables: {', '.join(missing)}")
 
-        from foldrun_app.core.batch import (
-            ensure_readonly_nfs_mount_options,
-            parse_nfs_mount_options,
-        )
-
-        _ = self.nfs_read_ahead_kb
-        raw_nfs_opts = os.getenv("NFS_MOUNT_OPTIONS")
-        if raw_nfs_opts is not None:
-            parse_nfs_mount_options(raw_nfs_opts)
-        parse_nfs_mount_options(self.nfs_mount_options)
-        ensure_readonly_nfs_mount_options(self.nfs_mount_options)
+        _ = self.hyperdisk_ml_disk_name
+        _ = self.hyperdisk_ml_size_gb
+        _ = self.hyperdisk_ml_throughput_mbps
+        _ = self.hyperdisk_mount_point
+        _ = self.hyperdisk_read_ahead_kb
+        _ = self.allow_diskless_core_mode
 
         logger.info("Configuration validation successful")
 
@@ -159,33 +150,118 @@ class CoreConfig:
         return val or f"batch-msa-sa@{self._resolve_sa_project_id()}.iam.gserviceaccount.com"
 
     @property
-    def filestore_id(self) -> str:
-        return os.getenv("FILESTORE_ID") or ""
-
-    @property
-    def filestore_location(self) -> str:
-        """Optional explicit Filestore location (region for REGIONAL/ENTERPRISE, zone for BASIC/ZONAL)."""
-        return os.getenv("FILESTORE_LOCATION", "")
-
-    @property
-    def filestore_ip(self) -> str | None:
-        return os.getenv("FILESTORE_IP")
-
-    @property
-    def filestore_network(self) -> str | None:
-        return os.getenv("FILESTORE_NETWORK")
+    def vpc_network(self) -> str:
+        """VPC network resource path or name for Cloud Batch worker VMs."""
+        raw = (os.getenv("VPC_NETWORK") or "").strip() or (os.getenv("NETWORK_ID") or "").strip()
+        if raw:
+            return raw
+        return (
+            f"projects/{self.project_id}/global/networks/foldrun-network" if self.project_id else ""
+        )
 
     @property
     def network_project_number(self) -> str | None:
         return os.getenv("NETWORK_PROJECT_NUMBER")
 
     @property
-    def nfs_share(self) -> str:
-        return os.getenv("NFS_SHARE", "/datasets")
+    def hyperdisk_ml_disk_name(self) -> str:
+        """Optional explicit Zonal Hyperdisk ML disk name pin (RFC-1035)."""
+        raw = (os.getenv("HYPERDISK_ML_DISK_NAME") or "").strip()
+        if not raw:
+            return ""
+        from foldrun_app.core.hyperdisk import validate_hyperdisk_disk_name
+
+        return validate_hyperdisk_disk_name(raw)
 
     @property
-    def nfs_mount_point(self) -> str:
-        return os.getenv("NFS_MOUNT_POINT", "/mnt/nfs/foldrun")
+    def hyperdisk_ml_size_gb(self) -> int | str:
+        """Hyperdisk ML capacity in GiB (4..65536) or ``'auto'`` (default: 2000)."""
+        from foldrun_app.core.hyperdisk import parse_hyperdisk_size_gb
+
+        return parse_hyperdisk_size_gb(
+            os.getenv("HYPERDISK_ML_SIZE_GB"),
+            label="HYPERDISK_ML_SIZE_GB",
+        )
+
+    @property
+    def hyperdisk_ml_throughput_mbps(self) -> int:
+        """Hyperdisk ML provisioned throughput in MiB/s (default: 1200)."""
+        from foldrun_app.core.hyperdisk import (
+            DEFAULT_HYPERDISK_THROUGHPUT_MBPS,
+            MAX_HYPERDISK_THROUGHPUT_MBPS,
+            MIN_HYPERDISK_THROUGHPUT_MBPS,
+            validate_hyperdisk_sizing,
+        )
+
+        raw = os.getenv("HYPERDISK_ML_THROUGHPUT_MBPS")
+        if raw is None or not raw.strip():
+            val = DEFAULT_HYPERDISK_THROUGHPUT_MBPS
+        else:
+            try:
+                val = int(raw.strip())
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid HYPERDISK_ML_THROUGHPUT_MBPS={raw!r}: expected an integer "
+                    f"between {MIN_HYPERDISK_THROUGHPUT_MBPS} and {MAX_HYPERDISK_THROUGHPUT_MBPS}."
+                ) from exc
+
+        _, validated_tp = validate_hyperdisk_sizing(
+            self.hyperdisk_ml_size_gb,
+            val,
+            throughput_label="HYPERDISK_ML_THROUGHPUT_MBPS",
+        )
+        return validated_tp
+
+    @property
+    def hyperdisk_mount_point(self) -> str:
+        """Host mount path for Zonal Hyperdisk ML on Cloud Batch VMs."""
+        from batch_runner.batch_launcher import validate_mount_path
+        from foldrun_app.core.hyperdisk import HYPERDISK_MOUNT_POINT
+
+        val = (os.getenv("HYPERDISK_MOUNT_POINT") or "").strip() or HYPERDISK_MOUNT_POINT
+        return validate_mount_path(val, "HYPERDISK_MOUNT_POINT")
+
+    @property
+    def hyperdisk_read_ahead_kb(self) -> int:
+        """Linux BDI/block-queue read_ahead_kb for Hyperdisk ML mounts (bounded 128..65536)."""
+        from batch_runner.batch_launcher import (
+            DEFAULT_HYPERDISK_READ_AHEAD_KB,
+            MAX_HYPERDISK_READ_AHEAD_KB,
+            MIN_HYPERDISK_READ_AHEAD_KB,
+        )
+
+        raw = os.getenv("HYPERDISK_READ_AHEAD_KB")
+        if raw is None or not raw.strip():
+            return DEFAULT_HYPERDISK_READ_AHEAD_KB
+        try:
+            val = int(raw.strip())
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid HYPERDISK_READ_AHEAD_KB={raw!r}: expected an integer between "
+                f"{MIN_HYPERDISK_READ_AHEAD_KB} and {MAX_HYPERDISK_READ_AHEAD_KB}."
+            ) from exc
+        if not (MIN_HYPERDISK_READ_AHEAD_KB <= val <= MAX_HYPERDISK_READ_AHEAD_KB):
+            raise ValueError(
+                f"Invalid HYPERDISK_READ_AHEAD_KB={val}: must be between "
+                f"{MIN_HYPERDISK_READ_AHEAD_KB} and {MAX_HYPERDISK_READ_AHEAD_KB} inclusive."
+            )
+        return val
+
+    @property
+    def allow_diskless_core_mode(self) -> bool:
+        """Allow MSA jobs to run without an active Hyperdisk ML volume (weights-only core mode)."""
+        raw = os.getenv("ALLOW_DISKLESS_CORE_MODE")
+        if raw is None or not raw.strip():
+            return False
+        norm = raw.strip().lower()
+        if norm in ("1", "true", "yes"):
+            return True
+        if norm in ("0", "false", "no"):
+            return False
+        raise ValueError(
+            f"Invalid ALLOW_DISKLESS_CORE_MODE={raw!r}: expected a boolean "
+            "('true'/'false', '1'/'0', or 'yes'/'no')."
+        )
 
     @property
     def viewer_url(self) -> str:
@@ -196,39 +272,6 @@ class CoreConfig:
     def dws_max_wait_hours(self) -> int:
         """Max hours DWS FLEX_START will wait per task for GPU provisioning."""
         return int(os.getenv("DWS_MAX_WAIT_HOURS", "168"))  # 7 days default
-
-    @property
-    def storage_backend(self) -> str:
-        """Reference database storage backend ('nfs' in Phase 1)."""
-        val = ((os.getenv("STORAGE_BACKEND") or "").strip() or "nfs").lower()
-        allowed = {"nfs"}
-        if val not in allowed:
-            raise ValueError(f"Invalid STORAGE_BACKEND={val!r}. Allowed values: {sorted(allowed)}.")
-        return val
-
-    @property
-    def nfs_mount_options(self) -> str:
-        """Comma-separated NFSv3 mount options for Cloud Batch Filestore mounts."""
-        default_opts = "vers=3,nconnect=7,rsize=1048576,wsize=524288,hard,timeo=600,retrans=3"
-        return (os.getenv("NFS_MOUNT_OPTIONS") or "").strip() or default_opts
-
-    @property
-    def nfs_read_ahead_kb(self) -> int:
-        """Linux BDI read_ahead_kb for tuned NFS mounts (bounded 128..65536)."""
-        raw = os.getenv("NFS_READ_AHEAD_KB")
-        if raw is None or not raw.strip():
-            return 15360
-        try:
-            val = int(raw.strip())
-        except ValueError as exc:
-            raise ValueError(
-                f"Invalid NFS_READ_AHEAD_KB={raw!r}: expected an integer between 128 and 65536."
-            ) from exc
-        if not (128 <= val <= 65536):
-            raise ValueError(
-                f"Invalid NFS_READ_AHEAD_KB={val}: must be between 128 and 65536 inclusive."
-            )
-        return val
 
     @property
     def batch_launcher_image(self) -> str:
@@ -320,6 +363,7 @@ class CoreConfig:
             "region": self.region,
             "zone": self.zone,
             "bucket_name": self.bucket_name,
-            "filestore_id": self.filestore_id,
+            "vpc_network": self.vpc_network,
+            "hyperdisk_ml_disk_name": self.hyperdisk_ml_disk_name,
             "supported_gpus": self.supported_gpus,
         }

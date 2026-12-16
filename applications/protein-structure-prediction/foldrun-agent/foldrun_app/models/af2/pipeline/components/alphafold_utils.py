@@ -330,7 +330,7 @@ def _run_single_sequence_fallback(
 ) -> tuple[dict, dict[str, int]]:
     """Generates single-sequence template-free features when reference databases are missing."""
     logger.warning(
-        "Reference sequence databases not found on NFS; falling back to single-sequence "
+        "Reference sequence databases not found; falling back to single-sequence "
         "template-free feature generation (core mode)."
     )
     os.makedirs(msa_output_path, exist_ok=True)
@@ -688,7 +688,7 @@ def _run_parallel_single_chain(
     shared_msa_tmp_dir: str | None = None,
     total_cpus: int | None = None,
 ) -> tuple[dict, dict[str, int]]:
-    """Run AF2 MSA + template searches concurrently for one chain with shared NFS cache reuse."""
+    """Run AF2 MSA + template searches concurrently for one chain with shared MSA cache reuse."""
     os.makedirs(chain_msa_dir, exist_ok=True)
     sequence = sequence.strip().upper()
     num_res = len(sequence)
@@ -992,7 +992,7 @@ def run_data_pipeline(
     shared_msa_cache_dir: str | None = None,
     shared_msa_tmp_dir: str | None = None,
 ) -> tuple[dict, dict[str, int]]:
-    """Runs AlphaFold data pipeline with parallel MSA searches and shared NFS cache reuse."""
+    """Runs AlphaFold data pipeline with parallel MSA searches and shared MSA cache reuse."""
     if not _has_af2_raw_databases(
         run_multimer_system=run_multimer_system,
         use_small_bfd=use_small_bfd,

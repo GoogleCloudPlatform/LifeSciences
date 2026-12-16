@@ -70,5 +70,5 @@ RUN boltz predict --help >/dev/null \
     && python3 -m kfp.dsl.executor_main --help >/dev/null \
     && python3 -c "import os, boltz, certifi, batch_runner.cli, google.cloud.storage, kfp, torch; assert os.geteuid() == 10001; assert os.access(os.getcwd(), os.W_OK); assert tuple(int(x) for x in certifi.__version__.split('.')) >= (2026, 10, 19)"
 
-# Do NOT bake in weights — they are staged from GCS or NFS at runtime
-# Do NOT bake in databases — they are mounted read-only via NFS at runtime
+# Do NOT bake in weights — they are staged from GCS at runtime
+# Do NOT bake in databases — they are mounted read-only via Zonal Hyperdisk ML at runtime

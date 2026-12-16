@@ -2,7 +2,7 @@
 
 Use this guide when deploying the Protein Structure Prediction Agent to a new GCP project and an existing
 deployment has already downloaded the genomic databases. Restoring from
-GCS takes ~15 minutes vs 2-4 hours for a fresh internet download.
+GCS and hydrating Zonal Hyperdisk ML takes ~10–15 minutes vs 2–4 hours for a fresh internet download.
 
 ## Prerequisites
 
@@ -16,13 +16,15 @@ GCS takes ~15 minutes vs 2-4 hours for a fresh internet download.
 
 ```
 Step 1: Create the new GCP project and link billing
-Step 2: Run --steps infra  →  provisions all infrastructure and service accounts
+Step 2: Run --steps infra  →  provisions Zero-PSA VPC, GCS buckets, IAM, Cloud Run
 Step 3: Grant the new project read access to the source databases bucket
 Step 4: Run --steps build  →  builds containers and deploys the agent
-Step 5: Run --steps data   →  restores databases from GCS (~15 min)
+Step 5: Run --steps data   →  copies databases to GCS + hydrates Zonal Hyperdisk ML (~10–15 min)
 ```
 
 Steps 4 and 5 can be combined into a single `--steps build,data` invocation.
+
+*(For an existing project that already has databases in `gs://{project}-foldrun-gdbs/`, you can hydrate or rebuild a fresh Zonal Hyperdisk ML volume directly in ~5–10 minutes with `./deploy-all.sh YOUR_PROJECT_ID us-central1 --steps hydrate`.)*
 
 ---
 
@@ -50,22 +52,21 @@ From the `applications/protein-structure-prediction/` directory:
 ./deploy-all.sh YOUR_NEW_PROJECT_ID us-central1 --steps infra
 ```
 
-This uses Terraform to create all required GCP resources including:
-- VPC network and Filestore NFS instance
-- GCS buckets (pipeline data and database backups)
+This uses Terraform to create all required GCP resources (with **Zero Filestore** and **Zero VPC PSA peering**):
+- VPC network, subnet, firewall rules, and Cloud NAT
+- GCS buckets (`{project}-foldrun-data` for pipeline outputs/caches and `{project}-foldrun-gdbs` for canonical databases & weights)
 - Artifact Registry repository
-- Service accounts with appropriate IAM roles
-- Cloud Run service (viewer)
-- Cloud Run Job (prediction analysis)
+- Least-privilege service accounts with IAM roles
+- Cloud Run service (viewer) and Cloud Run Job (prediction analysis)
 
-**Wait for this to complete before proceeding to Step 3.** The batch compute
+**Wait for this to complete before proceeding to Step 3.** The `batch-compute-sa`
 service account must exist before the sharing grant can be applied.
 
 ---
 
 ## Step 3: Grant Database Bucket Access
 
-The database restore uses Cloud Batch jobs that run as the new project's
+The database restore and hydration jobs run on Cloud Batch as the new project's
 `batch-compute-sa` service account. Grant it read access to the source
 project's databases bucket:
 
@@ -122,43 +123,47 @@ The bucket-level IAM binding persists after the project-level override is remove
 
 ---
 
-## Step 4 + 5: Build and Restore
+## Step 4 + 5: Build, Restore to GCS & Hydrate Zonal Hyperdisk ML
 
-Run build (containers + agent) and data (database restore) together:
+Run build (containers + agent) and data (GCS restore + automatic Zonal Hyperdisk ML hydration) together:
 
 ```bash
 GCS_SOURCE_BUCKET=SOURCE_PROJECT_ID-foldrun-gdbs \
 ./deploy-all.sh YOUR_NEW_PROJECT_ID us-central1 --steps build,data
 ```
 
-`GCS_SOURCE_BUCKET` tells the data step to restore from GCS instead of
-downloading from the internet. The restore uses `gcloud storage rsync` to copy
-each database directory from the source bucket to the new project's NFS
-Filestore via Cloud Batch.
+`GCS_SOURCE_BUCKET` tells `--steps data` to copy each database directly from
+`gs://SOURCE_PROJECT_ID-foldrun-gdbs/` into `gs://YOUR_NEW_PROJECT_ID-foldrun-gdbs/`
+via parallel Cloud Batch GCS-to-GCS `gcloud storage rsync` jobs (zero ephemeral staging disk needed).
+Once all copy jobs finish, `setup_data.py` automatically creates, formats (`ext4` + `e2fsck`),
+populates, and seals a versioned Zonal Hyperdisk ML (`READ_ONLY_MANY`) disk (`psp-ref-db-<YYYYMMDD-HHMMSS>`,
+default `2,000 GiB` + `1,200 MiB/s`, `~$304/mo`) in `us-central1-a` containing all MSA/template reference databases.
 
 ### What gets restored
 
-All databases present in the source bucket are restored, typically:
+All databases present in the source bucket are synced to `gs://YOUR_NEW_PROJECT_ID-foldrun-gdbs/`:
 
-| Path | Content | Models |
-|------|---------|--------|
-| `uniref90/` | UniRef90 FASTA | AF2, OF3, Boltz-2 |
-| `mgnify/` | MGnify clusters | AF2, OF3, Boltz-2 |
-| `pdb_seqres/` | PDB sequences | AF2, OF3 |
-| `pdb_mmcif/` | PDB CIF structures | AF2, OF3 |
-| `uniprot/` | UniProt FASTA | AF2, OF3 |
-| `alphafold2/params/` | AF2 model weights | AF2 |
-| `small_bfd/` | Small BFD database | AF2 |
-| `pdb70/` | PDB70 HHsuite DB | AF2 |
-| `of3/params/` | OF3 model weights | OF3 |
-| `of3/ccd/` | Chemical Component Dict | OF3 |
-| `rfam/` | Rfam RNA database | OF3 |
-| `rnacentral/` | RNAcentral RNA database | OF3 |
-| `boltz2/cache/` | Boltz-2 weights + CCD | Boltz-2 |
+| Path | Content | Models | Storage Plane at Inference |
+|------|---------|--------|---------------------------|
+| `uniref90/` | UniRef90 FASTA (+ optional MMseqs2) | AF2, OF3, Boltz-2, ESMFold 2 | Hydrated to Zonal Hyperdisk ML (`:ro`) |
+| `mgnify/` | MGnify clusters (+ optional MMseqs2) | AF2, OF3, Boltz-2, ESMFold 2 | Hydrated to Zonal Hyperdisk ML (`:ro`) |
+| `pdb_seqres/` | PDB sequences | AF2, OF3 | Hydrated to Zonal Hyperdisk ML (`:ro`) |
+| `pdb_mmcif/` | PDB CIF structures | AF2, OF3 | Hydrated to Zonal Hyperdisk ML (`:ro`) |
+| `uniprot/` | UniProt FASTA | AF2, OF3 | Hydrated to Zonal Hyperdisk ML (`:ro`) |
+| `small_bfd/` | Small BFD database (+ optional MMseqs2) | AF2 | Hydrated to Zonal Hyperdisk ML (`:ro`) |
+| `pdb70/` | PDB70 HHsuite DB | AF2 | Hydrated to Zonal Hyperdisk ML (`:ro`) |
+| `rfam/` | Rfam RNA database | OF3 | Hydrated to Zonal Hyperdisk ML (`:ro`) |
+| `rnacentral/` | RNAcentral RNA database | OF3 | Hydrated to Zonal Hyperdisk ML (`:ro`) |
+| `alphafold2/params/` | AF2 model weights | AF2 | GCS-only (staged by GPU Predict) |
+| `of3/params/` | OF3 model weights | OF3 | GCS-only (staged by GPU Predict) |
+| `of3/ccd/` | Chemical Component Dict | OF3 | GCS-only (staged by GPU Predict) |
+| `boltz2/cache/` | Boltz-2 weights + `mols.tar` | Boltz-2 | GCS-only (staged by GPU Predict) |
+| `esmfold2/` | ESMFold 2 / Fast safetensors + `ccd.pkl` | ESMFold 2 | GCS-only (staged by GPU Predict) |
 
-### Monitoring restore progress
+### Monitoring restore & hydration progress
 
-Restore jobs run as Cloud Batch jobs in the background. Monitor progress:
+Restore and hydration jobs run on Cloud Batch and are waited on automatically by `--steps data`.
+You can also monitor them in parallel:
 
 ```bash
 gcloud batch jobs list \
@@ -168,28 +173,29 @@ gcloud batch jobs list \
 
 Or view in the [Cloud Batch console](https://console.cloud.google.com/batch/jobs).
 
-Typical restore time: **~15 minutes** (internal GCP network, no egress costs
-when source and destination are in the same region).
+Typical total time: **~10–15 minutes** (internal GCP network, zero egress costs when source and destination buckets are in the same region).
 
 ---
 
 ## Step 6: Verify
 
 ```bash
-./check-status.sh YOUR_NEW_PROJECT_ID
+./check-status.sh YOUR_NEW_PROJECT_ID us-central1
 ```
 
 Expected output when complete:
 
 ```
-✅ [Terraform] Infrastructure provisioned
+✅ [Terraform] Infrastructure is initialized
+✅ [Storage] Bucket YOUR_NEW_PROJECT_ID-foldrun-data created
 ✅ [Cloud Run] foldrun-viewer service is deployed and active
 ✅ [Cloud Run] foldrun-analysis-job is deployed
 ✅ [Agent Platform] Protein Structure Prediction Agent Runtime is deployed
-✅ [Data] Databases present (13 folders)
+✅ [Data] Databases present (14 folders)
    ✅ AF2 core databases (uniref90 etc.)
    ✅ OF3 weights + CCD
    ✅ Boltz-2 cache (weights + mols)
+✅ [Hyperdisk ML] Active READ_ONLY_MANY disk 'psp-ref-db-YYYYMMDD-HHMMSS' in us-central1-a (2000 GiB, 1200 MiB/s, status=READY)
 ```
 
 ---
@@ -205,9 +211,8 @@ Expected output when complete:
     --role="roles/storage.objectViewer"
   ```
 
-- The restore also automatically backs up the databases to the new project's
-  own GCS bucket (`YOUR_NEW_PROJECT_ID-foldrun-gdbs`) so future rebuilds can
-  restore from the new project's bucket without needing access to the original.
+- The restore populates the new project's own canonical GCS bucket (`YOUR_NEW_PROJECT_ID-foldrun-gdbs`)
+  so future Hyperdisk ML refreshes (`./deploy-all.sh YOUR_NEW_PROJECT_ID us-central1 --steps hydrate`)
+  never require ongoing access to the original project.
 
-- If source and destination projects are in different regions, add a
-  `--location` flag to match both and avoid inter-region egress costs.
+- If source and destination projects are in different regions, match deployment regions to avoid inter-region GCS transfer costs.

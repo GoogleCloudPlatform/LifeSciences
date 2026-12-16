@@ -45,14 +45,19 @@ __all__ = [
     "af2_features_cache_prefix",
     "chain_sequence_hash",
     "copy_blob",
+    "download_bounded_blob",
+    "download_bounded_uri",
     "download_file",
     "download_prefix",
     "gcs_blob_exists",
     "parse_gcs_uri",
+    "promote_staged_prefix_blobs",
     "protein_msa_cache_uri",
     "rna_msa_cache_uri",
+    "safe_delete_blob",
     "safe_extract_tar",
     "upload_file_atomic",
+    "upload_text_blob",
 ]
 
 
@@ -268,6 +273,136 @@ def copy_blob(src_uri: str, dst_uri: str, *, client: Any | None = None) -> None:
     dst_bucket = storage_client.bucket(dst_bucket_name)
     src_blob = src_bucket.blob(src_blob_name)
     src_bucket.copy_blob(src_blob, dst_bucket, dst_blob_name)
+
+
+def upload_text_blob(
+    gcs_uri: str,
+    text: str,
+    *,
+    client: Any | None = None,
+    content_type: str = "application/json",
+    if_not_exists: bool = False,
+) -> None:
+    """Upload a UTF-8 text payload to ``gcs_uri`` with optional write-once precondition."""
+    bkt_name, blob_name = parse_gcs_uri(gcs_uri)
+    storage_client = _get_storage_client(client)
+    kwargs: dict[str, Any] = {"if_generation_match": 0} if if_not_exists else {}
+    storage_client.bucket(bkt_name).blob(blob_name).upload_from_string(
+        text, content_type=content_type, **kwargs
+    )
+
+
+def download_bounded_blob(blob_meta: Any, source_desc: str, *, max_bytes: int) -> bytes:
+    """Download a GCS blob with pre- and post-read size caps and generation pinning."""
+    size = getattr(blob_meta, "size", None)
+    if isinstance(size, int) and size > max_bytes:
+        raise ValueError(f"{source_desc} ({size} bytes) exceeds safety limit ({max_bytes} bytes).")
+    gen = getattr(blob_meta, "generation", None)
+    dl_kwargs: dict[str, Any] = {"start": 0, "end": max_bytes - 1}
+    if isinstance(gen, int):
+        dl_kwargs["if_generation_match"] = gen
+    data = blob_meta.download_as_bytes(**dl_kwargs)
+    if len(data) > max_bytes:
+        raise ValueError(
+            f"{source_desc} ({len(data)} bytes) exceeds safety limit ({max_bytes} bytes)."
+        )
+    return data
+
+
+def download_bounded_uri(
+    gcs_uri: str,
+    *,
+    max_bytes: int,
+    label: str,
+    client: Any | None = None,
+) -> bytes:
+    """Fetch ``gcs_uri`` via ``download_bounded_blob``; raises ``FileNotFoundError`` if absent."""
+    bkt_name, blob_name = parse_gcs_uri(gcs_uri)
+    storage_client = _get_storage_client(client)
+    blob_meta = storage_client.bucket(bkt_name).get_blob(blob_name)
+    if blob_meta is None:
+        raise FileNotFoundError(f"{label} not found in GCS: {gcs_uri}")
+    return download_bounded_blob(blob_meta, f"{label} ({gcs_uri})", max_bytes=max_bytes)
+
+
+def safe_delete_blob(blob_obj: Any) -> None:
+    """Best-effort delete a staged GCS blob (never raises)."""
+    delete_fn = getattr(blob_obj, "delete", None)
+    if callable(delete_fn):
+        try:
+            delete_fn()
+        except Exception as exc:
+            logger.debug("Best-effort cleanup of staged blob failed: %s", exc)
+
+
+def promote_staged_prefix_blobs(
+    src_bucket_obj: Any,
+    dst_bucket_obj: Any,
+    src_prefix: str,
+    dst_prefix: str,
+    *,
+    max_blobs: int,
+    max_total_bytes: int,
+    max_single_blob_bytes: int | None = None,
+    label: str = "staged blob",
+    delete_source: bool = True,
+    src_bucket_name: str = "",
+    dst_bucket_name: str = "",
+) -> dict[str, str]:
+    """Audit and generation-pin promote all non-empty blobs under ``src_prefix`` to ``dst_prefix``.
+
+    Enforces blob-count, per-blob size, cumulative byte size, and relative-path traversal
+    limits before copying each blob with ``if_source_generation_match`` and optionally
+    deleting the source object. Returns a mapping of ``{src_gcs_uri: dst_gcs_uri}``.
+    """
+    src_prefix_slash = f"{src_prefix.rstrip('/')}/"
+    dst_prefix_clean = dst_prefix.rstrip("/")
+    staged_blobs = list(src_bucket_obj.list_blobs(prefix=src_prefix_slash))
+    if len(staged_blobs) > max_blobs:
+        raise ValueError(
+            f"Staged {label} count ({len(staged_blobs)}) exceeds safety limit ({max_blobs})."
+        )
+
+    eff_src_bkt = src_bucket_name or str(getattr(src_bucket_obj, "name", "") or "")
+    eff_dst_bkt = dst_bucket_name or str(getattr(dst_bucket_obj, "name", "") or "")
+    promoted: dict[str, str] = {}
+    total_bytes = 0
+    for blob in staged_blobs:
+        rel = blob.name[len(src_prefix_slash) :]
+        if not rel or rel.endswith("/"):
+            continue
+        if (
+            "\x00" in rel
+            or "\\" in rel
+            or rel.startswith("/")
+            or any(seg in ("", ".", "..") for seg in rel.split("/"))
+        ):
+            raise ValueError(f"Unsafe relative {label} path from Batch worker: {blob.name!r}")
+        blob_size = getattr(blob, "size", None)
+        if not isinstance(blob_size, int) or blob_size <= 0:
+            continue
+        if max_single_blob_bytes is not None and blob_size > max_single_blob_bytes:
+            raise ValueError(
+                f"Staged {label} {blob.name!r} ({blob_size} bytes) exceeds per-blob "
+                f"safety limit ({max_single_blob_bytes} bytes)."
+            )
+        total_bytes += blob_size
+        if total_bytes > max_total_bytes:
+            raise ValueError(
+                f"Staged {label} total size ({total_bytes} bytes) exceeds safety limit "
+                f"({max_total_bytes} bytes)."
+            )
+        gen = getattr(blob, "generation", None)
+        copy_kwargs: dict[str, Any] = (
+            {"if_source_generation_match": gen} if isinstance(gen, int) else {}
+        )
+        dst_name = f"{dst_prefix_clean}/{rel}"
+        src_bucket_obj.copy_blob(blob, dst_bucket_obj, dst_name, **copy_kwargs)
+        if eff_src_bkt and eff_dst_bkt:
+            promoted[f"gs://{eff_src_bkt}/{blob.name}"] = f"gs://{eff_dst_bkt}/{dst_name}"
+        if delete_source:
+            safe_delete_blob(blob)
+    return promoted
 
 
 def download_prefix(

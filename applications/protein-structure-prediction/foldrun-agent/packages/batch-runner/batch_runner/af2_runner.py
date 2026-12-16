@@ -272,8 +272,8 @@ def run_af2_request(
         seqres_database_path = _db("pdb_seqres")
         mmcif_path = _db("pdb_mmcif")
 
-        # Fail fast (<5ms) if pre-existing NFS tarballs (e.g. pdb70/uniref30/bfd)
-        # still carry upstream 0600 permissions unreadable by unprivileged UID 10001.
+        # Fail fast (<5ms) if hydrated Hyperdisk ML database files (e.g. pdb70/uniref30/bfd)
+        # carry restrictive 0600 permissions unreadable by unprivileged UID 10001.
         _check_candidates: list[str] = [
             uniref90_database_path,
             mgnify_database_path,
@@ -306,9 +306,9 @@ def run_af2_request(
             raise PermissionError(
                 "Reference database file(s) are not readable by the unprivileged Cloud Batch "
                 f"worker (UID {os.getuid()}): {', '.join(unreadable)}. Upstream archives such as "
-                "pdb70/uniref30 may have been extracted with restrictive 0600 permissions on an "
-                "existing Filestore volume. Run 'python scripts/setup_data.py --fix-permissions' "
-                "once to make existing reference databases world-readable."
+                "pdb70/uniref30 may have restrictive permissions on the Hyperdisk ML volume. "
+                "Run 'python scripts/setup_data.py --hydrate' (or './deploy-all.sh <PROJECT_ID> "
+                "<REGION> --steps hydrate') to hydrate a world-readable Hyperdisk ML volume."
             )
         reporter.emit(
             "db_check",

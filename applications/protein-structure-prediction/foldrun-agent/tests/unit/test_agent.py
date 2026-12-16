@@ -408,3 +408,102 @@ class TestCreateAgent:
                 assert "from datetime import UTC" in joined_args, (
                     f"Executor {exec_name} uses UTC without function-local import"
                 )
+
+
+class TestAgentToolErrorCallback:
+    """Verify ADK on_tool_error_callback surfaces actionable tool errors to the LLM."""
+
+    def test_both_agents_register_on_tool_error_callback(self, mock_env_vars):
+        """Both v1 and v2 LlmAgent factories attach _handle_tool_error."""
+        with (
+            _mock_startup(),
+            patch("google.cloud.aiplatform.init"),
+            patch("google.cloud.storage.Client"),
+        ):
+            from foldrun_app.agent import (
+                _handle_tool_error,
+                create_alphafold_agent,
+                create_foldrun_agent,
+            )
+
+            v1_agent = create_alphafold_agent()
+            v2_agent = create_foldrun_agent()
+            assert v1_agent.on_tool_error_callback is _handle_tool_error
+            assert v2_agent.on_tool_error_callback is _handle_tool_error
+
+    def test_handle_tool_error_returns_actionable_hyperdisk_message(self):
+        """Missing Hyperdisk ML RuntimeError is converted to a structured error dict."""
+        from foldrun_app.agent import _handle_tool_error
+
+        tool = MagicMock()
+        tool.name = "submit_af2_monomer_prediction"
+        err = RuntimeError(
+            "No active READ_ONLY_MANY Hyperdisk ML reference database disk found in "
+            "demo-proj/us-central1-a. Run './deploy-all.sh demo-proj us-central1 --steps hydrate'."
+        )
+
+        result = _handle_tool_error(tool, {"sequence": "ACDEF"}, MagicMock(), err)
+
+        assert result["status"] == "error"
+        assert result["tool"] == "submit_af2_monomer_prediction"
+        assert result["error_type"] == "RuntimeError"
+        assert "--steps hydrate" in result["message"]
+
+    def test_handle_tool_error_redacts_bearer_and_truncates(self):
+        """Bearer tokens, control chars, and overly long messages are sanitized."""
+        from foldrun_app.agent import _MAX_TOOL_ERROR_MESSAGE_CHARS, _handle_tool_error
+
+        tool = MagicMock()
+        tool.name = "test_tool"
+        secret_tok = "synthetic" + "_token_xyz"
+        err = ValueError(f"Auth failed: Bearer {secret_tok}\x00 " + ("x" * 2000))
+
+        result = _handle_tool_error(tool, {}, MagicMock(), err)
+
+        assert result["status"] == "error"
+        assert secret_tok not in result["message"]
+        assert "Bearer [REDACTED]" in result["message"]
+        assert "\x00" not in result["message"]
+        assert result["message"].endswith("...")
+        assert len(result["message"]) <= _MAX_TOOL_ERROR_MESSAGE_CHARS + 3
+
+    def test_adk_tool_error_callback_invoked_by_runner(self, mock_env_vars):
+        """ADK's run_on_tool_error_callbacks dispatches _handle_tool_error with real kwargs."""
+        import asyncio
+
+        from google.adk.flows.llm_flows.tools import _caller
+
+        with (
+            _mock_startup(),
+            patch("google.cloud.aiplatform.init"),
+            patch("google.cloud.storage.Client"),
+        ):
+            from foldrun_app.agent import create_foldrun_agent
+
+            agent = create_foldrun_agent()
+            tool = MagicMock()
+            tool.name = "submit_af2_monomer_prediction"
+            inv_ctx = MagicMock()
+
+            async def _no_plugin_override(**_kwargs):
+                return None
+
+            inv_ctx.plugin_manager.run_on_tool_error_callback = _no_plugin_override
+            err = RuntimeError("No active READ_ONLY_MANY Hyperdisk ML disk found.")
+
+            response = asyncio.run(
+                _caller._tool_error_handler.run_on_tool_error_callbacks(
+                    invocation_context=inv_ctx,
+                    agent=agent,
+                    tool=tool,
+                    tool_args={"sequence": "MKTVRQERLK"},
+                    tool_context=MagicMock(),
+                    error=err,
+                )
+            )
+            assert response == {
+                "status": "error",
+                "tool": "submit_af2_monomer_prediction",
+                "error_type": "RuntimeError",
+                "message": "No active READ_ONLY_MANY Hyperdisk ML disk found.",
+            }

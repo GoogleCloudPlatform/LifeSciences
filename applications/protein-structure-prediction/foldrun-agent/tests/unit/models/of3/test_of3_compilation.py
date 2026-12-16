@@ -29,13 +29,14 @@ def mock_env():
         "GCP_PROJECT_ID": "test-project",
         "GCP_REGION": "us-central1",
         "GCS_BUCKET_NAME": "test-bucket",
-        "FILESTORE_ID": "test-nfs",
+        "VPC_NETWORK": "projects/test-project/global/networks/foldrun-network",
         "ALPHAFOLD_COMPONENTS_IMAGE": "af2-image:latest",
         "BATCH_LAUNCHER_IMAGE": "us-central1-docker.pkg.dev/test-project/foldrun-repo/batch-launcher:latest",
         "OPENFOLD3_COMPONENTS_IMAGE": "of3-image:stable",
-        "NFS_SERVER": "10.1.0.2",
-        "NFS_PATH": "/datasets",
-        "NFS_MOUNT_POINT": "/mnt/nfs/foldrun",
+        "HYPERDISK_ML_DISK_NAME": "psp-ref-db-20261214-000000",
+        "HYPERDISK_DEVICE_NAME": "ref-db",
+        "HYPERDISK_MOUNT_POINT": "/mnt/disks/ref-db",
+        "HYPERDISK_READ_AHEAD_KB": "4096",
         "NETWORK": "projects/123/global/networks/test-net",
         "PREDICT_MACHINE_TYPE": "a2-highgpu-1g",
         "PREDICT_ACCELERATOR_TYPE": "NVIDIA_TESLA_A100",
@@ -286,8 +287,10 @@ class TestOF3PipelineCompilation:
         assert "nfs_params_path" not in raw_default
         assert "nfs_mmcif_dir" not in raw_default
 
-    def test_empty_string_env_vars_fall_back_to_peering_free_defaults(self, tmp_path):
-        """Empty-string env overrides fall back safely to peering-free defaults (no ValueError)."""
+    def test_empty_string_env_vars_fall_back_to_hyperdisk_defaults_and_diskless_mode(
+        self, tmp_path
+    ):
+        """Empty-string env overrides fall back safely to Hyperdisk ML defaults and support diskless core mode."""
         from kfp import compiler
 
         from foldrun_app.models.of3.utils.pipeline_utils import load_vertex_pipeline
@@ -295,8 +298,8 @@ class TestOF3PipelineCompilation:
         with patch.dict(
             os.environ,
             {
-                "NFS_READ_AHEAD_KB": "",
-                "STORAGE_BACKEND": "",
+                "HYPERDISK_READ_AHEAD_KB": "",
+                "HYPERDISK_MOUNT_POINT": "",
                 "GCP_ZONE": "",
             },
             clear=False,
@@ -304,9 +307,11 @@ class TestOF3PipelineCompilation:
             pipeline = load_vertex_pipeline(enable_flex_start=False)
             from foldrun_app.models.of3.pipeline import config as of3_config
 
-            assert of3_config.NFS_READ_AHEAD_KB == 15360
-            assert of3_config.STORAGE_BACKEND == "nfs"
+            assert of3_config.HYPERDISK_READ_AHEAD_KB == 4096
+            assert of3_config.HYPERDISK_MOUNT_POINT == "/mnt/disks/ref-db"
             assert of3_config.GCP_ZONE == "us-central1-a"
+            assert not hasattr(of3_config, "STORAGE_BACKEND")
+            assert not hasattr(of3_config, "NFS_SERVER")
 
             out = tmp_path / "of3_empty_env.yaml"
             compiler.Compiler().compile(pipeline_func=pipeline, package_path=str(out))
@@ -314,6 +319,17 @@ class TestOF3PipelineCompilation:
         raw = out.read_text(encoding="utf-8")
         spec = yaml.safe_load(raw)
         _assert_peering_free(spec, raw)
+
+        # Diskless core mode
+        with patch.dict(
+            os.environ, {"HYPERDISK_ML_DISK_NAME": "", "HYPERDISK_DEVICE_NAME": ""}, clear=False
+        ):
+            dl_pipeline = load_vertex_pipeline(enable_flex_start=False)
+            out_dl = tmp_path / "of3_diskless.yaml"
+            compiler.Compiler().compile(pipeline_func=dl_pipeline, package_path=str(out_dl))
+        dl_spec = yaml.safe_load(out_dl.read_text(encoding="utf-8"))
+        msa_params = dl_spec["root"]["dag"]["tasks"]["batch-msa-launcher"]["inputs"]["parameters"]
+        assert msa_params["hyperdisk_device_name"]["runtimeValue"]["constant"] == ""
 
 
 class TestOF3PredictComponentArgs:
@@ -349,7 +365,7 @@ class TestOF3PredictComponentArgs:
         assert "--query_json=" in source
 
     def test_passes_inference_ckpt_path(self):
-        """Predict passes --inference_ckpt_path for NFS weights."""
+        """Predict passes --inference_ckpt_path for GCS-staged weights."""
         source = self._read_predict_source()
         assert "--inference_ckpt_path=" in source
 

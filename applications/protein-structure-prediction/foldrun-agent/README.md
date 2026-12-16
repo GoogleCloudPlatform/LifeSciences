@@ -41,8 +41,8 @@ Built with **Google ADK** using **native Skills** — all skills run directly wi
 - Python 3.13+
 - Google Cloud Project with Agent Platform enabled
 - Application Default Credentials (`gcloud auth application-default login`)
-- GCS bucket for pipeline artifacts and results
-- Filestore instance (NFS) for AF2/OF3/Boltz-2 genetic databases (AF3 uses a 630 GB NVMe SSD database bundle on `a3-highgpu-1g`)
+- GCS buckets for pipeline artifacts/caches (`{project}-foldrun-data`) and canonical databases/weights (`{project}-foldrun-gdbs`)
+- Active Zonal Hyperdisk ML (`READ_ONLY_MANY`) reference database disk hydrated from GCS for AF2/OF3/Boltz-2/ESMFold 2 MSA jobs (or `ALLOW_DISKLESS_CORE_MODE=true` for weights-only mode; AF3 uses a 630 GB NVMe SSD database bundle on `a3-highgpu-1g`)
 
 ## Quick Start
 
@@ -52,7 +52,7 @@ uv sync
 
 # Copy and configure environment
 cp .env.example .env
-# Edit .env: set GCP_PROJECT_ID, GCS_BUCKET_NAME, FILESTORE_ID, ALPHAFOLD_COMPONENTS_IMAGE, AF3_ENDPOINT
+# Edit .env: set GCP_PROJECT_ID, GCS_BUCKET_NAME, VPC_NETWORK, ALPHAFOLD_COMPONENTS_IMAGE, AF3_ENDPOINT
 
 # Run interactive CLI
 uv run python foldrun_app/cli.py
@@ -68,12 +68,15 @@ foldrun-agent/
 ├── foldrun_app/
 │   ├── agent.py                    # Agent definition, skill registration, instructions
 │   ├── core/                       # Shared infrastructure (model-agnostic)
-│   │   ├── base_tool.py            # BaseTool: GCS, Agent Platform, NFS helpers
-│   │   ├── config.py               # CoreConfig: project, region, NFS, GCS
-│   │   ├── dispatch.py             # Polymorphic job_id dispatch across all 4 models
-│   │   ├── download_utils.py       # V4 Signed URL & ZIP bundle generator (all 4 models)
-│   │   ├── hardware.py             # GPU quota + GCE reservation detection & tier fallback
-│   │   ├── kfp_tools.py            # Shared KFP base tool classes (AF2, OF3, Boltz-2)
+│   │   ├── base_tool.py            # BaseTool: GCS, Gemini Platform helpers
+│   │   ├── batch.py                # Cloud Batch job submission
+│   │   ├── batch_templates.py      # Shielded VM GCE InstanceTemplate builder
+│   │   ├── config.py               # CoreConfig: project, region, VPC, Hyperdisk ML, GCS
+│   │   ├── dispatch.py             # Polymorphic job_id dispatch across models
+│   │   ├── download_utils.py       # V4 Signed URL & ZIP bundle generator
+│   │   ├── hardware.py             # GPU quota + GCE reservations + Hyperdisk-compatible CPU ladders
+│   │   ├── hyperdisk.py            # Zonal Hyperdisk ML discovery, blue/green hydration & pruning
+│   │   ├── kfp_tools.py            # Shared KFP base tool classes (AF2, OF3, Boltz-2, ESMFold 2)
 │   │   ├── model_registry.py       # Typed ModelDescriptor plugin registry
 │   │   ├── pipeline_utils.py       # Shared KFP compilation utilities
 │   │   └── tools/                  # 11 cross-model platform tools (status, list, details, delete, quota, GCS cleanup, AlphaFold DB)
@@ -178,10 +181,23 @@ Tool count depends on which models are configured:
 |----------|-------------|
 | `GCP_PROJECT_ID` | GCP project ID |
 | `GCP_REGION` | GCP region (e.g. `us-central1`) |
-| `GCS_BUCKET_NAME` | GCS bucket for pipeline artifacts and results |
-| `FILESTORE_ID` | Filestore instance ID (NFS for AF2/OF3/Boltz-2 databases) |
+| `GCS_BUCKET_NAME` | GCS bucket for pipeline artifacts, results, and cross-model MSA caches |
 | `ALPHAFOLD_COMPONENTS_IMAGE` | AF2 pipeline container image |
 | `GEMINI_MODEL` | Gemini model (default: `gemini-3.8-flash`) |
+
+### Optional — VPC, Zonal Hyperdisk ML & Cloud Batch
+
+| Variable | Description |
+|----------|-------------|
+| `VPC_NETWORK` | VPC network full resource path for Cloud Batch VMs (default: `projects/{GCP_PROJECT_ID}/global/networks/foldrun-network`) |
+| `SUBNET_ID` | Optional explicit VPC subnetwork name or full resource path (auto-discovered from `VPC_NETWORK` when unset) |
+| `HYPERDISK_ML_DISK_NAME` | Optional explicit Zonal Hyperdisk ML disk pin in `GCP_ZONE` (auto-discovers active `READ_ONLY_MANY` disk when unset) |
+| `HYPERDISK_ML_SIZE_GB` | Hyperdisk ML capacity in GiB (`4..65536`) or `"auto"` for hydration & costing (default: `2000`) |
+| `HYPERDISK_ML_THROUGHPUT_MBPS` | Hyperdisk ML provisioned throughput in MiB/s (default: `1200`) |
+| `HYPERDISK_MOUNT_POINT` | Host mount point on Cloud Batch MSA VMs (default: `/mnt/disks/ref-db`, bind-mounted `/mnt/ref-db:ro`) |
+| `HYPERDISK_READ_AHEAD_KB` | Linux BDI/block read-ahead window in KiB (default: `4096`, range `128..65536`) |
+| `ALLOW_DISKLESS_CORE_MODE` | Opt-in (`true`/`false`) to allow predictions without an active Hyperdisk ML disk (`$0/mo` weights-only core mode; default: `false`) |
+| `BATCH_LAUNCHER_IMAGE` | Minimal air-gapped KFP launcher image (`batch-launcher`) |
 
 ### Optional — AlphaFold 3
 
@@ -202,7 +218,7 @@ Tool count depends on which models are configured:
 |----------|-------------|
 | `OPENFOLD3_COMPONENTS_IMAGE` | OF3 pipeline container image (enables OF3 tools) |
 | `BOLTZ2_COMPONENTS_IMAGE` | Boltz-2 pipeline container image (enables Boltz-2 tools) |
-| `BOLTZ2_CACHE_PATH` | NFS-relative path to Boltz-2 cache dir containing `boltz2_conf.ckpt` and `mols/` (default: `boltz2/cache`) |
+| `BOLTZ2_CACHE_PATH` | GCS-relative path under `GCS_DATABASES_BUCKET` containing `boltz2_conf.ckpt` and `mols.tar` / `mols/` (default: `boltz2/cache`) |
 
 ### Optional — Viewer & Analysis
 

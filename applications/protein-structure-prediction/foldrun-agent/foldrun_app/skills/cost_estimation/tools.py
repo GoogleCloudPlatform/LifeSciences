@@ -73,7 +73,7 @@ def estimate_monthly_cost(
         esmfold2_jobs: Monthly full ESMFold2 jobs.
         esmfold2_fast_jobs: Monthly ESMFold2-Fast jobs.
         avg_sequence_length: Average sequence length in residues/tokens.
-        include_infrastructure: Include always-on Filestore/GCS/Agent Runtime costs (default True).
+        include_infrastructure: Include always-on Hyperdisk ML/GCS/Agent Runtime costs (default True).
         region: GCP region (default: us-central1).
     """
     resolved_region = region if (region and region.lower() != "global") else "us-central1"

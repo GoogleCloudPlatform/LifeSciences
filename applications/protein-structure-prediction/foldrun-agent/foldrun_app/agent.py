@@ -20,6 +20,8 @@ AlphaFold 3, OpenFold3, Boltz-2, and ESMFold2 / ESMFold2-Fast. Deployed to Agent
 
 import logging
 import os
+import re
+from typing import Any
 
 from google.adk.agents import LlmAgent
 from google.adk.apps import App
@@ -53,12 +55,53 @@ FOLDRUN_V2_INSTRUCTION = """You are the Protein Structure Prediction Agent, an e
 ## Response Guidelines
 - Always verify job status with `check_job_status` (or `check_af3_endpoint` for AF3 endpoint state) before reporting results. NEVER hallucinate job completion or status.
 - Present required pre-submission confirmation tables and safety warnings before calling any submission or deletion tool.
+- When a tool returns `status: "error"`, explain the error and any remediation steps (such as hydrating a Hyperdisk ML disk or provisioning an endpoint) clearly to the user rather than silently retrying.
 - After every response, suggest 2-3 contextual next actions as numbered choices.
 """
 
 _root_agent: LlmAgent | None = None
 _app: App | None = None
 _lazy_initialized: bool = False
+
+
+_MAX_TOOL_ERROR_MESSAGE_CHARS = 1000
+_REDACTED_AUTH_RE = re.compile(r"(?i)\bBearer\s+\S+")
+
+
+def _handle_tool_error(
+    tool: Any,
+    args: dict[str, Any],
+    tool_context: Any,
+    error: Exception,
+) -> dict[str, Any]:
+    """Convert uncaught tool exceptions into structured error dicts for the LLM.
+
+    Without an ``on_tool_error_callback``, ADK re-raises uncaught exceptions out
+    of ``Runner.run_async()`` and aborts the streaming HTTP response after
+    headers are sent, leaving the user with no message in chat. Returning a
+    structured error dict keeps full tracebacks in server logs while letting the
+    agent relay actionable errors (e.g., missing Hyperdisk ML disk or AF3
+    endpoint) directly to the user.
+    """
+    tool_name = getattr(tool, "name", None) or getattr(tool, "__name__", str(tool))
+    error_type = type(error).__name__
+    logger.error(
+        "Tool '%s' raised unhandled %s; returning structured error to agent",
+        tool_name,
+        error_type,
+        exc_info=error,
+    )
+    raw_msg = str(error).strip() or f"{error_type} raised while executing {tool_name}."
+    sanitized = _REDACTED_AUTH_RE.sub("Bearer [REDACTED]", raw_msg)
+    sanitized = "".join(ch if ch in ("\n", "\t") or ord(ch) >= 32 else " " for ch in sanitized)
+    if len(sanitized) > _MAX_TOOL_ERROR_MESSAGE_CHARS:
+        sanitized = sanitized[:_MAX_TOOL_ERROR_MESSAGE_CHARS].rstrip() + "..."
+    return {
+        "status": "error",
+        "tool": tool_name,
+        "error_type": error_type,
+        "message": sanitized,
+    }
 
 
 def _retry_on_resource_exhausted(callback_context, llm_request, error):
@@ -182,6 +225,7 @@ def create_alphafold_agent(model: str | None = None) -> LlmAgent:
         instruction=full_instruction,
         tools=tools,
         on_model_error_callback=_retry_on_resource_exhausted,
+        on_tool_error_callback=_handle_tool_error,
     )
 
 
@@ -204,4 +248,5 @@ def create_foldrun_agent(model: str | None = None) -> LlmAgent:
         instruction=full_instruction,
         tools=[skill_toolset],
         on_model_error_callback=_retry_on_resource_exhausted,
+        on_tool_error_callback=_handle_tool_error,
     )

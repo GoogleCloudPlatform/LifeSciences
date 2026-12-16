@@ -29,7 +29,7 @@ class AF3Config(CoreConfig):
         """Validate required environment variables for AF3.
 
         AF3 on Agent Platform Endpoint uses a managed serving container and does not
-        require a Filestore NFS instance or local genetic databases in --msa-free mode.
+        require a Hyperdisk ML volume or local genetic databases in --msa-free mode.
         """
         required_checks = {
             "GCP_PROJECT_ID": ("GCP_PROJECT_ID", "GOOGLE_CLOUD_PROJECT"),
@@ -180,7 +180,8 @@ class AF3Config(CoreConfig):
     def to_dict(self) -> dict:
         """Convert configuration to dictionary."""
         d = super().to_dict()
-        d.pop("filestore_id", None)
+        d.pop("hyperdisk_ml_disk_name", None)
+        d.pop("vpc_network", None)
         d.pop("supported_gpus", None)
         d.update(
             {

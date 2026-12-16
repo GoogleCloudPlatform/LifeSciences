@@ -279,7 +279,7 @@ Test environment variables are stored in `tests/.env.test`:
 GCP_PROJECT_ID=test-project
 GCP_REGION=us-central1
 GCS_BUCKET_NAME=test-af2-bucket
-FILESTORE_ID=test-filestore
+VPC_NETWORK=projects/test-project/global/networks/foldrun-network
 ALPHAFOLD_COMPONENTS_IMAGE=us-central1-docker.pkg.dev/.../alphafold-components:latest
 GEMINI_MODEL=gemini-3.8-flash
 ```

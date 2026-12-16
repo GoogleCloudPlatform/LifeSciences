@@ -44,7 +44,7 @@ The **Confidence & Affinity Metrics Summary** above is sufficient for standard `
 When `analyze_job(detail_level='detailed')` reveals a task failure, recommend the targeted fix (using `get_job_details` + pipeline caching so completed steps are skipped; do not retry the same error more than twice):
 - **Template parser error (`ValueError: Could not parse description`)**: Known AF2 hmmsearch PDB header issue → resubmit with an earlier `max_template_date` (e.g., `'2020-01-01'`).
 - **Data pipeline OOM**: Large sequence with full BFD → resubmit with `use_small_bfd=True`.
-- **Database not found**: NFS dataset download still running → check database status and wait before resubmitting.
+- **Database not found**: Reference database download or Hyperdisk ML hydration still running (or no active `READ_ONLY_MANY` Hyperdisk ML volume in the zone) → check database/Hyperdisk status and wait before resubmitting.
 - **Predict GPU OOM (`CUDA out of memory`)**: Sequence too large for GPU VRAM → upgrade `gpu_type` (`L4` → `A100` → `A100_80GB`).
 - **GPU provisioning timeout (`max wait duration reached`)**: Regional GPU contention → check `check_gpu_quota` and resubmit or switch GPU tier.
 - **Relax OOM or timeout**: Upgrade `gpu_type` (relaxation runs inline on the prediction GPU) or resubmit with `run_relaxation=False`.

@@ -26,7 +26,7 @@ def mock_env():
         "GCP_PROJECT_ID": "test-project",
         "GCP_REGION": "us-central1",
         "GCS_BUCKET_NAME": "test-bucket",
-        "FILESTORE_ID": "test-nfs",
+        "VPC_NETWORK": "projects/test-project/global/networks/foldrun-network",
         "ALPHAFOLD_COMPONENTS_IMAGE": "test-af2-image:latest",
         "FOLDRUN_VIEWER_URL": "https://viewer.example.com",
         "AF2_PARALLELISM": "5",

@@ -14,6 +14,8 @@
 
 """Tests for core/download.py and databases.yaml manifest."""
 
+import subprocess
+
 import pytest
 
 from foldrun_app.core.download import (
@@ -42,23 +44,41 @@ class TestDatabasesYaml:
         assert "modes" in manifest
 
     def test_all_entries_have_required_fields(self, manifest):
-        """Every database entry must have models, display_name, nfs_path."""
+        """Every database entry must have models, display_name, db_path (no nfs_path)."""
         for name, db in manifest["databases"].items():
             assert "models" in db or "model" in db, f"'{name}' missing 'models'"
             assert "display_name" in db, f"'{name}' missing 'display_name'"
-            assert "nfs_path" in db, f"'{name}' missing 'nfs_path'"
+            assert "db_path" in db, f"'{name}' missing 'db_path'"
+            assert "nfs_path" not in db, f"'{name}' still has legacy 'nfs_path'"
 
     def test_all_entries_have_source_or_script(self, manifest):
         """Every database must have either 'source' or 'script'."""
         for name, db in manifest["databases"].items():
             assert "source" in db or "script" in db, f"'{name}' has neither 'source' nor 'script'"
 
-    def test_nfs_paths_are_unique(self, manifest):
-        """No two databases should write to the same NFS path."""
-        paths = [db["nfs_path"] for db in manifest["databases"].values()]
+    def test_db_paths_are_unique(self, manifest):
+        """No two databases should write to the same db_path."""
+        paths = [db["db_path"] for db in manifest["databases"].values()]
         assert len(paths) == len(set(paths)), (
-            f"Duplicate nfs_paths: {[p for p in paths if paths.count(p) > 1]}"
+            f"Duplicate db_paths: {[p for p in paths if paths.count(p) > 1]}"
         )
+
+    def test_hydrate_to_hyperdisk_flags_and_scratch_disk_sizes(self, manifest):
+        """GCS-only weight caches set hydrate_to_hyperdisk=False; heavy DBs define scratch_disk_gb."""
+        dbs = manifest["databases"]
+        for weight_db in (
+            "boltz2_cache",
+            "esmfold2_fast_cache",
+            "esmfold2_cache",
+            "alphafold_params",
+            "of3_params",
+            "of3_ccd",
+        ):
+            assert dbs[weight_db].get("hydrate_to_hyperdisk") is False, (
+                f"{weight_db} must have hydrate_to_hyperdisk: false"
+            )
+        assert int(dbs["bfd"].get("scratch_disk_gb", 0)) >= 2500
+        assert int(dbs["pdb_mmcif"].get("scratch_disk_gb", 0)) >= 600
 
     def test_modes_reference_valid_databases(self, manifest):
         """All databases listed in modes sections must exist in databases."""
@@ -145,16 +165,16 @@ class TestBuildScript:
 
     def test_source_with_gunzip(self):
         config = {"source": "https://example.com/data.gz", "extract": "gunzip"}
-        script = build_script("test_db", config, "/mnt/nfs/test")
+        script = build_script("test_db", config, "/mnt/db-stage/test")
         assert "aria2c --continue=true --max-connection-per-server=16 --split=16" in script
         assert "https://example.com/data.gz" in script
         assert "unpigz -f" in script
         assert "gunzip -f" in script
-        assert "/mnt/nfs/test" in script
+        assert "/mnt/db-stage/test" in script
 
     def test_source_with_tar_gz_uses_pigz(self):
         config = {"source": "https://example.com/data.tar.gz", "extract": "tar"}
-        script = build_script("test_db", config, "/mnt/nfs/test")
+        script = build_script("test_db", config, "/mnt/db-stage/test")
         assert "aria2c --continue=true --max-connection-per-server=16 --split=16" in script
         assert "tar --use-compress-program=pigz -xf" in script
         assert "tar xf" in script
@@ -162,20 +182,20 @@ class TestBuildScript:
 
     def test_source_with_uncompressed_tar_skips_pigz(self):
         config = {"source": "https://example.com/params.tar", "extract": "tar"}
-        script = build_script("test_db", config, "/mnt/nfs/test")
+        script = build_script("test_db", config, "/mnt/db-stage/test")
         assert "tar xf" in script
         assert "--use-compress-program=pigz" not in script
 
     def test_source_with_tar_strip(self):
         config = {"source": "https://example.com/data.tar", "extract": "tar_strip"}
-        script = build_script("test_db", config, "/mnt/nfs/test")
+        script = build_script("test_db", config, "/mnt/db-stage/test")
         assert "--strip-components=1" in script
         assert "--use-compress-program=pigz" not in script
 
     def test_source_with_tar_strip_gz_uses_pigz(self):
         config = {"source": "https://example.com/data.tgz", "extract": "tar_strip"}
-        script = build_script("test_db", config, "/mnt/nfs/test")
-        assert "tar --use-compress-program=pigz -xf /mnt/nfs/test/data.tgz" in script
+        script = build_script("test_db", config, "/mnt/db-stage/test")
+        assert "tar --use-compress-program=pigz -xf /mnt/db-stage/test/data.tgz" in script
         assert "--strip-components=1" in script
 
     def test_tar_extraction_executes_for_tgz_and_uppercase_archives(self, tmp_path):
@@ -213,44 +233,44 @@ class TestBuildScript:
 
     def test_source_no_extract(self):
         config = {"source": "https://example.com/data.txt", "extract": "none"}
-        script = build_script("test_db", config, "/mnt/nfs/test")
+        script = build_script("test_db", config, "/mnt/db-stage/test")
         assert "aria2c" in script
         assert "gunzip" not in script
         assert "tar" not in script
 
     def test_source_default_extract_is_none(self):
         config = {"source": "https://example.com/data.txt"}
-        script = build_script("test_db", config, "/mnt/nfs/test")
+        script = build_script("test_db", config, "/mnt/db-stage/test")
         assert "gunzip" not in script
         assert "tar" not in script
 
     def test_custom_script(self):
         config = {"script": "rsync foo {dest}/bar\necho done"}
-        script = build_script("test_db", config, "/mnt/nfs/test")
-        assert "rsync foo /mnt/nfs/test/bar" in script
+        script = build_script("test_db", config, "/mnt/db-stage/test")
+        assert "rsync foo /mnt/db-stage/test/bar" in script
         assert "echo done" in script
 
     def test_custom_script_with_braces(self):
         """Scripts with bash {} (find -exec) should not break."""
         config = {"script": "find {dest} -name '*.gz' -exec gunzip {} +"}
-        script = build_script("test_db", config, "/mnt/nfs/test")
-        assert "find /mnt/nfs/test" in script
+        script = build_script("test_db", config, "/mnt/db-stage/test")
+        assert "find /mnt/db-stage/test" in script
         assert "-exec gunzip {} +" in script
 
     def test_no_source_no_script_raises(self):
         with pytest.raises(ValueError, match="neither 'script' nor 'source'"):
-            build_script("test_db", {}, "/mnt/nfs/test")
+            build_script("test_db", {}, "/mnt/db-stage/test")
 
     def test_invalid_extract_raises(self):
         config = {"source": "https://example.com/x", "extract": "bzip2"}
         with pytest.raises(ValueError, match="Unknown extract"):
-            build_script("test_db", config, "/mnt/nfs/test")
+            build_script("test_db", config, "/mnt/db-stage/test")
 
     def test_all_yaml_entries_build_without_error(self):
         """Every database in databases.yaml produces a valid script."""
         manifest = load_manifest()
         for name, db in manifest["databases"].items():
-            script = build_script(name, db, f"/mnt/nfs/{db['nfs_path']}")
+            script = build_script(name, db, f"/mnt/db-stage/{db['db_path']}")
             assert len(script) > 0, f"Empty script for '{name}'"
 
 
@@ -388,20 +408,23 @@ class TestGetDatabasesForModels:
 class TestDownloadSecurity:
     """Verify protection against command injection in core.download Batch scripts."""
 
-    def test_submit_download_rejects_malicious_dest_path(self):
-        """submit_download validates dest_path against command injection and path traversal."""
+    def test_submit_download_rejects_malicious_dest_path_and_missing_required_args(self):
+        """submit_download validates db_path against injection/traversal and requires vpc_network & gcs_bucket."""
         from foldrun_app.core.download import submit_download
 
-        for bad_nfs_path in [
+        for bad_db_path in [
             "uniref90/$(id)",
             "uniref90; rm -rf /",
             "../../etc/passwd",
             "uniref90/path with spaces",
+            ".",
+            "./uniref90",
+            "uniref90/.",
         ]:
             db_config = {
                 "models": ["af2"],
                 "display_name": "UniRef90",
-                "nfs_path": bad_nfs_path,
+                "db_path": bad_db_path,
                 "source": "https://example.com/uniref90.fasta.gz",
             }
             with pytest.raises(ValueError, match="Invalid dest_path"):
@@ -411,16 +434,48 @@ class TestDownloadSecurity:
                     project_id="proj",
                     region="us-central1",
                     zone="us-central1-a",
-                    filestore_ip="10.0.0.1",
-                    filestore_network="default",
-                    nfs_share="share",
-                    nfs_mount="/mnt/nfs",
+                    vpc_network="projects/proj/global/networks/foldrun-network",
                     gcs_bucket="my-bucket",
                 )
 
-    def test_submit_download_gcs_sync_conditional_assignment(self):
-        """submit_download uses safe conditional shell assignment without double-quoting single-quoted literals."""
-        import subprocess
+        from foldrun_app.core.download import _validate_db_path, _validate_gcs_bucket
+
+        for dot_path in (".", "./uniref90", "uniref90/."):
+            with pytest.raises(ValueError, match="Invalid dest_path"):
+                _validate_db_path(dot_path, db_name="uniref90")
+        for bad_bucket in ("..", "my..bucket"):
+            with pytest.raises(ValueError, match="Invalid gcs_bucket"):
+                _validate_gcs_bucket(bad_bucket)
+
+        valid_cfg = {
+            "models": ["af2"],
+            "display_name": "UniRef90",
+            "db_path": "uniref90",
+            "source": "https://example.com/uniref90.fasta.gz",
+        }
+        with pytest.raises(ValueError):
+            submit_download(
+                db_name="uniref90",
+                db_config=valid_cfg,
+                project_id="proj",
+                region="us-central1",
+                zone="us-central1-a",
+                vpc_network="",
+                gcs_bucket="my-bucket",
+            )
+        with pytest.raises(ValueError):
+            submit_download(
+                db_name="uniref90",
+                db_config=valid_cfg,
+                project_id="proj",
+                region="us-central1",
+                zone="us-central1-a",
+                vpc_network="projects/proj/global/networks/foldrun-network",
+                gcs_bucket="",
+            )
+
+    def test_submit_download_stages_to_ephemeral_scratch_and_syncs_to_gcs(self):
+        """submit_download stages on /mnt/db-stage, normalizes perms, rsyncs straight to GCS, and handles GCS-to-GCS restores."""
         from unittest.mock import patch
 
         from foldrun_app.core.download import submit_download
@@ -428,13 +483,14 @@ class TestDownloadSecurity:
         db_config = {
             "models": ["af2"],
             "display_name": "UniRef90",
-            "nfs_path": "uniref90",
+            "db_path": "uniref90",
+            "scratch_disk_gb": 200,
             "source": "https://example.com/uniref90.fasta.gz",
         }
         with patch("foldrun_app.core.batch.submit_batch_job") as mock_submit:
             mock_submit.return_value = {
                 "job_id": "test-123",
-                "job_name": "test",
+                "job_name": "projects/proj/locations/us-central1/jobs/test-123",
                 "console_url": "http://test",
             }
             result = submit_download(
@@ -443,39 +499,119 @@ class TestDownloadSecurity:
                 project_id="proj",
                 region="us-central1",
                 zone="us-central1-a",
-                filestore_ip="10.0.0.1",
-                filestore_network="default",
-                nfs_share="share",
-                nfs_mount="/mnt/nfs/foldrun",
+                vpc_network="projects/proj/global/networks/foldrun-network",
                 gcs_bucket="my-bucket",
             )
             assert result["status"] == "submitted"
-            script = mock_submit.call_args[1]["script"]
+            assert result["gcs_destination"] == "gs://my-bucket/uniref90/"
+            assert "nfs_destination" not in result
+            kwargs = mock_submit.call_args.kwargs
+            assert kwargs["scratch_disk_size_gb"] == 200
+            script = kwargs["script"]
+            assert "/mnt/db-stage/uniref90" in script
+            assert "chmod a+rX" in script
+            assert "gcloud storage rsync --recursive" in script
+            assert "gs://my-bucket/uniref90/" in script
 
-        assert "${GCS_SYNC_SOURCE:-/" not in script
-        assert 'if [ -n "${GCS_SYNC_SOURCE:-}" ]; then' in script
+            # Verify GCS_SYNC_SOURCE conditional assignment in real bash (unset vs set)
+            assert "${GCS_SYNC_SOURCE:-/" not in script
+            assert 'if [ -n "${GCS_SYNC_SOURCE:-}" ]; then' in script
+            lines = script.splitlines()
+            start_idx = lines.index('if [ -n "${GCS_SYNC_SOURCE:-}" ]; then')
+            end_idx = lines.index("fi", start_idx) + 1
+            snippet = "\n".join(lines[start_idx:end_idx])
+            default_val = subprocess.check_output(
+                ["bash", "-c", f"{snippet}\nprintf '%s' \"$SYNC_SOURCE\""],
+                env={},
+                text=True,
+            )
+            assert default_val == "/mnt/db-stage/uniref90/"
+            override_val = subprocess.check_output(
+                ["bash", "-c", f"{snippet}\nprintf '%s' \"$SYNC_SOURCE\""],
+                env={"GCS_SYNC_SOURCE": "/mnt/scratch/uniref90/"},
+                text=True,
+            )
+            assert override_val == "/mnt/scratch/uniref90/"
 
-        # Verify shell evaluation when GCS_SYNC_SOURCE is unset vs set
-        snippet = "\n".join(
-            script.splitlines()[
-                script.splitlines().index(
-                    'if [ -n "${GCS_SYNC_SOURCE:-}" ]; then'
-                ) : script.splitlines().index("fi") + 1
+            # Cross-bucket GCS restore uses scratch_disk_size_gb=0 and direct GCS-to-GCS rsync
+            mock_submit.reset_mock()
+            restore_res = submit_download(
+                db_name="uniref90",
+                db_config=db_config,
+                project_id="proj",
+                region="us-central1",
+                zone="us-central1-a",
+                vpc_network="projects/proj/global/networks/foldrun-network",
+                gcs_bucket="my-bucket",
+                source_bucket="source-archive-bucket",
+            )
+            assert restore_res["status"] == "submitted"
+            assert mock_submit.call_args.kwargs["scratch_disk_size_gb"] == 0
+            restore_script = mock_submit.call_args.kwargs["script"]
+            assert "gs://source-archive-bucket/uniref90/" in restore_script
+            assert "gs://my-bucket/uniref90/" in restore_script
+
+            # Same-bucket source_bucket == gcs_bucket skips job (ready for Hyperdisk ML hydration)
+            mock_submit.reset_mock()
+            skipped = submit_download(
+                db_name="uniref90",
+                db_config=db_config,
+                project_id="proj",
+                region="us-central1",
+                zone="us-central1-a",
+                vpc_network="projects/proj/global/networks/foldrun-network",
+                gcs_bucket="my-bucket",
+                source_bucket="my-bucket",
+            )
+            assert skipped["status"] == "skipped"
+            mock_submit.assert_not_called()
+
+    def test_requires_hyperdisk_hydration_and_wait_for_batch_jobs(self, monkeypatch):
+        """requires_hyperdisk_hydration() distinguishes weights vs ref DBs; wait_for_batch_jobs() handles retries & errors."""
+        from google.api_core import exceptions as api_exceptions
+
+        from foldrun_app.core.download import requires_hyperdisk_hydration, wait_for_batch_jobs
+        from tests.unit.helpers.fake_gcp import FakeBatchClient, make_batch_job_state
+
+        manifest = load_manifest()
+        assert requires_hyperdisk_hydration(["boltz2_cache", "alphafold_params"], manifest) is False
+        assert (
+            requires_hyperdisk_hydration(["esmfold2_fast_cache", "of3_params"], manifest) is False
+        )
+        assert requires_hyperdisk_hydration(["boltz2_cache", "uniref90"], manifest) is True
+
+        monkeypatch.setattr("foldrun_app.core.download.time.sleep", lambda *_: None)
+
+        # Multi-job success with transient API error tolerance
+        ok_client = FakeBatchClient(
+            [
+                make_batch_job_state("RUNNING"),
+                api_exceptions.ServiceUnavailable("transient 503"),
+                make_batch_job_state("SUCCEEDED"),
+                make_batch_job_state("SUCCEEDED"),
             ]
         )
-        default_val = subprocess.check_output(
-            ["bash", "-c", f"{snippet}\nprintf '%s' \"$SYNC_SOURCE\""],
-            env={},
-            text=True,
+        res = wait_for_batch_jobs(
+            ["projects/p/locations/r/jobs/j1", "projects/p/locations/r/jobs/j2"],
+            project_id="p",
+            poll_interval=0.0,
+            client=ok_client,
         )
-        assert default_val == "/mnt/nfs/foldrun/uniref90/"
+        assert set(res["succeeded"]) == {
+            "projects/p/locations/r/jobs/j1",
+            "projects/p/locations/r/jobs/j2",
+        }
+        assert res["failed"] == []
 
-        override_val = subprocess.check_output(
-            ["bash", "-c", f"{snippet}\nprintf '%s' \"$SYNC_SOURCE\""],
-            env={"GCS_SYNC_SOURCE": "/mnt/scratch/uniref90/"},
-            text=True,
-        )
-        assert override_val == "/mnt/scratch/uniref90/"
+        # Terminal FAILED job raises RuntimeError
+        fail_client = FakeBatchClient([make_batch_job_state("FAILED", events=["exit 1"])])
+        with pytest.raises(RuntimeError):
+            wait_for_batch_jobs(
+                ["projects/p/locations/r/jobs/j-fail"],
+                project_id="p",
+                poll_interval=0.0,
+                client=fail_client,
+            )
 
     def test_submit_download_sanitizes_model_underscores_in_batch_job_id(self):
         """Cloud Batch job_id replaces underscores in model and db_name with hyphens."""
@@ -487,7 +623,7 @@ class TestDownloadSecurity:
         db_config = {
             "models": ["custom_model_v2"],
             "display_name": "Custom Params",
-            "nfs_path": "custom/params",
+            "db_path": "custom/params",
             "source": "https://example.com/params.tar",
         }
         with patch("foldrun_app.core.batch.submit_batch_job") as mock_submit:
@@ -502,10 +638,7 @@ class TestDownloadSecurity:
                 project_id="proj",
                 region="us-central1",
                 zone="us-central1-a",
-                filestore_ip="10.0.0.1",
-                filestore_network="default",
-                nfs_share="share",
-                nfs_mount="/mnt/nfs/foldrun",
+                vpc_network="projects/proj/global/networks/foldrun-network",
                 gcs_bucket="my-bucket",
             )
             job_id = mock_submit.call_args[1]["job_id"]
@@ -520,7 +653,7 @@ class TestDownloadSecurity:
         missing_parent = tmp_path / "missing_parent" / "databases.yaml"
         bundled_yaml = tmp_path / "bundled" / "databases.yaml"
         bundled_yaml.parent.mkdir(parents=True)
-        bundled_yaml.write_text("databases:\n  test_db:\n    nfs_path: test\nmodes: {}\n")
+        bundled_yaml.write_text("databases:\n  test_db:\n    db_path: test\nmodes: {}\n")
 
         monkeypatch.setattr(dl_mod, "DATABASES_YAML", missing_parent)
         monkeypatch.setattr(dl_mod, "BUNDLED_DATABASES_YAML", bundled_yaml)
@@ -585,13 +718,13 @@ class TestDatabaseSetupScripts:
         """pdb_seqres downloads to a separate raw file without --continue=true so --force refreshes cannot corrupt FASTA records."""
         manifest = load_manifest()
         script = build_script(
-            "pdb_seqres", manifest["databases"]["pdb_seqres"], "/mnt/nfs/foldrun/pdb_seqres"
+            "pdb_seqres", manifest["databases"]["pdb_seqres"], "/mnt/db-stage/pdb_seqres"
         )
         assert "--continue=true" not in script
         assert "--allow-overwrite=true" in script
         assert "--max-connection-per-server=16 --split=16" in script
         assert "--out=pdb_seqres_raw.txt" in script
-        assert "rm -f /mnt/nfs/foldrun/pdb_seqres/pdb_seqres_raw.txt" in script
+        assert "rm -f /mnt/db-stage/pdb_seqres/pdb_seqres_raw.txt" in script
 
     def test_database_scripts_use_parallel_aria2c_and_pigz(self, tmp_path):
         """uniprot, pdb70, uniref30, rfam, and rnacentral use 16-stream aria2c and pigz decompression."""
@@ -605,7 +738,7 @@ class TestDatabaseSetupScripts:
         dbs = manifest["databases"]
 
         for name in ("uniprot", "pdb70", "uniref30", "pdb_seqres"):
-            script = build_script(name, dbs[name], f"/mnt/nfs/{dbs[name]['nfs_path']}")
+            script = build_script(name, dbs[name], f"/mnt/db-stage/{dbs[name]['db_path']}")
             for line in script.splitlines():
                 if "aria2c " in line:
                     assert "--max-connection-per-server=16 --split=16" in line, (
@@ -613,17 +746,19 @@ class TestDatabaseSetupScripts:
                     )
 
         for name in ("pdb70", "uniref30"):
-            script = build_script(name, dbs[name], f"/mnt/nfs/{dbs[name]['nfs_path']}")
+            script = build_script(name, dbs[name], f"/mnt/db-stage/{dbs[name]['db_path']}")
             assert "tar --use-compress-program=pigz -xf" in script
 
         for name in ("rfam", "rnacentral"):
-            script = build_script(name, dbs[name], f"/mnt/nfs/{dbs[name]['nfs_path']}")
+            script = build_script(name, dbs[name], f"/mnt/db-stage/{dbs[name]['db_path']}")
             assert "unpigz" in script
         assert dbs["rnacentral"].get("machine_type") == "c4-standard-4-lssd"
-        rnacentral_script = build_script("rnacentral", dbs["rnacentral"], "/mnt/nfs/rnacentral")
-        assert "> /mnt/nfs/rnacentral/rnacentral.fasta.tmp" in rnacentral_script
+        rnacentral_script = build_script(
+            "rnacentral", dbs["rnacentral"], "/mnt/db-stage/rnacentral"
+        )
+        assert "> /mnt/db-stage/rnacentral/rnacentral.fasta.tmp" in rnacentral_script
         assert (
-            "mv /mnt/nfs/rnacentral/rnacentral.fasta.tmp /mnt/nfs/rnacentral/rnacentral.fasta"
+            "mv /mnt/db-stage/rnacentral/rnacentral.fasta.tmp /mnt/db-stage/rnacentral/rnacentral.fasta"
             in rnacentral_script
         )
 
@@ -636,10 +771,7 @@ class TestDatabaseSetupScripts:
                 project_id="proj",
                 region="us-central1",
                 zone="us-central1-a",
-                filestore_ip="10.0.0.1",
-                filestore_network="default",
-                nfs_share="share",
-                nfs_mount="/mnt/nfs/foldrun",
+                vpc_network="projects/proj/global/networks/foldrun-network",
                 gcs_bucket="my-bucket",
             )
             full_script = mock_submit.call_args[1]["script"]
@@ -703,20 +835,20 @@ class TestDatabaseSetupScripts:
         )
         assert "SHOULD_NOT_REACH_HERE" not in result.stdout
 
-    def test_pdb_mmcif_streams_decompressed_files_directly_to_nfs(self):
+    def test_pdb_mmcif_streams_decompressed_files_to_stage_dest(self):
         """pdb_mmcif moves decompressed .cif files directly to {dest}/mmcif_files/ so 1x 375 GiB Local SSD does not fill up."""
         manifest = load_manifest()
         script = build_script(
-            "pdb_mmcif", manifest["databases"]["pdb_mmcif"], "/mnt/nfs/foldrun/pdb_mmcif"
+            "pdb_mmcif", manifest["databases"]["pdb_mmcif"], "/mnt/db-stage/pdb_mmcif"
         )
         assert "rm -rf /mnt/scratch/raw" in script
-        assert "mv -t /mnt/nfs/foldrun/pdb_mmcif/mmcif_files/" in script
+        assert "mv -t /mnt/db-stage/pdb_mmcif/mmcif_files/" in script
         assert "/mnt/scratch/pdb_mmcif/mmcif_files" not in script
         assert "cp -au" not in script
         assert "GCS_SYNC_SOURCE" not in script
 
     def test_boltz2_cache_pins_immutable_commit_and_verifies_sha256(self, tmp_path):
-        """boltz2_cache pins Hugging Face commit SHA and fails fast on SHA-256 mismatch before extraction."""
+        """boltz2_cache pins Hugging Face commit SHA and fails fast on SHA-256 mismatch."""
         import subprocess
 
         manifest = load_manifest()
@@ -739,22 +871,19 @@ class TestDatabaseSetupScripts:
         res = subprocess.run(["bash", "-e", "-c", checksum_block], capture_output=True, text=True)
         assert res.returncode != 0
 
-    def test_boltz2_cache_retains_mols_tar_for_fast_gcs_staging(self):
-        """boltz2_cache extracts mols.tar for NFS rollback while retaining mols.tar for GCS predict staging."""
+    def test_boltz2_cache_retains_mols_tar_without_unnecessary_extraction(self):
+        """Phase 2 boltz2_cache retains SHA-256 verified mols.tar for GCS predict staging without extracting 40k tiny files."""
         manifest = load_manifest()
         script = build_script(
-            "boltz2_cache", manifest["databases"]["boltz2_cache"], "/mnt/nfs/foldrun/boltz2/cache"
+            "boltz2_cache", manifest["databases"]["boltz2_cache"], "/mnt/db-stage/boltz2/cache"
         )
-        assert (
-            "tar -xf /mnt/nfs/foldrun/boltz2/cache/mols.tar --no-same-owner --no-same-permissions -C /mnt/nfs/foldrun/boltz2/cache"
-            in script
-        )
+        assert "tar -xf" not in script
         assert not any("rm " in line and "mols.tar" in line for line in script.splitlines()), (
             f"boltz2_cache script must not delete mols.tar:\n{script}"
         )
 
-    def test_mmseqs2_conversion_pins_tagged_release_and_verifies_sha256(self):
-        """submit_mmseqs2_conversions uses a tagged MMseqs2 release with SHA-256 verification."""
+    def test_mmseqs2_conversion_pins_tagged_release_and_verifies_sha256_filestore_free(self):
+        """submit_mmseqs2_conversions uses pinned MMseqs2 18-8cc5c, fails closed without NVMe, and syncs straight to GCS."""
         from unittest.mock import patch
 
         from foldrun_app.core.download import submit_mmseqs2_conversions
@@ -769,10 +898,7 @@ class TestDatabaseSetupScripts:
                 project_id="proj",
                 region="us-central1",
                 zone="us-central1-a",
-                filestore_ip="10.0.0.1",
-                filestore_network="default",
-                nfs_share="datasets",
-                nfs_mount="/mnt/nfs/foldrun",
+                vpc_network="projects/proj/global/networks/foldrun-network",
                 gcs_bucket="my-bucket",
                 databases=["uniref90"],
             )
@@ -783,83 +909,398 @@ class TestDatabaseSetupScripts:
                 "soedinglab/MMseqs2/releases/download/18-8cc5c/mmseqs-linux-avx2.tar.gz" in script
             )
             assert "sha256sum -c -" in script
-            assert "rm -rf /mnt/localssd && ln -sfnT /mnt/scratch /mnt/localssd" in script
-            assert (
-                "rm -rf /mnt/localssd && ln -sfnT '/mnt/nfs/foldrun/uniref90/mmseqs_scratch' /mnt/localssd"
-                in script
-            )
+            assert "gs://my-bucket/uniref90/" in script
+            assert "gcloud storage cp" in script
+            # Must fail closed if no local NVMe SSD is detected (never fall back to /tmp or NFS)
+            assert "No local NVMe SSD found" in script
+            assert "exit 1" in script
+            assert "/mnt/nfs" not in script
 
     def test_tar_extractions_strip_upstream_owner_and_permissions(self):
-        """All tar-extracted databases (pdb70, uniref30, bfd, etc.) pass --no-same-owner --no-same-permissions."""
+        """All tar-extracted databases (pdb70, uniref30, bfd, alphafold_params) pass --no-same-owner --no-same-permissions."""
         manifest = load_manifest()
-        for db_name in ("pdb70", "uniref30", "bfd", "alphafold_params", "boltz2_cache"):
+        for db_name in ("pdb70", "uniref30", "bfd", "alphafold_params"):
             script = build_script(
-                db_name, manifest["databases"][db_name], f"/mnt/nfs/foldrun/{db_name}"
+                db_name, manifest["databases"][db_name], f"/mnt/db-stage/{db_name}"
             )
             assert "--no-same-owner --no-same-permissions" in script, (
                 f"{db_name} must strip upstream tar owner/permissions:\n{script}"
             )
 
-    def test_submit_fix_permissions_builds_world_readable_script(self):
-        """submit_fix_permissions normalizes only non-world-readable files and skips lost+found."""
-        from unittest.mock import patch
+    def test_submit_fix_permissions_removed(self):
+        """Phase 2 hard cut removes submit_fix_permissions() completely."""
+        import foldrun_app.core.download as dl_mod
 
-        from foldrun_app.core.download import submit_fix_permissions
+        assert not hasattr(dl_mod, "submit_fix_permissions")
 
-        with patch("foldrun_app.core.batch.submit_batch_job") as mock_submit:
-            mock_submit.return_value = {
-                "job_id": "psp-fix-nfs-perms-1",
-                "job_name": "projects/proj/locations/us-central1/jobs/psp-fix-nfs-perms-1",
-                "console_url": "http://test",
+    @pytest.mark.parametrize(
+        "malicious_url",
+        [
+            "https://example.com/a.tar.gz'; echo PWNED; #",
+            "https://example.com/a.tar.gz\necho PWNED",
+        ],
+    )
+    def test_build_script_blocks_shell_injection_in_source_url(self, tmp_path, malicious_url):
+        """build_script() either rejects malicious source URLs or quotes them so bash cannot run injected commands."""
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        for tool in ("aria2c", "tar", "pigz", "unpigz", "gunzip", "rm"):
+            shim = fake_bin / tool
+            shim.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+            shim.chmod(0o755)
+
+        try:
+            script = build_script(
+                "uniref90",
+                {"source": malicious_url, "extract": "tar"},
+                str(tmp_path / "dest"),
+            )
+        except ValueError:
+            return
+
+        res = subprocess.run(
+            ["bash", "-c", script],
+            env={"PATH": f"{fake_bin}:/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert "PWNED" not in res.stdout
+        assert "PWNED" not in res.stderr
+
+    def test_setup_data_show_status_checks_mmseqs_idx_without_trailing_slash(self, capsys):
+        """show_status() passes expected_file='<mmseqs_name>.idx' without trailing slash and reports (mmseqs2: ready)."""
+        import importlib.util
+        from pathlib import Path
+        from unittest.mock import MagicMock, patch
+
+        script_path = Path(__file__).resolve().parents[2] / "scripts" / "setup_data.py"
+        spec = importlib.util.spec_from_file_location("setup_data_status_test", script_path)
+        assert spec is not None and spec.loader is not None
+        setup_data = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(setup_data)
+
+        class _DummyCfg:
+            project_id = "test-proj"
+            region = "us-central1"
+            zone = "us-central1-a"
+            databases_bucket_name = "test-proj-gdbs"
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+        # Fake storage client only matches exact object prefix 'uniref90/uniref90_mmseqs.idx' (no trailing '/')
+        seen_prefixes: list[str] = []
+        fake_bucket = MagicMock()
+
+        def _list_blobs(*, prefix: str, max_results: int = 1):
+            seen_prefixes.append(prefix)
+            return [MagicMock()] if prefix == "uniref90/uniref90_mmseqs.idx" else []
+
+        fake_bucket.list_blobs.side_effect = _list_blobs
+        fake_storage = MagicMock()
+        fake_storage.bucket.return_value = fake_bucket
+
+        manifest = {
+            "databases": {
+                "uniref90": {
+                    "models": ["af2"],
+                    "display_name": "UniRef90",
+                    "db_path": "uniref90",
+                }
             }
-            out = submit_fix_permissions(
-                project_id="proj",
-                region="us-central1",
-                zone="us-central1-a",
-                filestore_ip="10.0.0.1",
-                filestore_network="default",
-                nfs_share="datasets",
-                nfs_mount="/mnt/nfs/foldrun",
-                db_names=["pdb70", "uniref30"],
+        }
+        check_calls: list[tuple[tuple, dict]] = []
+        real_check_gcs_exists = setup_data.check_gcs_exists
+
+        def _spy_check(*args, **kwargs):
+            check_calls.append((args, kwargs))
+            return real_check_gcs_exists(*args, **kwargs)
+
+        with (
+            patch.object(setup_data, "CoreConfig", _DummyCfg),
+            patch.object(setup_data, "check_existing", return_value={"uniref90": True}),
+            patch.object(setup_data, "list_hyperdisk_ref_disks", return_value=[]),
+            patch.object(setup_data, "check_gcs_exists", side_effect=_spy_check),
+            patch("foldrun_app.core.download.storage.Client", return_value=fake_storage),
+        ):
+            setup_data.show_status(manifest)
+
+        out = capsys.readouterr().out
+        assert "uniref90/uniref90_mmseqs.idx" in seen_prefixes
+        assert "uniref90/uniref90_mmseqs/" not in seen_prefixes
+        assert any(
+            args[:2] == ("test-proj-gdbs", "uniref90")
+            and (
+                kwargs.get("expected_file") == "uniref90_mmseqs.idx"
+                or (len(args) >= 3 and args[2] == "uniref90_mmseqs.idx")
             )
-            assert out["status"] == "submitted"
-            assert out["target_dirs"] == ["/mnt/nfs/foldrun/pdb70", "/mnt/nfs/foldrun/uniref30"]
-            script = mock_submit.call_args.kwargs["script"]
-            assert "-name 'lost+found' -prune" in script
-            assert "chmod a+rX /mnt/nfs/foldrun/pdb70" in script
-            assert "chmod a+rX /mnt/nfs/foldrun/uniref30" in script
-            assert mock_submit.call_args.kwargs["labels"]["task"] == "fix-nfs-permissions"
+            for args, kwargs in check_calls
+        )
+        assert "(mmseqs2: ready)" in out
 
-            with pytest.raises(ValueError, match="Invalid nfs_mount"):
-                submit_fix_permissions(
-                    project_id="proj",
-                    region="us-central1",
-                    zone="us-central1-a",
-                    filestore_ip="10.0.0.1",
-                    filestore_network="default",
-                    nfs_share="datasets",
-                    nfs_mount="/mnt/nfs/../etc",
-                )
+    def test_setup_data_cli_hydrate_prune_whitespace_and_skipped_branches(self, monkeypatch):
+        """setup_data.py CLI covers --hydrate, --size-gb auto, --prune-old-disks, whitespace --source-bucket, and skipped auto-hydrate."""
+        import importlib.util
+        import sys
+        from pathlib import Path
+        from unittest.mock import MagicMock, patch
 
-            with pytest.raises(ValueError, match="Invalid nfs_mount"):
-                submit_fix_permissions(
-                    project_id="proj",
-                    region="us-central1",
-                    zone="us-central1-a",
-                    filestore_ip="10.0.0.1",
-                    filestore_network="default",
-                    nfs_share="datasets",
-                    nfs_mount="/mnt/nfs/foldrun\nwhoami",
-                )
+        script_path = Path(__file__).resolve().parents[2] / "scripts" / "setup_data.py"
+        spec = importlib.util.spec_from_file_location("setup_data_cli_extra_test", script_path)
+        assert spec is not None and spec.loader is not None
+        setup_data = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(setup_data)
 
-            skipped = submit_fix_permissions(
-                project_id="proj",
-                region="us-central1",
-                zone="us-central1-a",
-                filestore_ip="10.0.0.1",
-                filestore_network="default",
-                nfs_share="datasets",
-                nfs_mount="/mnt/nfs/foldrun",
-                db_names=["nonexistent_db"],
-            )
-            assert skipped["status"] == "skipped"
+        class _DummyCfg:
+            project_id = "test-proj"
+            region = "us-central1"
+            zone = "us-central1-a"
+            vpc_network = "projects/test-proj/global/networks/foldrun-network"
+            subnet_id = ""
+            databases_bucket_name = "test-proj-gdbs"
+            hyperdisk_ml_size_gb = 2000
+            hyperdisk_ml_throughput_mbps = 1200
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+        # 1. --hydrate --size-gb auto --throughput-mbps 1400 --keep-old-disks --keep-failed-disk + padded --source-bucket
+        hydrate_mock = MagicMock(return_value={"disk_name": "psp-ref-db-1", "status": "active"})
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "setup_data.py",
+                "--hydrate",
+                "--size-gb",
+                "auto",
+                "--throughput-mbps",
+                "1400",
+                "--keep-old-disks",
+                "--keep-failed-disk",
+                "--source-bucket",
+                "  other-archive-bucket  ",
+            ],
+        )
+        with (
+            patch.object(setup_data, "CoreConfig", _DummyCfg),
+            patch.object(setup_data, "hydrate_hyperdisk", hydrate_mock),
+        ):
+            setup_data.main()
+        hydrate_mock.assert_called_once()
+        h_kwargs = hydrate_mock.call_args.kwargs
+        assert h_kwargs["size_gb"] == "auto"
+        assert h_kwargs["throughput_mbps"] == 1400
+        assert h_kwargs["keep_old_disks"] is True
+        assert h_kwargs["keep_failed_disk"] is True
+        assert h_kwargs["source_bucket"] == "other-archive-bucket"
+        assert h_kwargs["db_names"] is None
+
+        # 2. --prune-old-disks (dry-run and live)
+        prune_mock = MagicMock(
+            return_value={
+                "deleted": ["old-1"],
+                "would_delete": ["old-1"],
+                "skipped_in_use": [],
+                "errors": [],
+            }
+        )
+        monkeypatch.setattr(sys, "argv", ["setup_data.py", "--prune-old-disks", "--dry-run"])
+        with (
+            patch.object(setup_data, "CoreConfig", _DummyCfg),
+            patch.object(setup_data, "prune_retired_hyperdisks", prune_mock),
+        ):
+            setup_data.main()
+        prune_mock.assert_called_once_with(
+            "test-proj", "us-central1-a", include_failed=True, dry_run=True
+        )
+
+        prune_mock.reset_mock()
+        monkeypatch.setattr(sys, "argv", ["setup_data.py", "--prune-old-disks"])
+        with (
+            patch.object(setup_data, "CoreConfig", _DummyCfg),
+            patch.object(setup_data, "prune_retired_hyperdisks", prune_mock),
+        ):
+            setup_data.main()
+        prune_mock.assert_called_once_with(
+            "test-proj", "us-central1-a", include_failed=True, dry_run=False
+        )
+
+        # 3. submitted == 0 and skipped > 0: auto-hydrates when no active disk exists
+        skipped_res = {
+            "submitted_count": 0,
+            "skipped_count": 1,
+            "error_count": 0,
+            "total": 1,
+            "jobs": [
+                {
+                    "status": "skipped",
+                    "database_name": "uniref90",
+                    "message": "Already in GCS",
+                }
+            ],
+        }
+        hydrate_mock.reset_mock()
+        monkeypatch.setattr(sys, "argv", ["setup_data.py", "--db", "uniref90"])
+        with (
+            patch.object(setup_data, "CoreConfig", _DummyCfg),
+            patch.object(setup_data, "submit_downloads", return_value=skipped_res),
+            patch.object(setup_data, "resolve_active_hyperdisk", return_value=None),
+            patch.object(setup_data, "hydrate_hyperdisk", hydrate_mock),
+        ):
+            setup_data.main()
+        hydrate_mock.assert_called_once()
+        assert hydrate_mock.call_args.kwargs["db_names"] is None
+
+        # 4. submitted == 0 and skipped > 0 with existing active disk skips redundant hydration,
+        #    unless same-bucket --source-bucket (even whitespace-padded) explicitly requests rehydration
+        hydrate_mock.reset_mock()
+        monkeypatch.setattr(sys, "argv", ["setup_data.py", "--db", "uniref90"])
+        with (
+            patch.object(setup_data, "CoreConfig", _DummyCfg),
+            patch.object(setup_data, "submit_downloads", return_value=skipped_res),
+            patch.object(
+                setup_data,
+                "resolve_active_hyperdisk",
+                return_value={"name": "psp-ref-db-existing"},
+            ),
+            patch.object(setup_data, "hydrate_hyperdisk", hydrate_mock),
+        ):
+            setup_data.main()
+        hydrate_mock.assert_not_called()
+
+        hydrate_mock.reset_mock()
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["setup_data.py", "--db", "uniref90", "--source-bucket", "  test-proj-gdbs  "],
+        )
+        with (
+            patch.object(setup_data, "CoreConfig", _DummyCfg),
+            patch.object(setup_data, "submit_downloads", return_value=skipped_res),
+            patch.object(
+                setup_data,
+                "resolve_active_hyperdisk",
+                return_value={"name": "psp-ref-db-existing"},
+            ),
+            patch.object(setup_data, "hydrate_hyperdisk", hydrate_mock),
+        ):
+            setup_data.main()
+        hydrate_mock.assert_called_once()
+        assert hydrate_mock.call_args.kwargs["source_bucket"] == "test-proj-gdbs"
+
+    def test_setup_data_cli_auto_hydrates_full_volume_and_removes_fix_permissions(
+        self, monkeypatch
+    ):
+        """setup_data.py auto-hydrates with db_names=None (never partial overwrite), skips weights-only, and drops --fix-permissions."""
+        import importlib.util
+        import sys
+        from pathlib import Path
+        from unittest.mock import MagicMock, patch
+
+        script_path = Path(__file__).resolve().parents[2] / "scripts" / "setup_data.py"
+        spec = importlib.util.spec_from_file_location("setup_data_phase2_test", script_path)
+        assert spec is not None and spec.loader is not None
+        setup_data = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(setup_data)
+
+        # --fix-permissions must be rejected by CLI parser
+        monkeypatch.setattr(sys, "argv", ["setup_data.py", "--fix-permissions"])
+        with pytest.raises(SystemExit):
+            setup_data.main()
+
+        # Partial DB download (--db uniref90) must auto-hydrate full volume (db_names=None)
+        class _DummyCfg:
+            project_id = "test-proj"
+            region = "us-central1"
+            zone = "us-central1-a"
+            vpc_network = "projects/test-proj/global/networks/foldrun-network"
+            subnet_id = ""
+            databases_bucket_name = "test-proj-gdbs"
+            hyperdisk_ml_size_gb = 2000
+            hyperdisk_ml_throughput_mbps = 1200
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+        def _submit_ok(db_name: str, job_id: str) -> dict:
+            return {
+                "submitted_count": 1,
+                "skipped_count": 0,
+                "error_count": 0,
+                "total": 1,
+                "jobs": [
+                    {
+                        "status": "submitted",
+                        "database_name": db_name,
+                        "job_id": job_id,
+                        "job_name": f"projects/p/locations/r/jobs/{job_id}",
+                        "gcs_destination": f"gs://test-proj-gdbs/{db_name}/",
+                    }
+                ],
+            }
+
+        hydrate_mock = MagicMock(return_value={"disk_name": "psp-ref-db-1", "status": "active"})
+        monkeypatch.setattr(sys, "argv", ["setup_data.py", "--db", "uniref90", "--force"])
+        with (
+            patch.object(setup_data, "CoreConfig", _DummyCfg),
+            patch.object(
+                setup_data,
+                "submit_downloads",
+                return_value=_submit_ok("uniref90", "j1"),
+            ),
+            patch.object(
+                setup_data,
+                "wait_for_batch_jobs",
+                return_value={"succeeded": ["projects/p/locations/r/jobs/j1"], "failed": []},
+            ),
+            patch.object(setup_data, "hydrate_hyperdisk", hydrate_mock),
+        ):
+            setup_data.main()
+
+        hydrate_mock.assert_called_once()
+        # Critical full-volume safety invariant: db_names MUST be None (never ["uniref90"])
+        assert hydrate_mock.call_args.kwargs.get("db_names") is None
+
+        # Weight-only download (--db boltz2_cache) must NOT trigger Hyperdisk ML hydration
+        hydrate_mock.reset_mock()
+        monkeypatch.setattr(sys, "argv", ["setup_data.py", "--db", "boltz2_cache", "--force"])
+        with (
+            patch.object(setup_data, "CoreConfig", _DummyCfg),
+            patch.object(
+                setup_data,
+                "submit_downloads",
+                return_value=_submit_ok("boltz2_cache", "j2"),
+            ),
+            patch.object(
+                setup_data,
+                "wait_for_batch_jobs",
+                return_value={"succeeded": ["projects/p/locations/r/jobs/j2"], "failed": []},
+            ),
+            patch.object(setup_data, "hydrate_hyperdisk", hydrate_mock),
+        ):
+            setup_data.main()
+        hydrate_mock.assert_not_called()
+
+        # --no-hydrate suppresses auto-hydration even for MSA DBs
+        hydrate_mock.reset_mock()
+        monkeypatch.setattr(
+            sys, "argv", ["setup_data.py", "--db", "uniref90", "--force", "--no-hydrate"]
+        )
+        with (
+            patch.object(setup_data, "CoreConfig", _DummyCfg),
+            patch.object(
+                setup_data,
+                "submit_downloads",
+                return_value=_submit_ok("uniref90", "j3"),
+            ),
+            patch.object(
+                setup_data,
+                "wait_for_batch_jobs",
+                return_value={"succeeded": ["projects/p/locations/r/jobs/j3"], "failed": []},
+            ),
+            patch.object(setup_data, "hydrate_hyperdisk", hydrate_mock),
+        ):
+            setup_data.main()
+        hydrate_mock.assert_not_called()

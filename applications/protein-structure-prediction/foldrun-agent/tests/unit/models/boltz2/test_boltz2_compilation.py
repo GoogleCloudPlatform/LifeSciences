@@ -29,13 +29,14 @@ def mock_env():
         "GCP_PROJECT_ID": "test-project",
         "GCP_REGION": "us-central1",
         "GCS_BUCKET_NAME": "test-bucket",
-        "FILESTORE_ID": "test-nfs",
+        "VPC_NETWORK": "projects/test-project/global/networks/foldrun-network",
         "ALPHAFOLD_COMPONENTS_IMAGE": "af2-image:latest",
         "BATCH_LAUNCHER_IMAGE": "us-central1-docker.pkg.dev/test-project/foldrun-repo/batch-launcher:latest",
         "BOLTZ2_COMPONENTS_IMAGE": "boltz2-image:stable",
-        "NFS_SERVER": "10.1.0.2",
-        "NFS_PATH": "/datasets",
-        "NFS_MOUNT_POINT": "/mnt/nfs/foldrun",
+        "HYPERDISK_ML_DISK_NAME": "psp-ref-db-20261214-000000",
+        "HYPERDISK_DEVICE_NAME": "ref-db",
+        "HYPERDISK_MOUNT_POINT": "/mnt/disks/ref-db",
+        "HYPERDISK_READ_AHEAD_KB": "4096",
         "NETWORK": "projects/123/global/networks/test-net",
         "PREDICT_MACHINE_TYPE": "a2-highgpu-1g",
         "PREDICT_ACCELERATOR_TYPE": "NVIDIA_TESLA_A100",
@@ -283,28 +284,47 @@ class TestBOLTZ2PipelineCompilation:
         assert "cache_gcs_path" in raw_default
         assert "nfs_cache_path" not in raw_default
 
-    def test_whitespace_env_vars_compile_cleanly_with_defaults(self, tmp_path):
-        """Whitespace-only storage/NFS env vars fall back to defaults instead of crashing on import."""
+    def test_whitespace_env_vars_compile_cleanly_with_defaults_and_diskless_mode(self, tmp_path):
+        """Whitespace-only Hyperdisk ML env vars fall back to defaults and diskless core mode compiles cleanly."""
         from kfp import compiler
 
         from foldrun_app.models.boltz2.utils.pipeline_utils import load_vertex_pipeline
 
         ws_env = {
-            "STORAGE_BACKEND": "\t",
             "GCP_ZONE": "  ",
-            "NFS_MOUNT_OPTIONS": "   ",
-            "NFS_READ_AHEAD_KB": "   ",
+            "HYPERDISK_MOUNT_POINT": "   ",
+            "HYPERDISK_READ_AHEAD_KB": "   ",
         }
         with patch.dict(os.environ, ws_env, clear=False):
             for key in list(sys.modules.keys()):
                 if key == "config":
                     del sys.modules[key]
             pipeline = load_vertex_pipeline(enable_flex_start=False)
+            from foldrun_app.models.boltz2.pipeline import config as b2_cfg
+
+            assert b2_cfg.HYPERDISK_MOUNT_POINT == "/mnt/disks/ref-db"
+            assert b2_cfg.HYPERDISK_READ_AHEAD_KB == 4096
+            assert not hasattr(b2_cfg, "STORAGE_BACKEND")
+            assert not hasattr(b2_cfg, "NFS_SERVER")
             out_path = tmp_path / "boltz2_ws.yaml"
             compiler.Compiler().compile(pipeline_func=pipeline, package_path=str(out_path))
         raw = out_path.read_text(encoding="utf-8")
         spec = yaml.safe_load(raw)
         _assert_peering_free(spec, raw)
+
+        # Diskless core mode
+        with patch.dict(
+            os.environ, {"HYPERDISK_ML_DISK_NAME": "", "HYPERDISK_DEVICE_NAME": ""}, clear=False
+        ):
+            for key in list(sys.modules.keys()):
+                if key == "config":
+                    del sys.modules[key]
+            dl_pipeline = load_vertex_pipeline(enable_flex_start=False)
+            out_dl = tmp_path / "boltz2_diskless.yaml"
+            compiler.Compiler().compile(pipeline_func=dl_pipeline, package_path=str(out_dl))
+        dl_spec = yaml.safe_load(out_dl.read_text(encoding="utf-8"))
+        msa_params = dl_spec["root"]["dag"]["tasks"]["batch-msa-launcher"]["inputs"]["parameters"]
+        assert msa_params["hyperdisk_device_name"]["runtimeValue"]["constant"] == ""
 
     def test_boltz2_submit_rejects_unauthorized_embedded_gcs_msa(self):
         """BOLTZ2SubmitPredictionTool rejects unauthorized gs:// protein.msa URIs before pipeline submission."""
@@ -365,7 +385,7 @@ class TestBOLTZ2PredictComponentArgs:
         assert "query_local" in source  # the local copy of the query YAML
 
     def test_passes_inference_ckpt_path(self):
-        """Predict passes --cache for NFS weights."""
+        """Predict passes --cache for GCS-staged weights."""
         source = self._read_predict_source()
         assert "--cache=" in source
 

@@ -553,7 +553,7 @@ def _run_of3_msa(
                     ctx, chain, seq_key, sequence, seq_hash, chain_work_dir
                 )
 
-    # Bundle matched mmCIF templates into templates.tar for NFS-free OF3 Predict.
+    # Bundle matched mmCIF templates into templates.tar for GCS-backed OF3 Predict.
     matched_pdb_ids: list[str] = []
     seen_pids: set[str] = set()
     bundled_count = 0
@@ -943,8 +943,8 @@ def run_msa_request(
         rfam_path = resolve_db_path(db_mount_path, db_paths.get("rfam"))
         rnacentral_path = resolve_db_path(db_mount_path, db_paths.get("rnacentral"))
 
-        # Fail fast (<5ms) if pre-existing NFS archives still carry restrictive 0600 permissions
-        # unreadable by unprivileged UID 10001 (mirrors af2_runner.py pre-flight check).
+        # Fail fast (<5ms) if hydrated Hyperdisk ML database files carry restrictive 0600
+        # permissions unreadable by unprivileged UID 10001 (mirrors af2_runner.py pre-flight check).
         _db_check_candidates = [
             p
             for p in (uniref90_path, mgnify_path, pdb_seqres_path, rfam_path, rnacentral_path)
@@ -957,9 +957,9 @@ def run_msa_request(
             raise PermissionError(
                 "Reference database file(s) are not readable by the unprivileged Cloud Batch "
                 f"worker (UID {os.getuid()}): {', '.join(unreadable)}. Upstream archives may have "
-                "been extracted with restrictive 0600 permissions on an existing Filestore volume. "
-                "Run 'python scripts/setup_data.py --fix-permissions' once to make existing "
-                "reference databases world-readable."
+                "restrictive permissions on the Hyperdisk ML volume. "
+                "Run 'python scripts/setup_data.py --hydrate' (or './deploy-all.sh <PROJECT_ID> "
+                "<REGION> --steps hydrate') to hydrate a world-readable Hyperdisk ML volume."
             )
 
         ctx = _MSARunContext(

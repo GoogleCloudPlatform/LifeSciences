@@ -14,24 +14,30 @@
 
 # Database manifest for FoldRun models.
 #
-# Each entry defines a database to download to NFS via Cloud Batch.
+# Each entry defines a database to stage to GCS via Cloud Batch, and optionally
+# hydrate onto the Zonal Hyperdisk ML (READ_ONLY_MANY) reference volume.
 # The generic downloader reads this YAML and submits one Batch job per entry.
 #
 # Fields:
-#   models:       List of models that use this database. Used for --models filtering.
-#                 Shared databases (e.g. uniref90) list multiple models so that
-#                 installing any one model pulls in its dependencies. Downloaded once,
-#                 no duplication on NFS.
-#   display_name: Human-readable name shown in logs.
-#   nfs_path:     Subdirectory under NFS_MOUNT_POINT (e.g. /mnt/nfs/foldrun/<nfs_path>).
-#   machine_type: Cloud Batch VM type (default: n4-standard-2).
+#   models:               List of models that use this database. Used for --models filtering.
+#                         Shared databases (e.g. uniref90) list multiple models so that
+#                         installing any one model pulls in its dependencies. Downloaded once,
+#                         no duplication in GCS or Hyperdisk ML.
+#   display_name:         Human-readable name shown in logs.
+#   db_path:              Relative path under gs://{databases_bucket}/<db_path> and
+#                         HYPERDISK_MOUNT_POINT/<db_path>.
+#   hydrate_to_hyperdisk: Whether to sync this database onto Zonal Hyperdisk ML
+#                         (default: true; set false for GCS-only GPU weights/CCD).
+#   scratch_disk_gb:      Ephemeral staging disk size in GiB for internet downloads
+#                         (default: 150).
+#   machine_type:         Cloud Batch VM type (default: n4-standard-2).
 #
 # Standard download (90% of cases):
 #   source:       URL to download (via aria2c).
 #   extract:      Extraction method: gunzip, tar, tar_strip, none (default: none).
 #
 # Custom script (escape hatch for edge cases):
-#   script:       Full bash script. {dest} is replaced with the NFS destination path.
+#   script:       Full bash script. {dest} is replaced with the local staging directory path.
 #                 When script is provided, source/extract are ignored.
 
 databases:
@@ -41,7 +47,8 @@ databases:
   boltz2_cache:
     models: [boltz, boltz2]
     display_name: Boltz-2 Model Weights + CCD (unified cache)
-    nfs_path: boltz2/cache
+    db_path: boltz2/cache
+    hydrate_to_hyperdisk: false
     expected_file: boltz2_conf.ckpt
     machine_type: n4-standard-2
     script: |
@@ -62,8 +69,7 @@ databases:
         "${BOLTZ2_HF_BASE}/boltz2_aff.ckpt" \
         --dir={dest} --out=boltz2_aff.ckpt
 
-      # CCD: mols.tar must extract to {dest}/mols/
-      # (boltz predict --cache={dest} expects {dest}/mols/)
+      # CCD: keep mols.tar intact in GCS for fast single-archive GCS-to-GPU staging
       aria2c --continue=true --max-connection-per-server=16 --split=16 \
         "${BOLTZ2_HF_BASE}/mols.tar" \
         --dir={dest} --out=mols.tar
@@ -75,13 +81,11 @@ databases:
       39e076d96dbec6b4e86982bbda16f3a53a2a60c9bdc17828d88f6f9a0c7d1fd7  {dest}/mols.tar
       EOF
 
-      echo "Extracting mols.tar (retaining archive for fast GCS-to-GPU staging)..."
-      tar -xf {dest}/mols.tar --no-same-owner --no-same-permissions -C {dest}
-
   esmfold2_fast_cache:
     models: [esmfold2, esmfold2_fast]
     display_name: ESMFold2-Fast Model Weights + CCD (single-sequence, 24-block trunk)
-    nfs_path: esmfold2/fast
+    db_path: esmfold2/fast
+    hydrate_to_hyperdisk: false
     expected_file: model.safetensors.index.json
     machine_type: n4-standard-4
     script: |
@@ -118,7 +122,8 @@ databases:
   esmfold2_cache:
     models: [esmfold2]
     display_name: ESMFold2 Model Weights + CCD (full 48-block trunk, MSA + single-sequence)
-    nfs_path: esmfold2/full
+    db_path: esmfold2/full
+    hydrate_to_hyperdisk: false
     expected_file: model.safetensors.index.json
     machine_type: n4-standard-4
     script: |
@@ -151,12 +156,13 @@ databases:
   uniref90:
     models: [af2, of3, boltz, boltz2, esmfold2]
     display_name: UniRef90
-    nfs_path: uniref90
+    db_path: uniref90
+    scratch_disk_gb: 200
     machine_type: c4-standard-4-lssd
     script: |
       # 1. Prepare Scratch Space
       if [ ! -d /mnt/scratch ]; then
-        echo "/mnt/scratch not found, falling back to NFS for scratch..."
+        echo "/mnt/scratch not found, falling back to staging disk for scratch..."
         mkdir -p {dest}/scratch && ln -s {dest}/scratch /mnt/scratch
       fi
       # 2. Download to SSD
@@ -169,19 +175,22 @@ databases:
       echo "Decompressing with pigz..."
       command -v unpigz >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq pigz)
       unpigz -c /mnt/scratch/uniref90.fasta.gz > /mnt/scratch/uniref90.fasta
-      # 4. Sync to NFS
-      echo "Moving to NFS..."
+      # 4. Move to staging directory and clean up scratch
+      echo "Moving to staging..."
       mv /mnt/scratch/uniref90.fasta {dest}/uniref90.fasta
+      rm -f /mnt/scratch/uniref90.fasta.gz
+      rm -rf {dest}/scratch
 
   mgnify:
     models: [af2, of3, boltz, boltz2, esmfold2]
     display_name: MGnify
-    nfs_path: mgnify
+    db_path: mgnify
+    scratch_disk_gb: 250
     machine_type: c4-standard-4-lssd
     script: |
       # 1. Prepare Scratch Space
       if [ ! -d /mnt/scratch ]; then
-        echo "/mnt/scratch not found, falling back to NFS for scratch..."
+        echo "/mnt/scratch not found, falling back to staging disk for scratch..."
         mkdir -p {dest}/scratch && ln -s {dest}/scratch /mnt/scratch
       fi
       # 2. Download to SSD
@@ -192,14 +201,16 @@ databases:
       echo "Decompressing with pigz..."
       command -v unpigz >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq pigz)
       unpigz -c /mnt/scratch/mgy.fa.gz > /mnt/scratch/mgy_clusters_2022_05.fa
-      # 4. Sync to NFS
-      echo "Moving to NFS..."
+      # 4. Move to staging directory and clean up scratch
+      echo "Moving to staging..."
       mv /mnt/scratch/mgy_clusters_2022_05.fa {dest}/mgy_clusters_2022_05.fa
+      rm -f /mnt/scratch/mgy.fa.gz
+      rm -rf {dest}/scratch
 
   pdb_seqres:
     models: [af2, of3, boltz, boltz2]
     display_name: PDB SeqRes
-    nfs_path: pdb_seqres
+    db_path: pdb_seqres
     script: |
       rm -f {dest}/pdb_seqres_raw.txt {dest}/pdb_seqres_filtered.txt
       aria2c --allow-overwrite=true --max-connection-per-server=16 --split=16 \
@@ -211,7 +222,8 @@ databases:
   uniprot:
     models: [af2, of3]
     display_name: UniProt
-    nfs_path: uniprot
+    db_path: uniprot
+    scratch_disk_gb: 250
     machine_type: c4-standard-4-lssd
     script: |
       if [ ! -d /mnt/scratch ]; then
@@ -230,19 +242,20 @@ databases:
       echo "Decompressing and merging UniProt sequences with pigz..."
       unpigz -c /mnt/scratch/uniprot_trembl.fasta.gz /mnt/scratch/uniprot_sprot.fasta.gz > /mnt/scratch/uniprot.fasta
       rm -f /mnt/scratch/uniprot_trembl.fasta.gz /mnt/scratch/uniprot_sprot.fasta.gz
-      echo "Syncing final artifact to NFS..."
+      echo "Syncing final artifact to staging..."
       mv /mnt/scratch/uniprot.fasta {dest}/uniprot.fasta
       rm -rf {dest}/scratch
 
   pdb_mmcif:
     models: [af2, of3]
     display_name: PDB mmCIF
-    nfs_path: pdb_mmcif
+    db_path: pdb_mmcif
+    scratch_disk_gb: 600
     machine_type: c4-standard-4-lssd
     script: |
       # 1. Prepare Scratch Space
       if [ ! -d /mnt/scratch ]; then
-        echo "/mnt/scratch not found, falling back to NFS for scratch..."
+        echo "/mnt/scratch not found, falling back to staging disk for scratch..."
         mkdir -p {dest}/scratch && ln -s {dest}/scratch /mnt/scratch
       fi
       rm -rf /mnt/scratch/raw /mnt/scratch/pdb_mmcif
@@ -256,19 +269,19 @@ databases:
         --port=33444 rsync.rcsb.org::ftp_data/structures/divided/mmCIF/ /mnt/scratch/raw &
       RSYNC_PID=$!
 
-      # 3. Incremental Processing Loop (stream decompressed batches directly to NFS)
-      echo "Processing and moving files to NFS as they are downloaded..."
+      # 3. Incremental Processing Loop (stream decompressed batches directly to staging)
+      echo "Processing and moving files to staging as they are downloaded..."
       while kill -0 $RSYNC_PID 2>/dev/null; do
         # Decompress finished files (not starting with .) on Local SSD
         find /mnt/scratch/raw -name '[!.]*.cif.gz' -exec unpigz -f {} + 2>/dev/null || true
-        # Move decompressed files directly to NFS to keep Local SSD usage low
+        # Move decompressed files directly to staging to keep Local SSD usage low
         find /mnt/scratch/raw -name '[!.]*.cif' -exec mv -t {dest}/mmcif_files/ {} + 2>/dev/null || true
         sleep 30
       done
       wait $RSYNC_PID
 
       # 4. Final Cleanup Pass
-      echo "Finalizing decompression and move to NFS..."
+      echo "Finalizing decompression and move to staging..."
       find /mnt/scratch/raw -name '*.cif.gz' -exec unpigz -f {} +
       find /mnt/scratch/raw -name '*.cif' -exec mv -t {dest}/mmcif_files/ {} +
       rm -rf /mnt/scratch/raw {dest}/scratch
@@ -284,28 +297,30 @@ databases:
   alphafold_params:
     models: [af2]
     display_name: AlphaFold2 Parameters
-    nfs_path: alphafold2/params
+    db_path: alphafold2/params
+    hydrate_to_hyperdisk: false
     source: https://storage.googleapis.com/alphafold/alphafold_params_2022-12-06.tar
     extract: tar
 
   small_bfd:
     models: [af2]
     display_name: Small BFD (Reduced)
-    nfs_path: small_bfd
+    db_path: small_bfd
     source: https://storage.googleapis.com/alphafold-databases/reduced_dbs/bfd-first_non_consensus_sequences.fasta.gz
     extract: gunzip
 
   bfd:
     models: [af2]
     display_name: BFD (Big Fantastic Database)
-    nfs_path: bfd
+    db_path: bfd
+    scratch_disk_gb: 2500
     source: https://storage.googleapis.com/alphafold-databases/casp14_versions/bfd_metaclust_clu_complete_id30_c90_final_seq.sorted_opt.tar.gz
     extract: tar
 
   pdb70:
     models: [af2]
     display_name: PDB70
-    nfs_path: pdb70
+    db_path: pdb70
     machine_type: c4-standard-4-lssd
     script: |
       if [ ! -d /mnt/scratch ]; then
@@ -319,13 +334,15 @@ databases:
       (command -v pigz >/dev/null 2>&1 && tar --use-compress-program=pigz -xf /mnt/scratch/pdb70.tar.gz --no-same-owner --no-same-permissions -C /mnt/scratch || tar -xf /mnt/scratch/pdb70.tar.gz --no-same-owner --no-same-permissions -C /mnt/scratch)
       rm /mnt/scratch/pdb70.tar.gz
       chmod -R a+rX /mnt/scratch
-      echo "Moving to NFS..."
+      echo "Moving to staging..."
       mv /mnt/scratch/* {dest}/
+      rm -rf {dest}/scratch
 
   uniref30:
     models: [af2]
     display_name: UniRef30
-    nfs_path: uniref30
+    db_path: uniref30
+    scratch_disk_gb: 350
     machine_type: c4-standard-4-lssd
     script: |
       if [ ! -d /mnt/scratch ]; then
@@ -339,8 +356,9 @@ databases:
       (command -v pigz >/dev/null 2>&1 && tar --use-compress-program=pigz -xf /mnt/scratch/uniref30.tar.gz --no-same-owner --no-same-permissions -C /mnt/scratch || tar -xf /mnt/scratch/uniref30.tar.gz --no-same-owner --no-same-permissions -C /mnt/scratch)
       rm /mnt/scratch/uniref30.tar.gz
       chmod -R a+rX /mnt/scratch
-      echo "Moving to NFS..."
+      echo "Moving to staging..."
       mv /mnt/scratch/* {dest}/
+      rm -rf {dest}/scratch
 
   # ===========================================================================
   # OpenFold3 only
@@ -348,7 +366,8 @@ databases:
   of3_params:
     models: [of3]
     display_name: OpenFold3 Parameters (OpenBind v0, requires openfold3>=0.5)
-    nfs_path: of3/params
+    db_path: of3/params
+    hydrate_to_hyperdisk: false
     expected_file: of3-ob-2025-06-30-174k.pt
     script: |
       command -v aws >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq awscli)
@@ -357,7 +376,8 @@ databases:
   of3_ccd:
     models: [of3]
     display_name: OpenFold3 CCD (Chemical Component Dictionary)
-    nfs_path: of3/ccd
+    db_path: of3/ccd
+    hydrate_to_hyperdisk: false
     script: |
       command -v aws >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq awscli)
       aws s3 cp --no-sign-request s3://openfold3-data/components.bcif {dest}/components.bcif
@@ -365,7 +385,7 @@ databases:
   rfam:
     models: [of3]
     display_name: Rfam (RNA MSA)
-    nfs_path: rfam
+    db_path: rfam
     script: |
       command -v aws >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq awscli)
       command -v unpigz >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq pigz)
@@ -375,7 +395,7 @@ databases:
   rnacentral:
     models: [of3]
     display_name: RNAcentral (RNA MSA)
-    nfs_path: rnacentral
+    db_path: rnacentral
     machine_type: c4-standard-4-lssd
     script: |
       if [ ! -d /mnt/scratch ]; then
@@ -385,7 +405,7 @@ databases:
       command -v unpigz >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq pigz)
       echo "Downloading RNAcentral to Local SSD..."
       aws s3 cp --no-sign-request s3://openfold/alignment_databases/rnacentral.fasta.gz /mnt/scratch/rnacentral.fasta.gz
-      echo "Decompressing RNAcentral with pigz directly to NFS..."
+      echo "Decompressing RNAcentral with pigz to staging..."
       (command -v unpigz >/dev/null 2>&1 && unpigz -c /mnt/scratch/rnacentral.fasta.gz > {dest}/rnacentral.fasta.tmp || gunzip -c /mnt/scratch/rnacentral.fasta.gz > {dest}/rnacentral.fasta.tmp)
       mv {dest}/rnacentral.fasta.tmp {dest}/rnacentral.fasta
       rm -f /mnt/scratch/rnacentral.fasta.gz

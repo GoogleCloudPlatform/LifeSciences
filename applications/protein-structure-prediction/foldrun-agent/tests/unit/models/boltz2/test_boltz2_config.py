@@ -26,7 +26,7 @@ def mock_env():
         "GCP_PROJECT_ID": "test-project",
         "GCP_REGION": "us-central1",
         "GCS_BUCKET_NAME": "test-bucket",
-        "FILESTORE_ID": "test-nfs",
+        "VPC_NETWORK": "projects/test-project/global/networks/foldrun-network",
         "BOLTZ2_COMPONENTS_IMAGE": "test-boltz2-image:stable",
         "BOLTZ2_CACHE_PATH": "boltz2/cache",
     }
@@ -77,7 +77,8 @@ class TestBOLTZ2Config:
             "region",
             "zone",
             "bucket_name",
-            "filestore_id",
+            "vpc_network",
+            "hyperdisk_ml_disk_name",
             "base_image",
             "cache_path",
             "supported_gpus",

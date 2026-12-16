@@ -14,11 +14,16 @@
 
 """Unit tests for FoldRun cost estimation across Boltz-2, OF3, and AF2 GPU tiers."""
 
+from typing import Any
 from unittest.mock import patch
 
 import pytest
 
-from foldrun_app.core.hardware import AF3_HARDWARE_TIER_LADDER, MSA_CPU_FALLBACK_LADDER
+from foldrun_app.core.hardware import (
+    AF3_HARDWARE_TIER_LADDER,
+    MSA_CPU_FALLBACK_LADDER,
+    is_hyperdisk_ml_supported_machine,
+)
 from foldrun_app.core.kfp_tools import KFPModelTool
 from foldrun_app.models.af2.base import AF2Tool
 from foldrun_app.models.boltz2.base import BOLTZ2Tool
@@ -181,8 +186,17 @@ class TestPricingSubmissionNonDriftContract:
         assert _normalize_gpu_type(raw_gpu) == KFPModelTool._normalize_gpu_type(raw_gpu)
 
     def test_all_fallback_ladder_machines_are_priceable(self):
-        """Every machine type in MSA_CPU_FALLBACK_LADDER and AF3_HARDWARE_TIER_LADDER resolves and prices > 0."""
+        """Every machine type in MSA_CPU_FALLBACK_LADDER and AF3_HARDWARE_TIER_LADDER resolves, prices > 0, and supports Hyperdisk ML."""
+        assert MSA_CPU_FALLBACK_LADDER == (
+            "n4-standard-8",
+            "n4d-standard-8",
+            "c4-standard-8",
+            "c4d-standard-8",
+            "c3-standard-8",
+            "c3d-standard-8",
+        )
         for mt in MSA_CPU_FALLBACK_LADDER:
+            assert is_hyperdisk_ml_supported_machine(mt), f"{mt} does not support Hyperdisk ML"
             assert _resolve_machine_spec(mt) is not None, f"Unresolved MSA machine spec: {mt}"
             assert _hourly_rate(mt, None, 0, False, DEFAULT_PRICES) > 0
             assert _hourly_rate(mt, None, 0, True, DEFAULT_PRICES) > 0
@@ -222,8 +236,8 @@ class TestPricingSubmissionNonDriftContract:
         assert _match_sku(desc) == expected_key
 
 
-class TestTunedNfsCloudBatchMsaAnchors:
-    """Verify updated cold MSA duration anchors reflect tuned-NFS Cloud Batch n4-standard-8."""
+class TestHyperdiskCloudBatchMsaAnchors:
+    """Verify cold MSA duration anchors reflect Zonal Hyperdisk ML Cloud Batch n4-standard-8."""
 
     @pytest.mark.parametrize("job_type", ["of3", "boltz2", "esmfold2"])
     def test_of3_boltz2_esmfold2_cold_msa_anchors(self, job_type):
@@ -566,3 +580,156 @@ class TestActualCostsCloudBatchIntegration:
         expected_n4_rate = _hourly_rate("n4-standard-8", None, 0, False, DEFAULT_PRICES)
         assert expected_c4_rate != expected_n4_rate
         assert task["actual_cost"] == pytest.approx(round(expected_c4_rate, 2), abs=0.01)
+
+
+class TestHyperdiskMlPricing:
+    """Verify Phase 2 Hyperdisk ML pricing, SKU matching, hourly->monthly normalization, and Filestore removal."""
+
+    def test_default_prices_and_infrastructure_monthly_replace_filestore_with_hyperdisk_ml(self):
+        from foldrun_app.skills.cost_estimation import pricing
+
+        assert not hasattr(pricing, "FILESTORE_SERVICE")
+        assert not hasattr(pricing, "estimate_filestore_monthly_cost")
+        assert not any(k.startswith("filestore_") for k in pricing.DEFAULT_PRICES)
+        assert pricing.DEFAULT_PRICES["hyperdisk_ml_gib_mo"] == pytest.approx(0.08, abs=1e-6)
+        assert pricing.DEFAULT_PRICES["hyperdisk_ml_throughput_mib_mo"] == pytest.approx(
+            0.12, abs=1e-6
+        )
+        assert "filestore_2_5tb_basic_ssd" not in pricing.INFRASTRUCTURE_MONTHLY
+        assert "hyperdisk_ml_2tb" in pricing.INFRASTRUCTURE_MONTHLY
+        assert pricing.INFRASTRUCTURE_MONTHLY["hyperdisk_ml_2tb"]["cost"] == pytest.approx(304.0)
+
+    def test_estimate_hyperdisk_ml_monthly_cost_and_env_overrides(self, monkeypatch):
+        from foldrun_app.skills.cost_estimation.pricing import (
+            estimate_hyperdisk_ml_monthly_cost,
+            estimate_monthly,
+        )
+
+        desc, cost = estimate_hyperdisk_ml_monthly_cost()
+        assert desc == "Hyperdisk ML (2,000 GiB, 1,200 MiB/s)"
+        assert cost == pytest.approx(304.0)
+
+        desc_custom, cost_custom = estimate_hyperdisk_ml_monthly_cost(
+            size_gb=3000, throughput_mbps=1600
+        )
+        assert desc_custom == "Hyperdisk ML (3,000 GiB, 1,600 MiB/s)"
+        assert cost_custom == pytest.approx(432.0)
+
+        # estimate_monthly honors integer env overrides and falls back to 2000 on "auto"
+        monkeypatch.setenv("HYPERDISK_ML_SIZE_GB", "2500")
+        monkeypatch.setenv("HYPERDISK_ML_THROUGHPUT_MBPS", "1500")
+        monthly = estimate_monthly()
+        hd_item = next(
+            i for i in monthly["infrastructure"]["items"] if i["item"].startswith("Hyperdisk ML")
+        )
+        assert hd_item["item"] == "Hyperdisk ML (2,500 GiB, 1,500 MiB/s)"
+        assert hd_item["monthly_cost"] == pytest.approx(380.0)
+
+        monkeypatch.setenv("HYPERDISK_ML_SIZE_GB", "auto")
+        monkeypatch.setenv("HYPERDISK_ML_THROUGHPUT_MBPS", "1200")
+        monthly_auto = estimate_monthly()
+        hd_auto = next(
+            i
+            for i in monthly_auto["infrastructure"]["items"]
+            if i["item"].startswith("Hyperdisk ML")
+        )
+        assert hd_auto["item"] == "Hyperdisk ML (2,000 GiB, 1,200 MiB/s)"
+        assert hd_auto["monthly_cost"] == pytest.approx(304.0)
+
+    @pytest.mark.parametrize(
+        ("desc", "expected_key"),
+        [
+            ("hyperdisk ml capacity in iowa", "hyperdisk_ml_gib_mo"),
+            ("hyperdisk ml space running in us-central1", "hyperdisk_ml_gib_mo"),
+            ("hyperdisk ml throughput in iowa", "hyperdisk_ml_throughput_mib_mo"),
+            ("commitment v1: hyperdisk ml capacity in iowa", None),
+            ("hyperdisk ml snapshot storage in iowa", None),
+            ("hyperdisk ml backup storage in iowa", None),
+            ("regional hyperdisk ml capacity in iowa", None),
+            ("hyperdisk ml storage pool capacity in iowa", None),
+            ("hyperdisk ml storage pool throughput in iowa", None),
+        ],
+    )
+    def test_match_sku_hyperdisk_ml_capacity_space_throughput_and_exclusions(
+        self, desc, expected_key
+    ):
+        assert _match_sku(desc) == expected_key
+
+    def test_fetch_live_prices_converts_hourly_hyperdisk_ml_skus_to_monthly(self):
+        """Cloud Billing API meters Hyperdisk ML per hour (GiBy.h / MiBy/s.h); multiply by 730.0 for monthly rate."""
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from foldrun_app.skills.cost_estimation.pricing import fetch_live_prices
+
+        def _make_sku(desc: str, units: int, nanos: int, usage_unit: Any, usage_unit_desc: Any):
+            return SimpleNamespace(
+                description=desc,
+                service_regions=["us-central1"],
+                pricing_info=[
+                    SimpleNamespace(
+                        pricing_expression=SimpleNamespace(
+                            usage_unit=usage_unit,
+                            usage_unit_description=usage_unit_desc,
+                            tiered_rates=[
+                                SimpleNamespace(
+                                    unit_price=SimpleNamespace(units=units, nanos=nanos)
+                                )
+                            ],
+                        )
+                    )
+                ],
+            )
+
+        # Baseline compute SKUs so fetch_live_prices() reaches its >=10 matched SKU threshold
+        baseline_compute_skus = [
+            _make_sku("N4 Instance Core running in Iowa", 0, 35_000_000, "h", "hour"),
+            _make_sku("N4 Instance Ram running in Iowa", 0, 4_000_000, "GiBy.h", "gibibyte hour"),
+            _make_sku("C4 Instance Core running in Iowa", 0, 40_000_000, "h", "hour"),
+            _make_sku("C4 Instance Ram running in Iowa", 0, 4_500_000, "GiBy.h", "gibibyte hour"),
+            _make_sku("C3 Instance Core running in Iowa", 0, 38_000_000, "h", "hour"),
+            _make_sku("C3 Instance Ram running in Iowa", 0, 4_200_000, "GiBy.h", "gibibyte hour"),
+            _make_sku("G2 Instance Core running in Iowa", 0, 30_000_000, "h", "hour"),
+            _make_sku("NVIDIA L4 GPU running in Iowa", 0, 560_000_000, "h", "hour"),
+        ]
+
+        # $0.000109589/GiB-hr * 730 ~= $0.08/GiB-mo; $0.000164384/(MiB/s)-hr * 730 ~= $0.12/(MiB/s)-mo
+        skus = [
+            *baseline_compute_skus,
+            _make_sku("Hyperdisk ML Capacity in Iowa", 0, 109_589, "GiBy.h", "gibibyte hour"),
+            _make_sku("Hyperdisk ML Throughput in Iowa", 0, 164_384, "MiBy/s.h", "mebibyte/s hour"),
+            # Storage pool SKU must be excluded and must NOT overwrite the real Hyperdisk ML rate
+            _make_sku(
+                "Hyperdisk ML Storage Pool Capacity in Iowa", 0, 999_000, "GiBy.h", "gibibyte hour"
+            ),
+        ]
+        mock_catalog = MagicMock()
+        mock_catalog.list_skus.return_value = skus
+        fake_billing_v1 = SimpleNamespace(CloudCatalogClient=MagicMock(return_value=mock_catalog))
+
+        with patch.dict(sys.modules, {"google.cloud.billing_v1": fake_billing_v1}):
+            live = fetch_live_prices("us-central1")
+
+        assert live is not None
+        assert live["hyperdisk_ml_gib_mo"] == pytest.approx(0.08, rel=1e-3)
+        assert live["hyperdisk_ml_throughput_mib_mo"] == pytest.approx(0.12, rel=1e-3)
+
+        # Monthly-unit SKU (GiBy.mo) and MagicMock non-string usage_unit must NOT be multiplied by 730
+        monthly_skus = [
+            *baseline_compute_skus,
+            _make_sku("Hyperdisk ML Space in Iowa", 0, 80_000_000, "GiBy.mo", "gibibyte month"),
+            _make_sku(
+                "Hyperdisk ML Throughput in Iowa",
+                0,
+                120_000_000,
+                MagicMock(),
+                MagicMock(),
+            ),
+        ]
+        mock_catalog.list_skus.return_value = monthly_skus
+        with patch.dict(sys.modules, {"google.cloud.billing_v1": fake_billing_v1}):
+            live_monthly = fetch_live_prices("us-central1")
+        assert live_monthly is not None
+        assert live_monthly["hyperdisk_ml_gib_mo"] == pytest.approx(0.08, rel=1e-3)
+        assert live_monthly["hyperdisk_ml_throughput_mib_mo"] == pytest.approx(0.12, rel=1e-3)

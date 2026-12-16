@@ -15,7 +15,7 @@
 
 Each seed runs as a separate GPU task via ParallelFor.
 Stages pre-downloaded weights and CCD cache from GCS (``cache_gcs_path``) into local
-ephemeral storage with zero runtime Hugging Face downloads, zero VPC peering, and zero NFS mounts.
+ephemeral storage with zero runtime Hugging Face downloads and zero VPC peering.
 """
 
 import config as config
@@ -38,7 +38,7 @@ def predict_esmfold2(
     """Runs ESMFold2 / ESMFold2-Fast structure prediction for a single seed.
 
     Stages model weights, CCD cache, and optional ``gs://`` protein MSA files from
-    GCS into local ephemeral storage with zero VPC peering or NFS mounts.
+    GCS into local ephemeral storage with zero VPC peering.
     """
     import json
     import logging

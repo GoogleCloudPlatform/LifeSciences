@@ -214,33 +214,6 @@ class BaseTool:
         logger.info(f"Downloaded {gcs_path} to {local_path}")
         return local_path
 
-    def _get_filestore_info(self):
-        """
-        Get Filestore IP and network from Filestore API (supports REGIONAL and ZONAL/BASIC tiers).
-
-        Returns:
-            Tuple of (filestore_ip, filestore_network)
-        """
-        if self.config.filestore_ip and self.config.filestore_network:
-            return self.config.filestore_ip, self.config.filestore_network
-
-        try:
-            from foldrun_app.core.batch import get_filestore_info
-
-            return get_filestore_info(
-                project_id=self.config.project_id,
-                zone=self.config.zone,
-                filestore_id=self.config.filestore_id,
-                filestore_ip=self.config.filestore_ip,
-                filestore_network=self.config.filestore_network,
-                region=getattr(self.config, "region", None),
-                filestore_location=getattr(self.config, "filestore_location", None),
-                network_project_number=getattr(self.config, "network_project_number", None),
-            )
-        except Exception as e:
-            logger.error(f"Failed to retrieve Filestore info: {e}")
-            raise
-
     def _clean_label(self, value: str) -> str:
         """
         Clean label value for GCP compliance.

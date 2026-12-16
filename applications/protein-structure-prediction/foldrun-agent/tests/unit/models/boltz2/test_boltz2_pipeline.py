@@ -116,10 +116,12 @@ class TestBOLTZ2PipelineSource:
         assert retry_count == 2, f"Expected 2 set_retry() calls (MSA, predict), found {retry_count}"
 
     def test_peering_free_zero_nfs_mounts_on_kfp_tasks(self):
-        """KFP pipeline tasks have zero VPC peering network= and zero nfs_mounts=."""
+        """KFP pipeline tasks have zero VPC peering network= and zero nfs_mounts=, and wire Hyperdisk ML."""
         source = self._read_pipeline_source()
         assert "nfs_mounts=" not in source
         assert "network=" not in source
+        assert "hyperdisk_device_name=" in source
+        assert "hyperdisk_mount_path=" in source
 
     def test_flex_start_on_predict(self):
         """Predict step uses configurable strategy (STANDARD or FLEX_START)."""

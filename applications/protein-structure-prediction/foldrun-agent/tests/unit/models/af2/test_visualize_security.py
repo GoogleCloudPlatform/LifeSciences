@@ -42,7 +42,7 @@ def _make_mock_tool(bucket_name: str = "authorized-bucket") -> AF2AnalysisTool:
     mock_config.project_id = "test-project"
     mock_config.region = "us-central1"
     mock_config.bucket_name = bucket_name
-    mock_config.nfs_mount_point = "/mnt/nfs/foldrun"
+    mock_config.hyperdisk_mount_point = "/mnt/disks/ref-db"
     with patch("foldrun_app.core.base_tool._ensure_clients"):
         tool = AF2AnalysisTool(tool_config={"name": "analyze"}, config=mock_config)
     return tool

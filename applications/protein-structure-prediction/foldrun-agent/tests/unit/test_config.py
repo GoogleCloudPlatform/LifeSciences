@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for AF2 Config class."""
+"""Tests for CoreConfig and AF2 Config classes."""
 
 import os
 
@@ -35,35 +35,71 @@ class TestConfig:
         assert config.project_id == _EXPECTED["GCP_PROJECT_ID"]
         assert config.region == _EXPECTED["GCP_REGION"]
         assert config.bucket_name == _EXPECTED["GCS_BUCKET_NAME"]
+        assert config.vpc_network == _EXPECTED["VPC_NETWORK"]
 
     def test_config_missing_required_vars(self, monkeypatch):
         """Missing required vars raises ValueError."""
-        # Clear all required vars
         for var in [
             "GCP_PROJECT_ID",
+            "GOOGLE_CLOUD_PROJECT",
             "GCP_REGION",
+            "GOOGLE_CLOUD_LOCATION",
             "GCS_BUCKET_NAME",
-            "FILESTORE_ID",
             "ALPHAFOLD_COMPONENTS_IMAGE",
         ]:
             monkeypatch.delenv(var, raising=False)
 
-        # Prevent load_dotenv() from restoring vars from a .env file
         monkeypatch.setattr("foldrun_app.core.config.load_dotenv", lambda *a, **kw: None)
 
         with pytest.raises(ValueError, match="Missing required environment variables"):
             Config()
 
     def test_config_default_values(self, mock_env_vars, monkeypatch):
-        """Config uses correct defaults for optional vars."""
-        monkeypatch.delenv("GCP_ZONE", raising=False)
-        monkeypatch.delenv("NFS_SHARE", raising=False)
-        monkeypatch.delenv("NFS_MOUNT_POINT", raising=False)
+        """Config uses correct Hyperdisk ML and VPC defaults for optional vars."""
+        for var in (
+            "GCP_ZONE",
+            "VPC_NETWORK",
+            "NETWORK_ID",
+            "HYPERDISK_ML_DISK_NAME",
+            "HYPERDISK_ML_SIZE_GB",
+            "HYPERDISK_ML_THROUGHPUT_MBPS",
+            "HYPERDISK_MOUNT_POINT",
+            "HYPERDISK_READ_AHEAD_KB",
+            "ALLOW_DISKLESS_CORE_MODE",
+        ):
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setattr("foldrun_app.core.config.load_dotenv", lambda *a, **kw: None)
 
         config = Config()
         assert config.zone == "us-central1-a"
-        assert config.nfs_share == "/datasets"
-        assert config.nfs_mount_point == "/mnt/nfs/foldrun"
+        assert (
+            config.vpc_network
+            == f"projects/{_EXPECTED['GCP_PROJECT_ID']}/global/networks/foldrun-network"
+        )
+        assert config.hyperdisk_ml_disk_name == ""
+        assert config.hyperdisk_ml_size_gb == 2000
+        assert config.hyperdisk_ml_throughput_mbps == 1200
+        assert config.hyperdisk_mount_point == "/mnt/disks/ref-db"
+        assert config.hyperdisk_read_ahead_kb == 4096
+        assert config.allow_diskless_core_mode is False
+
+    def test_config_removes_filestore_and_nfs_properties(self, mock_env_vars):
+        """Phase 2 hard cut removes all legacy Filestore/NFS/storage_backend properties."""
+        config = Config()
+        for removed_attr in (
+            "storage_backend",
+            "filestore_id",
+            "filestore_location",
+            "filestore_ip",
+            "filestore_network",
+            "nfs_share",
+            "nfs_mount_point",
+            "nfs_mount_options",
+            "nfs_read_ahead_kb",
+        ):
+            assert not hasattr(config, removed_attr), (
+                f"Stale attribute still present: {removed_attr}"
+            )
 
     def test_config_supported_gpus_default(self, mock_env_vars, monkeypatch):
         """Default supported GPUs list."""
@@ -84,7 +120,7 @@ class TestConfig:
         assert config.supported_gpus == ["A100"]
 
     def test_config_to_dict(self, mock_env_vars):
-        """to_dict() returns expected keys."""
+        """to_dict() returns expected Phase 2 keys without filestore_id."""
         config = Config()
         d = config.to_dict()
         expected_keys = {
@@ -92,7 +128,8 @@ class TestConfig:
             "region",
             "zone",
             "bucket_name",
-            "filestore_id",
+            "vpc_network",
+            "hyperdisk_ml_disk_name",
             "base_image",
             "viewer_url",
             "supported_gpus",
@@ -100,6 +137,7 @@ class TestConfig:
         assert set(d.keys()) == expected_keys
         assert d["project_id"] == _EXPECTED["GCP_PROJECT_ID"]
         assert d["bucket_name"] == _EXPECTED["GCS_BUCKET_NAME"]
+        assert d["vpc_network"] == _EXPECTED["VPC_NETWORK"]
 
     def test_pipelines_sa_email_explicit(self, mock_env_vars, monkeypatch):
         """Explicit PIPELINES_SA_EMAIL env var is used as-is."""
@@ -115,12 +153,15 @@ class TestConfig:
         expected = f"pipelines-sa@{_EXPECTED['GCP_PROJECT_ID']}.iam.gserviceaccount.com"
         assert config.pipelines_sa_email == expected
 
-    def test_storage_and_nfs_tuning_defaults(self, mock_env_vars, monkeypatch):
-        """Phase 1 storage_backend=nfs and tuned NFSv3 defaults work out of the box."""
+    def test_hyperdisk_and_batch_defaults(self, mock_env_vars, monkeypatch):
+        """Hyperdisk ML and batch optional env vars resolve cleanly to Phase 2 defaults."""
         for var in (
-            "STORAGE_BACKEND",
-            "NFS_MOUNT_OPTIONS",
-            "NFS_READ_AHEAD_KB",
+            "HYPERDISK_ML_DISK_NAME",
+            "HYPERDISK_ML_SIZE_GB",
+            "HYPERDISK_ML_THROUGHPUT_MBPS",
+            "HYPERDISK_MOUNT_POINT",
+            "HYPERDISK_READ_AHEAD_KB",
+            "ALLOW_DISKLESS_CORE_MODE",
             "BATCH_LAUNCHER_IMAGE",
             "BATCH_CONTAINER_IMAGE",
             "SUBNET_ID",
@@ -129,56 +170,103 @@ class TestConfig:
         monkeypatch.setattr("foldrun_app.core.config.load_dotenv", lambda *a, **kw: None)
 
         config = Config()
-        assert config.storage_backend == "nfs"
-        assert (
-            config.nfs_mount_options
-            == "vers=3,nconnect=7,rsize=1048576,wsize=524288,hard,timeo=600,retrans=3"
-        )
-        assert config.nfs_read_ahead_kb == 15360
+        assert config.hyperdisk_ml_disk_name == ""
+        assert config.hyperdisk_ml_size_gb == 2000
+        assert config.hyperdisk_ml_throughput_mbps == 1200
+        assert config.hyperdisk_mount_point == "/mnt/disks/ref-db"
+        assert config.hyperdisk_read_ahead_kb == 4096
+        assert config.allow_diskless_core_mode is False
         assert config.batch_launcher_image == ""
         assert config.batch_container_image == ""
         assert config.subnet_id == ""
 
-    def test_explicit_nfs_tuning_and_batch_overrides(self, mock_env_vars, monkeypatch):
-        """Explicit NFS tuning, launcher/container image, and subnet overrides are honored."""
+    def test_explicit_hyperdisk_and_batch_overrides(self, mock_env_vars, monkeypatch):
+        """Explicit Hyperdisk ML, VPC, launcher/container image, and subnet overrides are honored."""
         monkeypatch.setattr("foldrun_app.core.config.load_dotenv", lambda *a, **kw: None)
 
-        monkeypatch.setenv("STORAGE_BACKEND", "nfs")
-        monkeypatch.setenv("NFS_READ_AHEAD_KB", "4096")
-        monkeypatch.setenv("NFS_MOUNT_OPTIONS", "vers=3,nconnect=4,hard")
+        monkeypatch.setenv("VPC_NETWORK", "projects/host-proj/global/networks/shared-vpc")
+        monkeypatch.setenv("HYPERDISK_ML_DISK_NAME", "psp-ref-db-20261214-180000")
+        monkeypatch.setenv("HYPERDISK_ML_SIZE_GB", "2500")
+        monkeypatch.setenv("HYPERDISK_ML_THROUGHPUT_MBPS", "2400")
+        monkeypatch.setenv("HYPERDISK_MOUNT_POINT", "/mnt/custom/ref-db")
+        monkeypatch.setenv("HYPERDISK_READ_AHEAD_KB", "8192")
+        monkeypatch.setenv("ALLOW_DISKLESS_CORE_MODE", "true")
         monkeypatch.setenv("BATCH_LAUNCHER_IMAGE", "us-central1-docker.pkg.dev/p/r/launcher:v1")
         monkeypatch.setenv(
             "BATCH_CONTAINER_IMAGE", "projects/custom-proj/global/images/family/custom-batch"
         )
         monkeypatch.setenv("SUBNET_ID", "shared-subnet")
+
         cfg = Config()
-        assert cfg.storage_backend == "nfs"
-        assert cfg.nfs_read_ahead_kb == 4096
-        assert cfg.nfs_mount_options == "vers=3,nconnect=4,hard"
+        assert cfg.vpc_network == "projects/host-proj/global/networks/shared-vpc"
+        assert cfg.hyperdisk_ml_disk_name == "psp-ref-db-20261214-180000"
+        assert cfg.hyperdisk_ml_size_gb == 2500
+        assert cfg.hyperdisk_ml_throughput_mbps == 2400
+        assert cfg.hyperdisk_mount_point == "/mnt/custom/ref-db"
+        assert cfg.hyperdisk_read_ahead_kb == 8192
+        assert cfg.allow_diskless_core_mode is True
         assert cfg.batch_launcher_image == "us-central1-docker.pkg.dev/p/r/launcher:v1"
         assert cfg.batch_container_image == "projects/custom-proj/global/images/family/custom-batch"
         assert cfg.subnet_id == "shared-subnet"
 
+    def test_vpc_network_falls_back_to_network_id(self, mock_env_vars, monkeypatch):
+        """vpc_network falls back to NETWORK_ID when VPC_NETWORK is unset."""
+        monkeypatch.setattr("foldrun_app.core.config.load_dotenv", lambda *a, **kw: None)
+        monkeypatch.delenv("VPC_NETWORK", raising=False)
+        monkeypatch.setenv("NETWORK_ID", "projects/host-proj/global/networks/host-vpc")
+        cfg = Config()
+        assert cfg.vpc_network == "projects/host-proj/global/networks/host-vpc"
+
+    def test_hyperdisk_size_auto_mode(self, mock_env_vars, monkeypatch):
+        """HYPERDISK_ML_SIZE_GB='AUTO' normalizes to 'auto' and allows valid throughput."""
+        monkeypatch.setattr("foldrun_app.core.config.load_dotenv", lambda *a, **kw: None)
+        monkeypatch.setenv("HYPERDISK_ML_SIZE_GB", "AUTO")
+        monkeypatch.setenv("HYPERDISK_ML_THROUGHPUT_MBPS", "1600")
+        cfg = Config()
+        assert cfg.hyperdisk_ml_size_gb == "auto"
+        assert cfg.hyperdisk_ml_throughput_mbps == 1600
+
     @pytest.mark.parametrize(
-        ("env_key", "bad_val", "match"),
+        ("env_key", "bad_val"),
         [
-            ("STORAGE_BACKEND", "hyperdisk_ml", "Invalid STORAGE_BACKEND"),
-            ("NFS_READ_AHEAD_KB", "64", "between 128 and 65536"),
-            ("NFS_READ_AHEAD_KB", "131072", "between 128 and 65536"),
-            ("NFS_READ_AHEAD_KB", "not-an-int", "expected an integer"),
+            ("HYPERDISK_ML_DISK_NAME", "UPPERCASE-DISK"),
+            ("HYPERDISK_ML_DISK_NAME", "zones/us-central1-a/disks/ref-db"),
+            ("HYPERDISK_ML_DISK_NAME", "bad;rm -rf /"),
+            ("HYPERDISK_ML_SIZE_GB", "3"),
+            ("HYPERDISK_ML_SIZE_GB", "70000"),
+            ("HYPERDISK_ML_SIZE_GB", "not-a-size"),
+            ("HYPERDISK_ML_THROUGHPUT_MBPS", "399"),
+            ("HYPERDISK_ML_THROUGHPUT_MBPS", "3000000"),
+            ("HYPERDISK_ML_THROUGHPUT_MBPS", "not-an-int"),
+            ("HYPERDISK_MOUNT_POINT", "/"),
+            ("HYPERDISK_MOUNT_POINT", "/mnt/../etc"),
+            ("HYPERDISK_MOUNT_POINT", "/mnt/ref:ro"),
+            ("HYPERDISK_READ_AHEAD_KB", "64"),
+            ("HYPERDISK_READ_AHEAD_KB", "131072"),
+            ("HYPERDISK_READ_AHEAD_KB", "not-an-int"),
+            ("ALLOW_DISKLESS_CORE_MODE", "maybe"),
         ],
     )
-    def test_invalid_storage_and_nfs_tuning_values_raise_value_error(
-        self, mock_env_vars, monkeypatch, env_key, bad_val, match
+    def test_invalid_hyperdisk_values_raise_value_error(
+        self, mock_env_vars, monkeypatch, env_key, bad_val
     ):
+        """CoreConfig._validate() eagerly rejects invalid Hyperdisk ML env settings."""
         monkeypatch.setattr("foldrun_app.core.config.load_dotenv", lambda *a, **kw: None)
         monkeypatch.setenv(env_key, bad_val)
 
-        with pytest.raises(ValueError, match=match):
+        with pytest.raises(ValueError):
             Config()
 
-    def test_core_config_to_dict_keys_unchanged(self, mock_env_vars):
-        """CoreConfig.to_dict() keeps exact backward-compatible key set."""
+    def test_throughput_floor_validated_against_large_size_gb(self, mock_env_vars, monkeypatch):
+        """For size_gb >= 3342, throughput below ceil(0.12 * size_gb) fails fast."""
+        monkeypatch.setattr("foldrun_app.core.config.load_dotenv", lambda *a, **kw: None)
+        monkeypatch.setenv("HYPERDISK_ML_SIZE_GB", "4000")
+        monkeypatch.setenv("HYPERDISK_ML_THROUGHPUT_MBPS", "450")  # floor is 480
+        with pytest.raises(ValueError):
+            Config()
+
+    def test_core_config_to_dict_keys(self, mock_env_vars):
+        """CoreConfig.to_dict() exposes exact Phase 2 key set."""
         from foldrun_app.core.config import CoreConfig
 
         core_cfg = CoreConfig()
@@ -187,45 +275,36 @@ class TestConfig:
             "region",
             "zone",
             "bucket_name",
-            "filestore_id",
+            "vpc_network",
+            "hyperdisk_ml_disk_name",
             "supported_gpus",
         }
 
     def test_whitespace_env_vars_fall_back_to_defaults(self, mock_env_vars, monkeypatch):
-        """Whitespace-only storage/NFS env vars fall back to defaults instead of raising ValueError."""
+        """Whitespace-only Hyperdisk/SA env vars fall back to defaults instead of raising."""
         monkeypatch.setattr("foldrun_app.core.config.load_dotenv", lambda *a, **kw: None)
         for var in (
-            "STORAGE_BACKEND",
-            "NFS_MOUNT_OPTIONS",
-            "NFS_READ_AHEAD_KB",
+            "HYPERDISK_ML_DISK_NAME",
+            "HYPERDISK_ML_SIZE_GB",
+            "HYPERDISK_ML_THROUGHPUT_MBPS",
+            "HYPERDISK_MOUNT_POINT",
+            "HYPERDISK_READ_AHEAD_KB",
+            "ALLOW_DISKLESS_CORE_MODE",
             "BATCH_MSA_SA_EMAIL",
         ):
             monkeypatch.setenv(var, "   ")
 
         cfg = Config()
-        assert cfg.storage_backend == "nfs"
-        assert cfg.nfs_read_ahead_kb == 15360
+        assert cfg.hyperdisk_ml_disk_name == ""
+        assert cfg.hyperdisk_ml_size_gb == 2000
+        assert cfg.hyperdisk_ml_throughput_mbps == 1200
+        assert cfg.hyperdisk_mount_point == "/mnt/disks/ref-db"
+        assert cfg.hyperdisk_read_ahead_kb == 4096
+        assert cfg.allow_diskless_core_mode is False
         assert (
             cfg.batch_msa_sa_email
             == f"batch-msa-sa@{_EXPECTED['GCP_PROJECT_ID']}.iam.gserviceaccount.com"
         )
-
-    @pytest.mark.parametrize(
-        ("bad_opts", "match"),
-        [
-            ("vers=3;rm -rf /", "Invalid NFS mount option"),
-            ("vers=3,nconnect=7\n", "Control characters"),
-            ("vers=3,rw,hard", "not allowed for read-only"),
-        ],
-    )
-    def test_invalid_nfs_mount_options_fails_fast_at_startup(
-        self, mock_env_vars, monkeypatch, bad_opts, match
-    ):
-        """CoreConfig._validate() eagerly validates NFS_MOUNT_OPTIONS."""
-        monkeypatch.setattr("foldrun_app.core.config.load_dotenv", lambda *a, **kw: None)
-        monkeypatch.setenv("NFS_MOUNT_OPTIONS", bad_opts)
-        with pytest.raises(ValueError, match=match):
-            Config()
 
     def test_numeric_google_cloud_project_resolves_sa_domain_from_sibling_env(
         self, mock_env_vars, monkeypatch

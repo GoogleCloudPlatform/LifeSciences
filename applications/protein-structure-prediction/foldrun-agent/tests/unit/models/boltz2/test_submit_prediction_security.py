@@ -28,10 +28,12 @@ def _make_tool() -> BOLTZ2SubmitPredictionTool:
     config.project_id = "test-project"
     config.region = "us-central1"
     config.bucket_name = "test-bucket"
-    config.filestore_ip = "10.0.0.2"
-    config.filestore_network = "projects/123/global/networks/default"
-    config.nfs_share = "/datasets"
-    config.nfs_mount_point = "/mnt/nfs/foldrun"
+    config.zone = "us-central1-a"
+    config.vpc_network = "projects/123/global/networks/default"
+    config.hyperdisk_ml_disk_name = "psp-ref-db-20261214-000000"
+    config.hyperdisk_mount_point = "/mnt/disks/ref-db"
+    config.hyperdisk_read_ahead_kb = 4096
+    config.allow_diskless_core_mode = False
     config.cache_path = "boltz2/cache"
     config.pipelines_sa_email = "sa@test-project.iam.gserviceaccount.com"
     config.supported_gpus = ["A100", "A100_80GB"]

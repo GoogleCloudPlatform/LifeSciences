@@ -39,7 +39,7 @@ def mock_config():
     config.region = "us-central1"
     config.bucket_name = "authorized-pipeline-bucket"
     config.databases_bucket_name = "authorized-databases-bucket"
-    config.nfs_mount_point = "/mnt/nfs/foldrun"
+    config.hyperdisk_mount_point = "/mnt/disks/ref-db"
     return config
 
 

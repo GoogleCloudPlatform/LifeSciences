@@ -42,7 +42,7 @@ def predict_boltz2(
     Passes --seed to the boltz CLI so each ParallelFor task uses a distinct seed.
     Stages model checkpoints, CCD molecules (``mols.tar`` or ``mols/``), and
     ``gs://`` protein MSA alignments from GCS into local ephemeral storage with
-    zero VPC peering or NFS mounts. Boltz-2 wraps output under
+    zero VPC peering. Boltz-2 wraps output under
     boltz_results_<stem>/; we search that subdirectory.
     """
     import json

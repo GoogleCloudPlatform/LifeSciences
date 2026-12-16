@@ -47,21 +47,21 @@ class ESMFOLD2Config(CoreConfig):
 
     @property
     def fast_cache_path(self) -> str:
-        """NFS-relative path to ESMFold2-Fast checkpoint cache directory."""
+        """Relative path in the databases bucket to ESMFold2-Fast checkpoint cache directory."""
         return os.getenv("ESMFOLD2_FAST_CACHE_PATH", "esmfold2/fast")
 
     @property
     def full_cache_path(self) -> str:
-        """NFS-relative path to full ESMFold2 checkpoint cache directory."""
+        """Relative path in the databases bucket to full ESMFold2 checkpoint cache directory."""
         return os.getenv("ESMFOLD2_CACHE_PATH", "esmfold2/full")
 
     @property
     def cache_path(self) -> str:
-        """Default NFS-relative cache path (ESMFold2-Fast)."""
+        """Default relative checkpoint cache path (ESMFold2-Fast)."""
         return self.fast_cache_path
 
     def get_cache_path(self, model_variant: str = "fast") -> str:
-        """Return NFS-relative checkpoint cache path for ``fast`` or ``full`` variant."""
+        """Return relative checkpoint cache path for ``fast`` or ``full`` variant."""
         if str(model_variant).strip().lower() == "full":
             return self.full_cache_path
         return self.fast_cache_path

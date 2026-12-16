@@ -30,7 +30,7 @@ def mock_env_vars():
         "GCP_ZONE": "us-central1-a",
         "GCS_BUCKET_NAME": "test-bucket",
         "GCS_DATABASES_BUCKET": "test-databases-bucket",
-        "FILESTORE_ID": "test-nfs",
+        "VPC_NETWORK": "projects/test-project/global/networks/foldrun-network",
         "ALPHAFOLD_COMPONENTS_IMAGE": "test-image:latest",
         "GEMINI_MODEL": "gemini-3.8-flash",
         "GOOGLE_CLOUD_PROJECT": "test-project",
@@ -118,7 +118,7 @@ class TestModelParamsLocation:
         """AlphaFold params download to alphafold2/params/ subdir."""
         from foldrun_app.core.download import load_manifest
 
-        assert load_manifest()["databases"]["alphafold_params"]["nfs_path"] == "alphafold2/params"
+        assert load_manifest()["databases"]["alphafold_params"]["db_path"] == "alphafold2/params"
 
 
 # ------------------------------------------------------------------ #

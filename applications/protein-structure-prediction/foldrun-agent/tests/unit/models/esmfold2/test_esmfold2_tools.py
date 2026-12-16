@@ -202,9 +202,12 @@ class TestEsmfold2SubmitPrediction:
         with (
             patch.object(
                 tool,
-                "_ensure_filestore_config",
-                return_value=("10.0.0.2", "projects/p/global/networks/default"),
-            ) as mock_fs,
+                "_ensure_storage_config",
+                return_value=(
+                    "projects/p/global/networks/default",
+                    "psp-ref-db-20261214-000000",
+                ),
+            ) as mock_storage_cfg,
             patch.object(
                 tool,
                 "_prepare_batch_msa_template",
@@ -214,7 +217,7 @@ class TestEsmfold2SubmitPrediction:
             patch("google.cloud.aiplatform.PipelineJob", return_value=mock_pj) as mock_pj_cls,
         ):
             # 1. Default peering-free Fast variant (use_msa=False):
-            #    uses gs:// cache URI and makes ZERO Filestore or Compute template calls!
+            #    uses gs:// cache URI and makes ZERO Hyperdisk ML or Compute template calls!
             res_fast = tool.run({"input": UBIQUITIN_FASTA, "job_name": "ubq_fast"})
             assert res_fast["status"] == "submitted"
             assert res_fast["model_variant"] == "fast"
@@ -223,7 +226,7 @@ class TestEsmfold2SubmitPrediction:
             assert res_fast["input_info"]["use_msa"] is False
             assert "none" in res_fast["hardware"]["msa_pipeline"]
             assert "NVIDIA_TESLA_A100" in res_fast["hardware"]["prediction"]
-            mock_fs.assert_not_called()
+            mock_storage_cfg.assert_not_called()
             mock_tmpl.assert_not_called()
 
             fast_params = mock_pj_cls.call_args.kwargs["parameter_values"]
@@ -235,7 +238,7 @@ class TestEsmfold2SubmitPrediction:
             assert mock_pj.submit.call_args.kwargs["service_account"] == cfg.pipelines_sa_email
 
             # 2. Full variant (use_msa=True):
-            #    uses gs:// cache URI, resolves Filestore for Batch MSA, and prepares Batch template
+            #    uses gs:// cache URI, resolves Hyperdisk ML for Batch MSA, and prepares Batch template
             res_full = tool.run(
                 {"input": UBIQUITIN_FASTA, "job_name": "ubq_full", "model_variant": "full"}
             )
@@ -244,7 +247,7 @@ class TestEsmfold2SubmitPrediction:
             assert res_full["input_info"]["model_variant"] == "full"
             assert res_full["input_info"]["use_msa"] is True
             assert "n4-standard-8" in res_full["hardware"]["msa_pipeline"]
-            mock_fs.assert_called_once()
+            mock_storage_cfg.assert_called_once()
             mock_tmpl.assert_called_once()
 
             full_params = mock_pj_cls.call_args.kwargs["parameter_values"]
@@ -262,9 +265,10 @@ class TestEsmfold2SubmitPrediction:
 
         expected_net = "projects/123/global/networks/test-net"
         base_overrides = {
-            "NFS_SERVER": "10.1.0.2",
-            "NFS_PATH": "/datasets",
-            "NFS_MOUNT_POINT": "/mnt/nfs/foldrun",
+            "HYPERDISK_ML_DISK_NAME": "psp-ref-db-20261214-000000",
+            "HYPERDISK_DEVICE_NAME": "ref-db",
+            "HYPERDISK_MOUNT_POINT": "/mnt/disks/ref-db",
+            "HYPERDISK_READ_AHEAD_KB": "4096",
             "ESMFOLD2_COMPONENTS_IMAGE": "esmfold2-image:latest",
         }
 
@@ -475,15 +479,14 @@ class TestEsmfold2AnalysisAndCoreTools:
             listed = list_tool.run({"check_analysis": True})
         assert listed["jobs"][0]["experiment"] == "ESMFold2-Fast Monomer"
 
-    def test_whitespace_env_vars_compile_cleanly_with_defaults(
+    def test_whitespace_env_vars_compile_cleanly_with_defaults_and_diskless_mode(
         self, mock_env_vars, tmp_path, monkeypatch
     ):
-        """Whitespace-only storage/NFS env vars fall back to peering-free defaults on import."""
+        """Whitespace-only Hyperdisk ML env vars fall back to defaults and diskless core mode compiles cleanly."""
         for var in (
-            "STORAGE_BACKEND",
             "GCP_ZONE",
-            "NFS_MOUNT_OPTIONS",
-            "NFS_READ_AHEAD_KB",
+            "HYPERDISK_MOUNT_POINT",
+            "HYPERDISK_READ_AHEAD_KB",
         ):
             monkeypatch.setenv(var, "   ")
         pipe = load_vertex_pipeline(enable_flex_start=False, use_msa=True)
@@ -491,6 +494,16 @@ class TestEsmfold2AnalysisAndCoreTools:
         compiler.Compiler().compile(pipeline_func=pipe, package_path=str(out))
         raw = out.read_text(encoding="utf-8")
         _assert_peering_free(yaml.safe_load(raw), raw)
+
+        # Diskless core mode
+        monkeypatch.setenv("HYPERDISK_ML_DISK_NAME", "")
+        monkeypatch.setenv("HYPERDISK_DEVICE_NAME", "")
+        dl_pipe = load_vertex_pipeline(enable_flex_start=False, use_msa=True)
+        dl_out = tmp_path / "esm_diskless.yaml"
+        compiler.Compiler().compile(pipeline_func=dl_pipe, package_path=str(dl_out))
+        dl_spec = yaml.safe_load(dl_out.read_text(encoding="utf-8"))
+        msa_params = dl_spec["root"]["dag"]["tasks"]["batch-msa-launcher"]["inputs"]["parameters"]
+        assert msa_params["hyperdisk_device_name"]["runtimeValue"]["constant"] == ""
 
     def test_esmfold2_submit_rejects_unauthorized_gcs_and_local_msa(
         self, mock_env_vars, monkeypatch

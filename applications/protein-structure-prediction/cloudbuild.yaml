@@ -176,8 +176,6 @@ steps:
       - 'ZONE=${_ZONE}'
       - 'BUCKET_NAME=${_BUCKET_NAME}'
       - 'DATABASES_BUCKET=${_DATABASES_BUCKET}'
-      - 'FILESTORE_ID=${_FILESTORE_ID}'
-      - 'FILESTORE_LOCATION=${_FILESTORE_LOCATION}'
       - 'AR_REPO=${_AR_REPO}'
       - 'FOLDRUN_VIEWER_URL=${_FOLDRUN_VIEWER_URL}'
       - 'PIPELINES_SA_EMAIL=${_PIPELINES_SA_EMAIL}'
@@ -189,7 +187,10 @@ steps:
       - 'AF3_ENDPOINT=${_AF3_ENDPOINT}'
       - 'AF3_MODEL_ID=${_AF3_MODEL_ID}'
       - 'AF3_ENDPOINT_LOCATION=${_AF3_ENDPOINT_LOCATION}'
-      - 'STORAGE_BACKEND=${_STORAGE_BACKEND}'
+      - 'HYPERDISK_ML_DISK_NAME=${_HYPERDISK_ML_DISK_NAME}'
+      - 'HYPERDISK_ML_SIZE_GB=${_HYPERDISK_ML_SIZE_GB}'
+      - 'HYPERDISK_ML_THROUGHPUT_MBPS=${_HYPERDISK_ML_THROUGHPUT_MBPS}'
+      - 'ALLOW_DISKLESS_CORE_MODE=${_ALLOW_DISKLESS_CORE_MODE}'
     waitFor:
       - 'build-push-batch-launcher'
       - 'build-push-af2-components'
@@ -221,8 +222,6 @@ substitutions:
   _AR_REPO: foldrun-repo
   _BUCKET_NAME: required_bucket_name
   _DATABASES_BUCKET: required_databases_bucket_name
-  _FILESTORE_ID: foldrun-nfs
-  _FILESTORE_LOCATION: ""
   _AGENT_SA_EMAIL: required_sa_email
   _PIPELINES_SA_EMAIL: required_pipelines_sa_email
   _BATCH_MSA_SA_EMAIL: ""
@@ -239,7 +238,10 @@ substitutions:
   _GEMINI_ENTERPRISE_APP_ID: ""
   _AF3_ENDPOINT: "auto"
   _AF3_MODEL_ID: "auto"
-  _STORAGE_BACKEND: ""
+  _HYPERDISK_ML_DISK_NAME: ""
+  _HYPERDISK_ML_SIZE_GB: ""
+  _HYPERDISK_ML_THROUGHPUT_MBPS: ""
+  _ALLOW_DISKLESS_CORE_MODE: ""
 timeout: 3600s
 options:
   logging: CLOUD_LOGGING_ONLY

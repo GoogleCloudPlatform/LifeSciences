@@ -20,6 +20,7 @@ import json
 import os
 import pickle
 import signal
+import subprocess
 import sys
 import threading
 import types
@@ -65,74 +66,99 @@ class _DummyKfpTool(KFPModelTool):
     def run(self, arguments):
         return {}
 
-    def _setup_compile_env(self, hardware_config, filestore_ip, filestore_network):
-        env = self._build_base_compile_env(hardware_config, filestore_ip, filestore_network)
+    def _setup_compile_env(self, hardware_config, hyperdisk_disk_name=None):
+        env = self._build_base_compile_env(hardware_config, hyperdisk_disk_name)
         return CompileEnvContext(lock=GLOBAL_COMPILE_LOCK, env_vars=env)
 
 
-class TestNfsMountAndTuneScript:
-    """Validate NFS mount options, read-only hardening, and BDI read_ahead_kb script generation."""
+class TestHyperdiskMountAndTuneScript:
+    """Validate Hyperdisk ML mount constants, device validation, and read_ahead_kb tune script."""
 
-    def test_parse_and_harden_nfs_mount_options(self):
-        assert batch.parse_nfs_mount_options(None) == list(batch.DEFAULT_NFS_MOUNT_OPTIONS)
-        assert batch.parse_nfs_mount_options("") == list(batch.DEFAULT_NFS_MOUNT_OPTIONS)
-        assert batch.parse_nfs_mount_options("vers=3, nconnect=4") == ["vers=3", "nconnect=4"]
-        assert batch.parse_nfs_mount_options(["vers=3", "hard"]) == ["vers=3", "hard"]
+    def test_hyperdisk_constants_and_nfs_removal(self):
+        assert batch.DEFAULT_HYPERDISK_DEVICE_NAME == "ref-db"
+        assert batch.DEFAULT_HYPERDISK_MOUNT_PATH == "/mnt/disks/ref-db"
+        assert batch.DEFAULT_HYPERDISK_READ_AHEAD_KB == 4096
+        assert batch.READONLY_HYPERDISK_MOUNT_OPTIONS == (
+            "ro",
+            "noload",
+            "nosuid",
+            "nodev",
+            "noexec",
+        )
+        for removed in (
+            "DEFAULT_NFS_MOUNT_OPTIONS",
+            "DEFAULT_NFS_READ_AHEAD_KB",
+            "parse_nfs_mount_options",
+            "ensure_readonly_nfs_mount_options",
+            "build_nfs_tune_script",
+            "filestore_location_candidates",
+            "get_filestore_instance",
+            "get_filestore_info",
+        ):
+            assert not hasattr(batch, removed), f"Removed Phase 1 symbol still exported: {removed}"
 
-        hardened = batch.ensure_readonly_nfs_mount_options("vers=3,nconnect=7")
-        assert hardened[-4:] == ["ro", "nosuid", "nodev", "noexec"]
-
-        # Earlier hardening flags are moved to the end so Linux last-option-wins keeps them active
-        reordered = batch.ensure_readonly_nfs_mount_options("ro,nosuid,vers=3,nodev,nconnect=7")
-        assert reordered == ["vers=3", "nconnect=7", "ro", "nosuid", "nodev", "noexec"]
-
-        for forbidden in ("rw", "RW", "suid", "SUID", "dev", "exec", "EXEC", "remount"):
-            with pytest.raises(ValueError, match="not allowed"):
-                batch.ensure_readonly_nfs_mount_options(f"vers=3,nosuid,{forbidden},nodev")
+    @pytest.mark.parametrize("good_dev", ["ref-db", "ref-db-hydrate", "a", "a" + "0" * 62])
+    def test_validate_device_name_accepts_valid(self, good_dev):
+        assert batch.validate_device_name(good_dev) == good_dev
 
     @pytest.mark.parametrize(
-        "bad_opts",
-        [
-            "vers=3;id",
-            "vers=3$(whoami)",
-            "vers=3,bad opt",
-            "vers=3\nnconnect=7",
-            "vers=3\rnconnect=7",
-            "vers=3\x00",
-            ["vers=3", 123],
-            12345,
-        ],
+        "bad_dev",
+        ["", "UPPER", "1bad", "bad/slash", "bad;id", "bad_under", "a" * 64],
     )
-    def test_parse_nfs_mount_options_rejects_invalid_and_control_chars(self, bad_opts):
+    def test_validate_device_name_rejects_invalid(self, bad_dev):
         with pytest.raises(ValueError):
-            batch.parse_nfs_mount_options(bad_opts)  # type: ignore[arg-type]
+            batch.validate_device_name(bad_dev)
 
-    def test_build_nfs_tune_script_valid_bounds_and_rejections(self):
-        script = batch.build_nfs_tune_script("/mnt/nfs/foldrun", 15360)
-        assert "MOUNT_POINT='/mnt/nfs/foldrun'" in script
-        assert "READ_AHEAD_KB=15360" in script
-        assert "READ_AHEAD_KB=128" in batch.build_nfs_tune_script("/mnt/data", 128)
-        assert "READ_AHEAD_KB=65536" in batch.build_nfs_tune_script("/mnt/data", 65536)
+    def test_build_hyperdisk_tune_script_standard_diskless_and_rejections(self):
+        script = batch.build_hyperdisk_tune_script(
+            "/mnt/disks/ref-db", device_name="ref-db", read_ahead_kb=4096
+        )
+        assert "MOUNT_POINT='/mnt/disks/ref-db'" in script
+        assert "READ_AHEAD_KB=4096" in script
+        assert "ro,noload,nosuid,nodev,noexec" in script
+        assert "/sys/class/bdi/" in script
+        assert "/sys/block/" in script
+        assert "[batch-hyperdisk-tune]" in script
+        assert "READ_AHEAD_KB=128" in batch.build_hyperdisk_tune_script(
+            "/mnt/data", read_ahead_kb=128
+        )
+        assert "READ_AHEAD_KB=65536" in batch.build_hyperdisk_tune_script(
+            "/mnt/data", read_ahead_kb=65536
+        )
 
-        for bad_mount, bad_ra in (
-            ("/", 15360),
-            ("//mnt/nfs", 15360),
-            ("/mnt/../etc", 15360),
-            ("/mnt/nfs:ro", 15360),
-            ("relative/path", 15360),
-            ("/mnt/nfs", 64),
-            ("/mnt/nfs", 131072),
-            ("/mnt/nfs", True),
-            ("/mnt/nfs", 15360.5),
+        # Diskless core mode creates empty 0555 dir and allows empty device_name
+        diskless = batch.build_hyperdisk_tune_script(
+            "/mnt/disks/ref-db", device_name="", diskless_core_mode=True
+        )
+        assert "chmod 0555" in diskless
+        assert "mode=diskless-core-mode" in diskless
+        assert "/dev/disk/by-id/google-" not in diskless
+
+        for bad_mount, bad_dev, bad_ra in (
+            ("/", "ref-db", 4096),
+            ("//mnt/disks", "ref-db", 4096),
+            ("/mnt/../etc", "ref-db", 4096),
+            ("/mnt/disks:ro", "ref-db", 4096),
+            ("relative/path", "ref-db", 4096),
+            ("/mnt/disks/ref-db", "BAD;DEV", 4096),
+            ("/mnt/disks/ref-db", "", 4096),
+            ("/mnt/disks/ref-db", "ref-db", 64),
+            ("/mnt/disks/ref-db", "ref-db", 131072),
+            ("/mnt/disks/ref-db", "ref-db", True),
+            ("/mnt/disks/ref-db", "ref-db", 4096.5),
         ):
             with pytest.raises(ValueError):
-                batch.build_nfs_tune_script(bad_mount, bad_ra)  # type: ignore[arg-type]
+                batch.build_hyperdisk_tune_script(
+                    bad_mount,
+                    device_name=bad_dev,
+                    read_ahead_kb=bad_ra,  # type: ignore[arg-type]
+                )
 
 
 class TestSubmitPollAndCancelBatchJob:
     """Direct tests for canonical ``batch_runner.batch_launcher`` submission & polling."""
 
-    def test_cpu_msa_and_gpu_mmseqs2_payloads_and_hardening(self):
+    def test_cpu_msa_gpu_mmseqs2_and_diskless_payloads_and_hardening(self):
         cpu_client = FakeBatchClient()
         res = batch.submit_container_batch_job(
             project_id="my-proj",
@@ -143,9 +169,9 @@ class TestSubmitPollAndCancelBatchJob:
             mode="msa",
             request_gcs_uri="gs://my-bkt/runs/1/batch_request.json",
             machine_type="n4-standard-8",
-            filestore_ip="10.1.0.2",
-            nfs_share="/datasets",
-            nfs_mount="/mnt/nfs/foldrun",
+            hyperdisk_device_name="ref-db",
+            hyperdisk_mount_path="/mnt/disks/ref-db",
+            hyperdisk_read_ahead_kb=4096,
             instance_template_url="projects/my-proj/global/instanceTemplates/tmpl-cpu",
             labels={"model": "of3", "pipeline-job-id": "Pipe_Job_1"},
             client=cpu_client,
@@ -153,14 +179,17 @@ class TestSubmitPollAndCancelBatchJob:
         assert res["job_name"] == "projects/my-proj/locations/us-central1/jobs/psp-msa-of3-1234"
         job = cpu_client.created_requests[0].job
         r0, r1 = job.task_groups[0].task_spec.runnables
-        assert "READ_AHEAD_KB=15360" in r0.script.text
-        assert r1.container.volumes == ["/mnt/nfs/foldrun:/mnt/ref-db:ro"]
+        assert "READ_AHEAD_KB=4096" in r0.script.text
+        assert "[batch-hyperdisk-tune]" in r0.script.text
+        assert r1.container.volumes == ["/mnt/disks/ref-db:/mnt/ref-db:ro"]
         assert "--user 10001:10001" in r1.container.options
         assert "--cap-drop=ALL" in r1.container.options
         assert "--security-opt=no-new-privileges:true" in r1.container.options
         assert r1.environment.variables["HOME"] == "/tmp"
         vol = job.task_groups[0].task_spec.volumes[0]
-        assert {"ro", "nosuid", "nodev"}.issubset(set(vol.mount_options))
+        assert vol.device_name == "ref-db"
+        assert vol.mount_path == "/mnt/disks/ref-db"
+        assert list(vol.mount_options) == ["ro", "noload", "nosuid", "nodev", "noexec"]
         assert (
             job.allocation_policy.service_account.email
             == "batch-msa-sa@my-proj.iam.gserviceaccount.com"
@@ -168,6 +197,29 @@ class TestSubmitPollAndCancelBatchJob:
         assert "rank-1" in job.allocation_policy.instance_flexibility_policy.instance_selections
         assert job.allocation_policy.instances[0].install_gpu_drivers is False
         assert job.labels["pipeline-job-id"] == "pipe_job_1"
+
+        # Diskless core mode attaches zero TaskSpec volumes and still bind-mounts empty 0555 dir :ro
+        diskless_client = FakeBatchClient()
+        batch.submit_container_batch_job(
+            project_id="my-proj",
+            region="us-central1",
+            zone="us-central1-a",
+            job_id="psp-msa-core-1234",
+            image_uri="us-central1-docker.pkg.dev/my-proj/repo/of3:v1",
+            mode="msa",
+            request_gcs_uri="gs://my-bkt/runs/core/batch_request.json",
+            machine_type="n4-standard-8",
+            hyperdisk_device_name="",
+            hyperdisk_mount_path="/mnt/disks/ref-db",
+            diskless_core_mode=True,
+            instance_template_url="projects/my-proj/global/instanceTemplates/tmpl-core",
+            client=diskless_client,
+        )
+        dl_job = diskless_client.created_requests[0].job
+        assert list(dl_job.task_groups[0].task_spec.volumes) == []
+        dl_r0, dl_r1 = dl_job.task_groups[0].task_spec.runnables
+        assert "mode=diskless-core-mode" in dl_r0.script.text
+        assert dl_r1.container.volumes == ["/mnt/disks/ref-db:/mnt/ref-db:ro"]
 
         gpu_client = FakeBatchClient()
         batch.submit_container_batch_job(
@@ -179,9 +231,8 @@ class TestSubmitPollAndCancelBatchJob:
             mode="af2",
             request_gcs_uri="gs://my-bkt/runs/2/batch_request.json",
             machine_type="g2-standard-12",
-            filestore_ip="10.1.0.2",
-            nfs_share="/datasets",
-            nfs_mount="/mnt/nfs/foldrun",
+            hyperdisk_device_name="ref-db",
+            hyperdisk_mount_path="/mnt/disks/ref-db",
             instance_template_url="projects/my-proj/global/instanceTemplates/tmpl-gpu",
             is_gpu=True,
             enable_flex_start=True,
@@ -193,40 +244,97 @@ class TestSubmitPollAndCancelBatchJob:
         assert gpu_job.labels["scheduling"] == "flex-start"
 
     @pytest.mark.parametrize(
-        "override",
+        ("override", "expected_match"),
         [
-            {"project_id": "BAD PROJECT"},
-            {"region": "us-central1/../../etc"},
-            {"zone": ""},
-            {"mode": "shell"},
-            {"request_gcs_uri": "/local/req.json"},
-            {"nfs_mount": "/"},
-            {"container_db_mount": "/mnt/../etc"},
-            {"max_run_duration_seconds": 0},
-            {"max_run_duration_seconds": True},
-            {"max_retry_count": 11},
-            {"nfs_mount_options": "vers=3,rw"},
+            ({"project_id": "BAD PROJECT"}, "Invalid GCP project_id"),
+            ({"region": "us-central1/../../etc"}, "Invalid GCP region"),
+            ({"zone": ""}, "Invalid GCP zone"),
+            ({"image_uri": "img:v1"}, "Invalid Cloud Batch worker image_uri"),
+            ({"mode": "shell"}, "Invalid Cloud Batch runner mode"),
+            ({"request_gcs_uri": "/local/req.json"}, "Invalid GCS URI"),
+            ({"hyperdisk_mount_path": "/"}, "Invalid hyperdisk_mount_path"),
+            ({"hyperdisk_device_name": "BAD;DEV"}, "Invalid hyperdisk_device_name"),
+            ({"hyperdisk_read_ahead_kb": 64}, "read_ahead_kb"),
+            ({"container_db_mount": "/mnt/../etc"}, "Invalid container_db_mount"),
+            ({"max_run_duration_seconds": 0}, "max_run_duration_seconds"),
+            ({"max_run_duration_seconds": True}, "max_run_duration_seconds"),
+            ({"max_retry_count": 11}, "max_retry_count"),
         ],
     )
-    def test_submit_container_batch_job_validates_security_arguments(self, override):
+    def test_submit_container_batch_job_validates_security_arguments(
+        self, override, expected_match
+    ):
         base = {
             "project_id": "my-proj",
             "region": "us-central1",
             "zone": "us-central1-a",
             "job_id": "j1",
-            "image_uri": "img:v1",
+            "image_uri": "us-central1-docker.pkg.dev/my-proj/foldrun-repo/of3:v1",
             "mode": "msa",
             "request_gcs_uri": "gs://bkt/req.json",
             "machine_type": "n4-standard-8",
-            "filestore_ip": "10.1.0.2",
-            "nfs_share": "/datasets",
-            "nfs_mount": "/mnt/nfs/foldrun",
+            "hyperdisk_device_name": "ref-db",
+            "hyperdisk_mount_path": "/mnt/disks/ref-db",
             "instance_template_url": "projects/my-proj/global/instanceTemplates/t1",
             "client": FakeBatchClient(),
         }
         base.update(override)
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=expected_match):
             batch.submit_container_batch_job(**base)  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize(
+        ("mkfs_rc", "mount_rc", "blkid_rc", "device_exists", "expect_ok"),
+        [
+            (1, 0, 1, True, False),
+            (0, 1, 0, True, False),
+            (0, 0, 1, False, False),
+            (0, 0, 1, True, True),
+        ],
+    )
+    def test_stage_disk_mount_preamble_fails_closed_before_body(
+        self, tmp_path, mkfs_rc, mount_rc, blkid_rc, device_exists, expect_ok
+    ):
+        """Staging disk format/mount/device failures must abort non-zero and never run the body."""
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        fake_dev = tmp_path / "google-db-stage"
+        if device_exists:
+            fake_dev.write_text("", encoding="utf-8")
+        fake_mount = tmp_path / "db-stage"
+
+        for tool, rc in (
+            ("mountpoint", 1),
+            ("blkid", blkid_rc),
+            ("mkfs.ext4", mkfs_rc),
+            ("mount", mount_rc),
+            ("sleep", 0),
+        ):
+            shim = fake_bin / tool
+            shim.write_text(f"#!/bin/bash\nexit {rc}\n", encoding="utf-8")
+            shim.chmod(0o755)
+
+        preamble = (
+            batch._build_stage_disk_mount_preamble()
+            .replace("/dev/disk/by-id/google-db-stage", str(fake_dev))
+            .replace("/mnt/db-stage", str(fake_mount))
+            .replace("[ -b ", "[ -e ")
+            .replace("[ ! -b ", "[ ! -e ")
+        )
+        # Intentionally omit `set -e` before the preamble to match submit_batch_job() layout.
+        full_script = f"{preamble}\necho BODY_EXECUTED\n"
+        res = subprocess.run(
+            ["bash", "-c", full_script],
+            env={"PATH": f"{fake_bin}:/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if expect_ok:
+            assert res.returncode == 0, res.stderr
+            assert "BODY_EXECUTED" in res.stdout
+        else:
+            assert res.returncode != 0
+            assert "BODY_EXECUTED" not in res.stdout
 
     def test_cancel_batch_job_idempotency(self):
         client = mock.MagicMock()
@@ -529,7 +637,7 @@ class TestKfpBatchLaunchersAndConfigureSeeds:
         ):
             out = msa_op.python_func(
                 query_json=make_artifact("", "gs://my-bkt/runs/123456/pipe-1/task/query.json"),
-                ref_databases=make_artifact("", "/mnt/nfs/foldrun", {"uniref90": "u.fasta"}),
+                ref_databases=make_artifact("", "/mnt/disks/ref-db", {"uniref90": "u.fasta"}),
                 project="my-proj",
                 region="us-central1",
                 zone="us-central1-a",
@@ -537,13 +645,11 @@ class TestKfpBatchLaunchersAndConfigureSeeds:
                 worker_image="us-central1-docker.pkg.dev/my-proj/foldrun-repo/of3:v1",
                 machine_type="n4-standard-8",
                 instance_template_url="projects/my-proj/global/instanceTemplates/t1",
-                filestore_ip="10.1.0.2",
-                nfs_share="/datasets",
-                nfs_mount="/mnt/nfs/foldrun",
-                nfs_mount_options="vers=3,nconnect=7",
-                nfs_read_ahead_kb=15360,
                 updated_query_json=out_q,
                 template_bundle=tpl,
+                hyperdisk_device_name="ref-db",
+                hyperdisk_mount_path="/mnt/disks/ref-db",
+                hyperdisk_read_ahead_kb=4096,
                 model_format="of3",
                 use_templates=True,
             )
@@ -572,7 +678,7 @@ class TestKfpBatchLaunchersAndConfigureSeeds:
         with pytest.raises(ValueError, match="Unauthorized bucket mismatch"):
             msa_op.python_func(
                 query_json=make_artifact("", "gs://my-bkt/runs/123456/pipe-1/task/query.json"),
-                ref_databases=make_artifact("", "/mnt/nfs/foldrun", {}),
+                ref_databases=make_artifact("", "/mnt/disks/ref-db", {}),
                 project="my-proj",
                 region="us-central1",
                 zone="us-central1-a",
@@ -580,17 +686,15 @@ class TestKfpBatchLaunchersAndConfigureSeeds:
                 worker_image="us-central1-docker.pkg.dev/my-proj/foldrun-repo/of3:v1",
                 machine_type="n4-standard-8",
                 instance_template_url="projects/my-proj/global/instanceTemplates/t1",
-                filestore_ip="10.1.0.2",
-                nfs_share="/datasets",
-                nfs_mount="/mnt/nfs/foldrun",
-                nfs_mount_options="",
-                nfs_read_ahead_kb=15360,
                 updated_query_json=make_artifact(
                     str(tmp_path / "bad_bkt_q"), "gs://my-bkt/runs/123456/pipe-1/task/q"
                 ),
                 template_bundle=make_artifact(
                     str(tmp_path / "bad_bkt_t"), "gs://my-bkt/runs/123456/pipe-1/task/t"
                 ),
+                hyperdisk_device_name="ref-db",
+                hyperdisk_mount_path="/mnt/disks/ref-db",
+                hyperdisk_read_ahead_kb=4096,
                 model_format="of3",
             )
 
@@ -619,7 +723,7 @@ class TestKfpBatchLaunchersAndConfigureSeeds:
         ):
             msa_op.python_func(
                 query_json=make_artifact("", "gs://my-bkt/runs/123456/pipe-1/task/query.json"),
-                ref_databases=make_artifact("", "/mnt/nfs/foldrun", {}),
+                ref_databases=make_artifact("", "/mnt/disks/ref-db", {}),
                 project="my-proj",
                 region="us-central1",
                 zone="us-central1-a",
@@ -627,17 +731,15 @@ class TestKfpBatchLaunchersAndConfigureSeeds:
                 worker_image="us-central1-docker.pkg.dev/my-proj/foldrun-repo/boltz2:v1",
                 machine_type="n4-standard-8",
                 instance_template_url="projects/my-proj/global/instanceTemplates/t1",
-                filestore_ip="10.1.0.2",
-                nfs_share="/datasets",
-                nfs_mount="/mnt/nfs/foldrun",
-                nfs_mount_options="",
-                nfs_read_ahead_kb=15360,
                 updated_query_json=make_artifact(
                     str(tmp_path / "b2_out"), "gs://my-bkt/runs/123456/pipe-2/task/out"
                 ),
                 template_bundle=make_artifact(
                     str(tmp_path / "b2_tpl"), "gs://my-bkt/runs/123456/pipe-2/task/tpl"
                 ),
+                hyperdisk_device_name="ref-db",
+                hyperdisk_mount_path="/mnt/disks/ref-db",
+                hyperdisk_read_ahead_kb=4096,
                 model_format="boltz2",
                 use_templates=False,
             )
@@ -662,7 +764,7 @@ class TestKfpBatchLaunchersAndConfigureSeeds:
         ):
             msa_op.python_func(
                 query_json=make_artifact("", "gs://my-bkt/runs/123456/pipe-1/task/query.json"),
-                ref_databases=make_artifact("", "/mnt/nfs/foldrun", {}),
+                ref_databases=make_artifact("", "/mnt/disks/ref-db", {}),
                 project="my-proj",
                 region="us-central1",
                 zone="us-central1-a",
@@ -670,21 +772,59 @@ class TestKfpBatchLaunchersAndConfigureSeeds:
                 worker_image="us-central1-docker.pkg.dev/my-proj/foldrun-repo/of3:v1",
                 machine_type="n4-standard-8",
                 instance_template_url="projects/my-proj/global/instanceTemplates/t1",
-                filestore_ip="10.1.0.2",
-                nfs_share="/datasets",
-                nfs_mount="/mnt/nfs/foldrun",
-                nfs_mount_options="",
-                nfs_read_ahead_kb=15360,
                 updated_query_json=make_artifact(
                     str(tmp_path / "sig_out"), "gs://my-bkt/runs/123456/pipe-3/task/out"
                 ),
                 template_bundle=make_artifact(
                     str(tmp_path / "sig_tpl"), "gs://my-bkt/runs/123456/pipe-3/task/tpl"
                 ),
+                hyperdisk_device_name="ref-db",
+                hyperdisk_mount_path="/mnt/disks/ref-db",
+                hyperdisk_read_ahead_kb=4096,
                 model_format="of3",
             )
         assert len(sig_client.cancelled_names) == 1
         assert signal.getsignal(signal.SIGTERM) is prev_handler
+
+        # Diskless core mode: empty hyperdisk_device_name forwards diskless_core_mode=True and zero TaskSpec volumes
+        dl_client = FakeBatchClient(on_create=_on_create)
+        dl_q = make_artifact(
+            str(tmp_path / "dl_q"), "gs://my-bkt/runs/123456/pipe-dl/task/updated_q"
+        )
+        dl_tpl = make_artifact(str(tmp_path / "dl_tpl"), "gs://my-bkt/runs/123456/pipe-dl/task/tpl")
+        with (
+            mock.patch("google.cloud.storage.Client", return_value=gcs),
+            mock.patch("google.cloud.batch_v1alpha.BatchServiceClient", return_value=dl_client),
+            mock.patch.object(
+                batch_launcher,
+                "build_parent_cancel_checker",
+                return_value=(lambda: False, lambda: None),
+            ),
+        ):
+            msa_op.python_func(
+                query_json=make_artifact("", "gs://my-bkt/runs/123456/pipe-1/task/query.json"),
+                ref_databases=make_artifact("", "/mnt/disks/ref-db", {}),
+                project="my-proj",
+                region="us-central1",
+                zone="us-central1-a",
+                cache_bucket="my-bkt",
+                worker_image="us-central1-docker.pkg.dev/my-proj/foldrun-repo/of3:v1",
+                machine_type="n4-standard-8",
+                instance_template_url="projects/my-proj/global/instanceTemplates/t1",
+                updated_query_json=dl_q,
+                template_bundle=dl_tpl,
+                hyperdisk_device_name="",
+                hyperdisk_mount_path="/mnt/disks/ref-db",
+                hyperdisk_read_ahead_kb=4096,
+                model_format="of3",
+                use_templates=True,
+            )
+        dl_created_job = dl_client.created_requests[0].job
+        assert list(dl_created_job.task_groups[0].task_spec.volumes) == []
+        assert (
+            "mode=diskless-core-mode"
+            in dl_created_job.task_groups[0].task_spec.runnables[0].script.text
+        )
 
     def test_af2_batch_data_pipeline_cache_hit_gpu_miss_and_malicious_pickle_blocking(
         self, tmp_path, monkeypatch
@@ -741,7 +881,7 @@ class TestKfpBatchLaunchersAndConfigureSeeds:
         ):
             af2_op.python_func(
                 sequence=make_artifact(str(fasta), "gs://my-bkt/runs/1/in.fasta"),
-                ref_databases=make_artifact("", "/mnt/nfs/foldrun", {}),
+                ref_databases=make_artifact("", "/mnt/disks/ref-db", {}),
                 project="my-proj",
                 region="us-central1",
                 zone="us-central1-a",
@@ -749,16 +889,14 @@ class TestKfpBatchLaunchersAndConfigureSeeds:
                 worker_image="us-central1-docker.pkg.dev/my-proj/foldrun-repo/af2:v1",
                 machine_type="n4-standard-8",
                 instance_template_url="projects/my-proj/global/instanceTemplates/t1",
-                filestore_ip="10.1.0.2",
-                nfs_share="/datasets",
-                nfs_mount="/mnt/nfs/foldrun",
-                nfs_mount_options="",
-                nfs_read_ahead_kb=15360,
                 use_small_bfd=True,
                 max_template_date="2025-01-01",
                 msa_method="jackhmmer",
                 msas=msas_art,
                 features=feat_art,
+                hyperdisk_device_name="ref-db",
+                hyperdisk_mount_path="/mnt/disks/ref-db",
+                hyperdisk_read_ahead_kb=4096,
                 model_preset="monomer",
             )
             batch_cls.assert_not_called()
@@ -777,7 +915,7 @@ class TestKfpBatchLaunchersAndConfigureSeeds:
         ):
             af2_op.python_func(
                 sequence=make_artifact(str(fasta), "gs://my-bkt/runs/2/in.fasta"),
-                ref_databases=make_artifact("", "/mnt/nfs/foldrun", {}),
+                ref_databases=make_artifact("", "/mnt/disks/ref-db", {}),
                 project="my-proj",
                 region="us-central1",
                 zone="us-central1-a",
@@ -785,16 +923,14 @@ class TestKfpBatchLaunchersAndConfigureSeeds:
                 worker_image="us-central1-docker.pkg.dev/my-proj/foldrun-repo/af2:v1",
                 machine_type="n4-standard-8",
                 instance_template_url="projects/my-proj/global/instanceTemplates/t1",
-                filestore_ip="10.1.0.2",
-                nfs_share="/datasets",
-                nfs_mount="/mnt/nfs/foldrun",
-                nfs_mount_options="",
-                nfs_read_ahead_kb=15360,
                 use_small_bfd=True,
                 max_template_date="2025-01-01",
                 msa_method="jackhmmer",
                 msas=make_artifact("", "gs://my-bkt/runs/2/msas"),
                 features=make_artifact("", "gs://my-bkt/runs/2/features"),
+                hyperdisk_device_name="ref-db",
+                hyperdisk_mount_path="/mnt/disks/ref-db",
+                hyperdisk_read_ahead_kb=4096,
                 model_preset="monomer",
             )
 
@@ -843,7 +979,7 @@ class TestKfpBatchLaunchersAndConfigureSeeds:
         ):
             af2_op.python_func(
                 sequence=make_artifact(str(fasta), "gs://my-bkt/runs/3/in.fasta"),
-                ref_databases=make_artifact("", "/mnt/nfs/foldrun", {}),
+                ref_databases=make_artifact("", "/mnt/disks/ref-db", {}),
                 project="my-proj",
                 region="us-central1",
                 zone="us-central1-a",
@@ -851,16 +987,14 @@ class TestKfpBatchLaunchersAndConfigureSeeds:
                 worker_image="us-central1-docker.pkg.dev/my-proj/foldrun-repo/af2:v1",
                 machine_type="g2-standard-12",
                 instance_template_url="projects/my-proj/global/instanceTemplates/t-gpu",
-                filestore_ip="10.1.0.2",
-                nfs_share="/datasets",
-                nfs_mount="/mnt/nfs/foldrun",
-                nfs_mount_options="",
-                nfs_read_ahead_kb=15360,
                 use_small_bfd=True,
                 max_template_date="2025-01-01",
                 msa_method="mmseqs2",
                 msas=make_artifact("", "gs://my-bkt/runs/3/msas"),
                 features=feat_miss,
+                hyperdisk_device_name="ref-db",
+                hyperdisk_mount_path="/mnt/disks/ref-db",
+                hyperdisk_read_ahead_kb=4096,
                 model_preset="monomer",
                 is_gpu=True,
                 enable_flex_start=True,
@@ -903,7 +1037,7 @@ class TestKfpBatchLaunchersAndConfigureSeeds:
         with pytest.raises(ValueError, match="Unauthorized bucket mismatch"):
             af2_op.python_func(
                 sequence=make_artifact(str(fasta), "gs://my-bkt/runs/3b/in.fasta"),
-                ref_databases=make_artifact("", "/mnt/nfs/foldrun", {}),
+                ref_databases=make_artifact("", "/mnt/disks/ref-db", {}),
                 project="my-proj",
                 region="us-central1",
                 zone="us-central1-a",
@@ -911,16 +1045,14 @@ class TestKfpBatchLaunchersAndConfigureSeeds:
                 worker_image="us-central1-docker.pkg.dev/my-proj/foldrun-repo/af2:v1",
                 machine_type="n4-standard-8",
                 instance_template_url="projects/my-proj/global/instanceTemplates/t1",
-                filestore_ip="10.1.0.2",
-                nfs_share="/datasets",
-                nfs_mount="/mnt/nfs/foldrun",
-                nfs_mount_options="",
-                nfs_read_ahead_kb=15360,
                 use_small_bfd=True,
                 max_template_date="2025-01-01",
                 msa_method="jackhmmer",
                 msas=make_artifact("", "gs://my-bkt/runs/3b/msas"),
                 features=make_artifact("", "gs://my-bkt/runs/3b/features"),
+                hyperdisk_device_name="ref-db",
+                hyperdisk_mount_path="/mnt/disks/ref-db",
+                hyperdisk_read_ahead_kb=4096,
                 model_preset="monomer",
             )
 
@@ -951,7 +1083,7 @@ class TestKfpBatchLaunchersAndConfigureSeeds:
         ):
             af2_op.python_func(
                 sequence=make_artifact(str(fasta), "gs://my-bkt/runs/3c/in.fasta"),
-                ref_databases=make_artifact("", "/mnt/nfs/foldrun", {}),
+                ref_databases=make_artifact("", "/mnt/disks/ref-db", {}),
                 project="my-proj",
                 region="us-central1",
                 zone="us-central1-a",
@@ -959,16 +1091,14 @@ class TestKfpBatchLaunchersAndConfigureSeeds:
                 worker_image="us-central1-docker.pkg.dev/my-proj/foldrun-repo/af2:v1",
                 machine_type="n4-standard-8",
                 instance_template_url="projects/my-proj/global/instanceTemplates/t1",
-                filestore_ip="10.1.0.2",
-                nfs_share="/datasets",
-                nfs_mount="/mnt/nfs/foldrun",
-                nfs_mount_options="",
-                nfs_read_ahead_kb=15360,
                 use_small_bfd=True,
                 max_template_date="2025-01-01",
                 msa_method="jackhmmer",
                 msas=make_artifact("", "gs://my-bkt/runs/3c/msas"),
                 features=make_artifact("", "gs://my-bkt/runs/3c/features"),
+                hyperdisk_device_name="ref-db",
+                hyperdisk_mount_path="/mnt/disks/ref-db",
+                hyperdisk_read_ahead_kb=4096,
                 model_preset="monomer",
             )
         assert not gcs_toctou.exists("gs://my-bkt/runs/3c/features")
@@ -998,7 +1128,7 @@ class TestKfpBatchLaunchersAndConfigureSeeds:
         ):
             af2_op.python_func(
                 sequence=make_artifact(str(fasta), "gs://my-bkt/runs/4/in.fasta"),
-                ref_databases=make_artifact("", "/mnt/nfs/foldrun", {}),
+                ref_databases=make_artifact("", "/mnt/disks/ref-db", {}),
                 project="my-proj",
                 region="us-central1",
                 zone="us-central1-a",
@@ -1006,18 +1136,74 @@ class TestKfpBatchLaunchersAndConfigureSeeds:
                 worker_image="us-central1-docker.pkg.dev/my-proj/foldrun-repo/af2:v1",
                 machine_type="n4-standard-8",
                 instance_template_url="projects/my-proj/global/instanceTemplates/t1",
-                filestore_ip="10.1.0.2",
-                nfs_share="/datasets",
-                nfs_mount="/mnt/nfs/foldrun",
-                nfs_mount_options="",
-                nfs_read_ahead_kb=15360,
                 use_small_bfd=True,
                 max_template_date="2025-01-01",
                 msa_method="jackhmmer",
                 msas=make_artifact("", "gs://my-bkt/runs/4/msas"),
                 features=make_artifact("", "gs://my-bkt/runs/4/features"),
+                hyperdisk_device_name="ref-db",
+                hyperdisk_mount_path="/mnt/disks/ref-db",
+                hyperdisk_read_ahead_kb=4096,
                 model_preset="monomer",
             )
+
+        # 5. Diskless core mode: empty hyperdisk_device_name forwards diskless_core_mode=True and zero TaskSpec volumes
+        gcs_dl = InMemoryGCSClient()
+
+        def _on_dl_create(req, _name):
+            staged = json.loads(
+                gcs_dl.get_text(f"gs://my-bkt/batch_msa_jobs/{req.job_id}/batch_request.json")
+            )
+            gcs_dl.put_bytes(staged["features_gcs_uri"], good_pkl)
+            gcs_dl.put_text(f"{staged['msas_gcs_uri']}/uniref90_hits.sto", "# STOCKHOLM 1.0\n//\n")
+            gcs_dl.put_text(
+                staged["response_gcs_uri"],
+                json.dumps(
+                    {
+                        "cache_hit": False,
+                        "cache_key": "k-dl",
+                        "features_metadata": {"msa_method": "jackhmmer"},
+                        "msas_metadata": {"msas/uniref90_hits.sto": 1},
+                    }
+                ),
+            )
+
+        dl_client = FakeBatchClient(on_create=_on_dl_create)
+        with (
+            mock.patch("google.cloud.storage.Client", return_value=gcs_dl),
+            mock.patch("google.cloud.batch_v1alpha.BatchServiceClient", return_value=dl_client),
+            mock.patch.object(
+                batch_launcher,
+                "build_parent_cancel_checker",
+                return_value=(lambda: False, lambda: None),
+            ),
+        ):
+            af2_op.python_func(
+                sequence=make_artifact(str(fasta), "gs://my-bkt/runs/5/in.fasta"),
+                ref_databases=make_artifact("", "/mnt/disks/ref-db", {}),
+                project="my-proj",
+                region="us-central1",
+                zone="us-central1-a",
+                cache_bucket="my-bkt",
+                worker_image="us-central1-docker.pkg.dev/my-proj/foldrun-repo/af2:v1",
+                machine_type="n4-standard-8",
+                instance_template_url="projects/my-proj/global/instanceTemplates/t1",
+                use_small_bfd=True,
+                max_template_date="2025-01-01",
+                msa_method="jackhmmer",
+                msas=make_artifact("", "gs://my-bkt/runs/5/msas"),
+                features=make_artifact("", "gs://my-bkt/runs/5/features"),
+                hyperdisk_device_name="",
+                hyperdisk_mount_path="/mnt/disks/ref-db",
+                hyperdisk_read_ahead_kb=4096,
+                model_preset="monomer",
+            )
+        dl_created_job = dl_client.created_requests[0].job
+        assert list(dl_created_job.task_groups[0].task_spec.volumes) == []
+        assert (
+            "mode=diskless-core-mode"
+            in dl_created_job.task_groups[0].task_spec.runnables[0].script.text
+        )
 
 
 class TestKfpModelToolAndTerraformIsolation:
@@ -1030,13 +1216,11 @@ class TestKfpModelToolAndTerraformIsolation:
             zone="us-central1-a",
             bucket_name="my-bkt",
             databases_bucket_name="my-db-bkt",
-            filestore_ip="10.1.0.2",
-            filestore_network="projects/123/global/networks/vpc1",
-            nfs_share="/datasets",
-            nfs_mount_point="/mnt/nfs/foldrun",
-            storage_backend="nfs",
-            nfs_mount_options="vers=3,nconnect=7",
-            nfs_read_ahead_kb=15360,
+            vpc_network="projects/123/global/networks/vpc1",
+            hyperdisk_ml_disk_name="psp-ref-db-20261214-180000",
+            hyperdisk_mount_point="/mnt/disks/ref-db",
+            hyperdisk_read_ahead_kb=4096,
+            allow_diskless_core_mode=False,
             batch_launcher_image="launcher:v1",
             batch_container_image="",
             batch_msa_sa_email="",
@@ -1045,11 +1229,20 @@ class TestKfpModelToolAndTerraformIsolation:
         )
         tool = _DummyKfpTool({"name": "dummy"}, cfg)
 
-        # _build_base_compile_env omits removed legacy backend vars and includes peering-free vars
+        # _build_base_compile_env omits legacy Filestore/NFS/STORAGE_BACKEND vars and emits Hyperdisk ML vars
         env = tool._build_base_compile_env({"msa_machine": "n4-standard-8"})
-        assert env["STORAGE_BACKEND"] == "nfs"
+        assert env["HYPERDISK_ML_DISK_NAME"] == "psp-ref-db-20261214-180000"
+        assert env["HYPERDISK_DEVICE_NAME"] == "ref-db"
+        assert env["HYPERDISK_MOUNT_POINT"] == "/mnt/disks/ref-db"
+        assert env["HYPERDISK_READ_AHEAD_KB"] == "4096"
         assert env["BATCH_LAUNCHER_IMAGE"] == "launcher:v1"
         for removed in (
+            "STORAGE_BACKEND",
+            "NFS_SERVER",
+            "NFS_PATH",
+            "NFS_MOUNT_POINT",
+            "NFS_MOUNT_OPTIONS",
+            "NFS_READ_AHEAD_KB",
             "MSA_EXECUTION_BACKEND",
             "PREDICT_EXECUTION_BACKEND",
             "CACHE_BACKEND",
@@ -1057,12 +1250,19 @@ class TestKfpModelToolAndTerraformIsolation:
         ):
             assert removed not in env
 
+        # Explicit empty hyperdisk_disk_name="" signals diskless core mode (HYPERDISK_DEVICE_NAME="")
+        env_diskless = tool._build_base_compile_env(
+            {"msa_machine": "n4-standard-8"}, hyperdisk_disk_name=""
+        )
+        assert env_diskless["HYPERDISK_ML_DISK_NAME"] == ""
+        assert env_diskless["HYPERDISK_DEVICE_NAME"] == ""
+
         # MagicMock config is safe (returns clean string/int fallbacks)
         mock_tool = _DummyKfpTool({"name": "dummy"}, mock.MagicMock())
         mock_env = mock_tool._build_base_compile_env({})
-        assert isinstance(mock_env["NFS_READ_AHEAD_KB"], str)
+        assert isinstance(mock_env["HYPERDISK_READ_AHEAD_KB"], str)
 
-        # _prepare_batch_msa_template defaults to debian-12 and honors BATCH_CONTAINER_IMAGE
+        # _prepare_batch_msa_template defaults to debian-12, attaches Hyperdisk ML RO, and honors BATCH_CONTAINER_IMAGE
         with (
             mock.patch(
                 "foldrun_app.core.batch.resolve_batch_network_and_subnet",
@@ -1078,7 +1278,8 @@ class TestKfpModelToolAndTerraformIsolation:
         ):
             url = tool._prepare_batch_msa_template(
                 machine_type="n4-standard-8",
-                filestore_network="projects/123/global/networks/vpc1",
+                vpc_network="projects/123/global/networks/vpc1",
+                attached_disk_source="psp-ref-db-20261214-180000",
             )
             assert url.endswith("/tmpl-1")
             assert mock_tmpl.call_args.kwargs["source_image"] == batch.DEFAULT_BATCH_CONTAINER_IMAGE
@@ -1086,11 +1287,17 @@ class TestKfpModelToolAndTerraformIsolation:
                 mock_tmpl.call_args.kwargs["service_account_email"]
                 == "batch-msa-sa@my-proj.iam.gserviceaccount.com"
             )
+            assert (
+                mock_tmpl.call_args.kwargs["attached_disk_source"] == "psp-ref-db-20261214-180000"
+            )
+            assert mock_tmpl.call_args.kwargs["attached_disk_device_name"] == "ref-db"
+            assert mock_tmpl.call_args.kwargs["attached_disk_mode"] == "READ_ONLY"
 
             cfg.batch_container_image = "projects/my-proj/global/images/custom-img"
             tool._prepare_batch_msa_template(
                 machine_type="g2-standard-12",
-                filestore_network="projects/123/global/networks/vpc1",
+                vpc_network="projects/123/global/networks/vpc1",
+                attached_disk_source="psp-ref-db-20261214-180000",
                 is_gpu=True,
                 accelerator_type="nvidia-l4",
                 accelerator_count=1,
@@ -1103,8 +1310,8 @@ class TestKfpModelToolAndTerraformIsolation:
             assert mock_tmpl.call_args.kwargs["accelerator_count"] == 1
             assert mock_tmpl.call_args.kwargs["enable_flex_start"] is True
 
-    def test_compile_and_submit_prepares_template_outside_lock_and_skips_when_no_msa(
-        self, tmp_path
+    def test_compile_and_submit_prepares_template_outside_lock_skips_no_msa_and_enforces_machine_family(
+        self, tmp_path, monkeypatch
     ):
         from foldrun_app.core.compile_lock import GLOBAL_COMPILE_LOCK
 
@@ -1114,13 +1321,11 @@ class TestKfpModelToolAndTerraformIsolation:
             zone="us-central1-a",
             bucket_name="my-bkt",
             databases_bucket_name="my-db-bkt",
-            filestore_ip="10.1.0.2",
-            filestore_network="projects/123/global/networks/vpc1",
-            nfs_share="/datasets",
-            nfs_mount_point="/mnt/nfs/foldrun",
-            storage_backend="nfs",
-            nfs_mount_options="vers=3,nconnect=7",
-            nfs_read_ahead_kb=15360,
+            vpc_network="projects/123/global/networks/vpc1",
+            hyperdisk_ml_disk_name="psp-ref-db-20261214-180000",
+            hyperdisk_mount_point="/mnt/disks/ref-db",
+            hyperdisk_read_ahead_kb=4096,
+            allow_diskless_core_mode=False,
             batch_launcher_image="launcher:v1",
             batch_container_image="",
             batch_msa_sa_email="",
@@ -1157,8 +1362,8 @@ class TestKfpModelToolAndTerraformIsolation:
                 pipeline_loader=_fake_loader,
                 package_path=str(tmp_path / "p1.yaml"),
                 hardware_config={"msa_machine": "n4-standard-8"},
-                filestore_ip="10.1.0.2",
-                filestore_network="projects/123/global/networks/vpc1",
+                vpc_network="projects/123/global/networks/vpc1",
+                hyperdisk_disk_name="psp-ref-db-20261214-180000",
                 job_kwargs={
                     "display_name": "run-1",
                     "template_path": str(tmp_path / "p1.yaml"),
@@ -1170,14 +1375,17 @@ class TestKfpModelToolAndTerraformIsolation:
             assert lock_held_during_prep == [False]
             assert observed_env_url == ["projects/my-proj/global/instanceTemplates/tmpl-live"]
             assert mock_prep.call_count == 1
+            assert (
+                mock_prep.call_args.kwargs["attached_disk_source"] == "psp-ref-db-20261214-180000"
+            )
 
             # use_msa=False skips template prep completely
             tool._compile_and_submit_kfp_pipeline(
                 pipeline_loader=_fake_loader,
                 package_path=str(tmp_path / "p2.yaml"),
                 hardware_config={"msa_machine": "n4-standard-8", "use_msa": False},
-                filestore_ip="10.1.0.2",
-                filestore_network="projects/123/global/networks/vpc1",
+                vpc_network="projects/123/global/networks/vpc1",
+                hyperdisk_disk_name="psp-ref-db-20261214-180000",
                 job_kwargs={
                     "display_name": "run-fast",
                     "template_path": str(tmp_path / "p2.yaml"),
@@ -1188,10 +1396,32 @@ class TestKfpModelToolAndTerraformIsolation:
             )
             assert mock_prep.call_count == 1
 
-    def test_terraform_isolates_batch_msa_sa_from_batch_compute_sa(self):
+            # Incompatible legacy machine family MUST fail fast even when BATCH_INSTANCE_TEMPLATE_URL is set
+            monkeypatch.setenv(
+                "BATCH_INSTANCE_TEMPLATE_URL",
+                "projects/my-proj/global/instanceTemplates/pre-supplied",
+            )
+            with pytest.raises(ValueError, match=r"Hyperdisk ML"):
+                tool._compile_and_submit_kfp_pipeline(
+                    pipeline_loader=_fake_loader,
+                    package_path=str(tmp_path / "p3.yaml"),
+                    hardware_config={"msa_machine": "n2d-standard-16"},
+                    vpc_network="projects/123/global/networks/vpc1",
+                    hyperdisk_disk_name="psp-ref-db-20261214-180000",
+                    job_kwargs={
+                        "display_name": "run-bad-machine",
+                        "template_path": str(tmp_path / "p3.yaml"),
+                        "job_id": "run-bad-machine",
+                        "pipeline_root": "gs://my-bkt/root",
+                    },
+                    service_account="pipelines-sa@my-proj.iam.gserviceaccount.com",
+                )
+
+    def test_terraform_isolates_batch_msa_sa_and_removes_filestore_psa(self):
         tf_dir = Path(__file__).resolve().parents[3] / "terraform"
         batch_tf = (tf_dir / "batch.tf").read_text(encoding="utf-8")
         main_tf = (tf_dir / "main.tf").read_text(encoding="utf-8")
+        agent_tf = (tf_dir / "agent.tf").read_text(encoding="utf-8")
         assert 'resource "google_service_account" "batch_msa"' in batch_tf
         assert 'account_id   = "batch-msa-sa"' in batch_tf
         assert "objects/batch_msa_jobs/" in batch_tf
@@ -1203,6 +1433,12 @@ class TestKfpModelToolAndTerraformIsolation:
         assert "roles/storage.objectCreator" in batch_tf
         # Ephemeral batch_msa_jobs/ scratch prefix has an explicit Delete lifecycle rule
         assert 'matches_prefix = ["batch_msa_jobs/"]' in main_tf
+        # Phase 2 Zero-Filestore / Zero-PSA Terraform invariants
+        assert "google_filestore_instance" not in main_tf
+        assert "google_service_networking_connection" not in main_tf
+        assert "file.googleapis.com" not in main_tf
+        assert "servicenetworking.googleapis.com" not in main_tf
+        assert "roles/file.viewer" not in agent_tf
         # Ensure batch_msa is NOT granted access to databases_bucket
         uncommented = "\n".join(
             line for line in batch_tf.splitlines() if not line.lstrip().startswith("#")
@@ -1284,9 +1520,8 @@ class TestBatchObservabilityAndProgress:
                 mode="msa",
                 request_gcs_uri="gs://my-bkt/runs/p1/req.json",
                 machine_type="n4-standard-8",
-                filestore_ip="10.1.0.2",
-                nfs_share="/datasets",
-                nfs_mount="/mnt/nfs/foldrun",
+                hyperdisk_device_name="ref-db",
+                hyperdisk_mount_path="/mnt/disks/ref-db",
                 instance_template_url="projects/my-proj/global/instanceTemplates/tmpl-1",
                 initial_interval=0.01,
                 max_interval=0.01,
@@ -1537,13 +1772,11 @@ class TestBatchObservabilityAndProgress:
                 worker_image="us-central1-docker.pkg.dev/p/r/of3:latest",
                 machine_type="n4-standard-8",
                 instance_template_url="projects/my-proj/global/instanceTemplates/tmpl-1",
-                filestore_ip="10.1.0.2",
-                nfs_share="/datasets",
-                nfs_mount="/mnt/nfs/foldrun",
-                nfs_mount_options="vers=3,ro",
-                nfs_read_ahead_kb=15360,
                 updated_query_json=out_q,
                 template_bundle=out_tpl,
+                hyperdisk_device_name="ref-db",
+                hyperdisk_mount_path="/mnt/disks/ref-db",
+                hyperdisk_read_ahead_kb=4096,
                 model_format="of3",
                 use_templates=False,
             )
@@ -1609,16 +1842,14 @@ class TestBatchObservabilityAndProgress:
                 worker_image="us-central1-docker.pkg.dev/p/r/af2:latest",
                 machine_type="n4-standard-8",
                 instance_template_url="projects/my-proj/global/instanceTemplates/tmpl-1",
-                filestore_ip="10.1.0.2",
-                nfs_share="/datasets",
-                nfs_mount="/mnt/nfs/foldrun",
-                nfs_mount_options="vers=3,ro",
-                nfs_read_ahead_kb=15360,
                 use_small_bfd=True,
                 max_template_date="2026-12-01",
                 msa_method="jackhmmer",
                 msas=msas_out,
                 features=feat_out,
+                hyperdisk_device_name="ref-db",
+                hyperdisk_mount_path="/mnt/disks/ref-db",
+                hyperdisk_read_ahead_kb=4096,
             )
 
         assert feat_out.metadata["batch_job_id"] == captured_af2_kwargs["job_id"]
@@ -1665,7 +1896,7 @@ class TestBatchObservabilityAndProgress:
                 create_configure_run_component(bad_img, allow_unpinned_fallback=allow_fb)
         assert _PINNED_FALLBACK_PYTHON_IMAGE == batch_launcher.PINNED_FALLBACK_PYTHON_IMAGE
 
-        # 2. submit_container_batch_job validates job_id, image_uri, cross-project template/SA, IP, and nfs_share
+        # 2. submit_container_batch_job validates job_id, image_uri, cross-project template/SA, device_name, and mount_path
         valid_kwargs: dict[str, Any] = {
             "project_id": "my-proj",
             "region": "us-central1",
@@ -1675,9 +1906,8 @@ class TestBatchObservabilityAndProgress:
             "mode": "msa",
             "request_gcs_uri": "gs://my-bkt/batch_msa_jobs/psp-msa-of3-abc123/batch_request.json",
             "machine_type": "n4-standard-8",
-            "filestore_ip": "10.1.0.2",
-            "nfs_share": "/datasets",
-            "nfs_mount": "/mnt/nfs/foldrun",
+            "hyperdisk_device_name": "ref-db",
+            "hyperdisk_mount_path": "/mnt/disks/ref-db",
             "instance_template_url": "projects/my-proj/global/instanceTemplates/t1",
             "service_account_email": "batch-msa-sa@my-proj.iam.gserviceaccount.com",
             "client": FakeBatchClient(),
@@ -1695,8 +1925,8 @@ class TestBatchObservabilityAndProgress:
                 "batch-msa-sa@other-proj.iam.gserviceaccount.com",
                 "Invalid or cross-project service_account_email",
             ),
-            ("filestore_ip", "not-an-ip", "Invalid filestore_ip"),
-            ("nfs_share", "/datasets/../etc", "Invalid nfs_share"),
+            ("hyperdisk_device_name", "BAD;DEV", r"(?i)device|invalid"),
+            ("hyperdisk_mount_path", "/mnt/disks/../etc", r"(?i)mount|path|invalid"),
         ):
             bad_kw = dict(valid_kwargs)
             bad_kw[field] = bad_val
@@ -1708,7 +1938,7 @@ class TestBatchObservabilityAndProgress:
         with pytest.raises(ValueError, match="Unauthorized bucket mismatch"):
             msa_op.python_func(
                 query_json=make_artifact("", "gs://foreign-bkt/runs/1/query.json"),
-                ref_databases=make_artifact("", "/mnt/nfs/foldrun", {}),
+                ref_databases=make_artifact("", "/mnt/disks/ref-db", {}),
                 project="my-proj",
                 region="us-central1",
                 zone="us-central1-a",
@@ -1716,13 +1946,11 @@ class TestBatchObservabilityAndProgress:
                 worker_image="us-central1-docker.pkg.dev/my-proj/foldrun-repo/of3:v1",
                 machine_type="n4-standard-8",
                 instance_template_url="projects/my-proj/global/instanceTemplates/t1",
-                filestore_ip="10.1.0.2",
-                nfs_share="/datasets",
-                nfs_mount="/mnt/nfs/foldrun",
-                nfs_mount_options="",
-                nfs_read_ahead_kb=15360,
                 updated_query_json=make_artifact(str(tmp_path / "q"), "gs://my-bkt/runs/1/q"),
                 template_bundle=make_artifact(str(tmp_path / "t"), "gs://my-bkt/runs/1/t"),
+                hyperdisk_device_name="ref-db",
+                hyperdisk_mount_path="/mnt/disks/ref-db",
+                hyperdisk_read_ahead_kb=4096,
                 model_format="of3",
             )
 
@@ -1732,7 +1960,7 @@ class TestBatchObservabilityAndProgress:
         with pytest.raises(ValueError, match="Unauthorized bucket mismatch"):
             af2_op.python_func(
                 sequence=make_artifact(str(fasta), "gs://foreign-bkt/runs/1/seq.fasta"),
-                ref_databases=make_artifact("", "/mnt/nfs/foldrun", {}),
+                ref_databases=make_artifact("", "/mnt/disks/ref-db", {}),
                 project="my-proj",
                 region="us-central1",
                 zone="us-central1-a",
@@ -1740,16 +1968,14 @@ class TestBatchObservabilityAndProgress:
                 worker_image="us-central1-docker.pkg.dev/my-proj/foldrun-repo/af2:v1",
                 machine_type="n4-standard-8",
                 instance_template_url="projects/my-proj/global/instanceTemplates/t1",
-                filestore_ip="10.1.0.2",
-                nfs_share="/datasets",
-                nfs_mount="/mnt/nfs/foldrun",
-                nfs_mount_options="",
-                nfs_read_ahead_kb=15360,
                 use_small_bfd=True,
                 max_template_date="2025-01-01",
                 msa_method="jackhmmer",
                 msas=make_artifact("", "gs://my-bkt/runs/1/msas"),
                 features=make_artifact("", "gs://my-bkt/runs/1/features"),
+                hyperdisk_device_name="ref-db",
+                hyperdisk_mount_path="/mnt/disks/ref-db",
+                hyperdisk_read_ahead_kb=4096,
                 model_preset="monomer",
             )
 
@@ -1787,7 +2013,7 @@ class TestBatchObservabilityAndProgress:
         ):
             af2_op.python_func(
                 sequence=make_artifact(str(fasta), "gs://my-bkt/runs/9/seq.fasta"),
-                ref_databases=make_artifact("", "/mnt/nfs/foldrun", {}),
+                ref_databases=make_artifact("", "/mnt/disks/ref-db", {}),
                 project="my-proj",
                 region="us-central1",
                 zone="us-central1-a",
@@ -1795,16 +2021,14 @@ class TestBatchObservabilityAndProgress:
                 worker_image="us-central1-docker.pkg.dev/my-proj/foldrun-repo/af2:v1",
                 machine_type="n4-standard-8",
                 instance_template_url="projects/my-proj/global/instanceTemplates/t1",
-                filestore_ip="10.1.0.2",
-                nfs_share="/datasets",
-                nfs_mount="/mnt/nfs/foldrun",
-                nfs_mount_options="",
-                nfs_read_ahead_kb=15360,
                 use_small_bfd=True,
                 max_template_date="2025-01-01",
                 msa_method="jackhmmer",
                 msas=make_artifact("", "gs://my-bkt/runs/9/msas"),
                 features=make_artifact("", "gs://my-bkt/runs/9/features"),
+                hyperdisk_device_name="ref-db",
+                hyperdisk_mount_path="/mnt/disks/ref-db",
+                hyperdisk_read_ahead_kb=4096,
                 model_preset="monomer",
             )
 
@@ -1934,7 +2158,7 @@ class TestBatchObservabilityAndProgress:
             ):
                 msa_op.python_func(
                     query_json=make_artifact("", "gs://my-bkt/runs/s/query"),
-                    ref_databases=make_artifact("", "/mnt/nfs/foldrun", {}),
+                    ref_databases=make_artifact("", "/mnt/disks/ref-db", {}),
                     project="my-proj",
                     region="us-central1",
                     zone="us-central1-a",
@@ -1942,17 +2166,87 @@ class TestBatchObservabilityAndProgress:
                     worker_image="us-central1-docker.pkg.dev/my-proj/foldrun-repo/of3:v1",
                     machine_type="n4-standard-8",
                     instance_template_url="projects/my-proj/global/instanceTemplates/t1",
-                    filestore_ip="10.1.0.2",
-                    nfs_share="/datasets",
-                    nfs_mount="/mnt/nfs/foldrun",
-                    nfs_mount_options="",
-                    nfs_read_ahead_kb=15360,
                     updated_query_json=make_artifact(
                         str(tmp_path / f"s_{fmt}_q"), f"gs://my-bkt/runs/s/{fmt}_q"
                     ),
                     template_bundle=make_artifact(
                         str(tmp_path / f"s_{fmt}_t"), f"gs://my-bkt/runs/s/{fmt}_t"
                     ),
+                    hyperdisk_device_name="ref-db",
+                    hyperdisk_mount_path="/mnt/disks/ref-db",
+                    hyperdisk_read_ahead_kb=4096,
                     model_format=fmt,
                     use_templates=False,
                 )
+
+
+class TestSharedLauncherAndPipelineEnvHelpers:
+    """Direct unit tests for shared batch_runner and pipeline_utils helpers."""
+
+    def test_format_batch_job_failure_and_metadata(self):
+        job = make_batch_job_state("FAILED", uid="uid-helper-7", events=["Exit code 137"])
+        meta = batch_launcher.build_batch_job_metadata("my-proj", "us-central1", "job-abc", job)
+        assert meta["batch_job_id"] == "job-abc"
+        assert meta["batch_job_uid"] == "uid-helper-7"
+        assert "jobs/job-abc" in meta["batch_console_url"]
+        assert "uid-helper-7" in meta["batch_logs_url"]
+
+        msg = batch_launcher.format_batch_job_failure(
+            job,
+            job_name="projects/my-proj/locations/us-central1/jobs/job-abc",
+            state_name="FAILED",
+            project_id="my-proj",
+            max_log_lines=20,
+            tail_fn=lambda p, u, max_lines=50: f"tail({p},{u},{max_lines})",
+        )
+        assert "Exit code 137" in msg
+        assert "tail(my-proj,uid-helper-7,20)" in msg
+        assert "Batch Logs Explorer:" in msg
+
+    def test_promote_staged_prefix_blobs_and_bounded_uri(self):
+        from batch_runner.gcs_cache import (
+            download_bounded_uri,
+            promote_staged_prefix_blobs,
+            upload_text_blob,
+        )
+
+        gcs = InMemoryGCSClient()
+        upload_text_blob("gs://bkt/stage/a.sto", "hello", client=gcs)
+        assert (
+            download_bounded_uri("gs://bkt/stage/a.sto", max_bytes=16, label="test", client=gcs)
+            == b"hello"
+        )
+        with pytest.raises(ValueError, match="exceeds safety limit"):
+            download_bounded_uri("gs://bkt/stage/a.sto", max_bytes=2, label="test", client=gcs)
+
+        bkt = gcs.bucket("bkt")
+        promoted = promote_staged_prefix_blobs(
+            bkt,
+            bkt,
+            "stage",
+            "final/msas",
+            max_blobs=4,
+            max_total_bytes=1024,
+            label="core MSA",
+            src_bucket_name="bkt",
+            dst_bucket_name="bkt",
+        )
+        assert promoted == {"gs://bkt/stage/a.sto": "gs://bkt/final/msas/a.sto"}
+        assert gcs.get_text("gs://bkt/final/msas/a.sto") == "hello"
+        assert bkt.get_blob("stage/a.sto") is None
+
+    def test_load_shared_pipeline_env_reflects_live_os_environ(self, monkeypatch):
+        from foldrun_app.core.pipeline_utils import load_shared_pipeline_env
+
+        monkeypatch.setenv("HYPERDISK_ML_DISK_NAME", "psp-ref-db-20261216-010203")
+        monkeypatch.setenv("HYPERDISK_DEVICE_NAME", "")
+        monkeypatch.setenv("HYPERDISK_MOUNT_POINT", "/mnt/custom/ref")
+        monkeypatch.setenv("HYPERDISK_READ_AHEAD_KB", "8192")
+        monkeypatch.setenv("GCS_BUCKET_NAME", "pipe-bkt")
+        monkeypatch.delenv("GCS_DATABASES_BUCKET", raising=False)
+        env = load_shared_pipeline_env()
+        assert env.hyperdisk_ml_disk_name == "psp-ref-db-20261216-010203"
+        assert env.hyperdisk_device_name == ""
+        assert env.hyperdisk_mount_point == "/mnt/custom/ref"
+        assert env.hyperdisk_read_ahead_kb == 8192
+        assert env.gcs_databases_bucket == "pipe-bkt"

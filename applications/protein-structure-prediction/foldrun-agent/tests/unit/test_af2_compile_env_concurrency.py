@@ -40,13 +40,13 @@ class TestAF2CompileEnvIsolation:
         hw_jackhmmer = tool._get_hardware_config("L4", msa_method="jackhmmer")
 
         # Request 1: mmseqs2 sets MMSEQS2_* overrides in os.environ
-        tool._setup_compile_env(hw_mmseqs2, "10.0.0.1", "projects/123/global/networks/default")
+        tool._setup_compile_env(hw_mmseqs2, "psp-ref-db-20261214-000000")
         assert os.environ.get("MMSEQS2_DATA_PIPELINE_MACHINE_TYPE") == "g2-standard-12"
         assert os.environ.get("MMSEQS2_ACCELERATOR_TYPE") == "NVIDIA_L4"
         assert os.environ.get("MMSEQS2_ACCELERATOR_COUNT") == "1"
 
         # Request 2: jackhmmer immediately follows WITHOUT manual os.environ cleanup
-        tool._setup_compile_env(hw_jackhmmer, "10.0.0.1", "projects/123/global/networks/default")
+        tool._setup_compile_env(hw_jackhmmer, "psp-ref-db-20261214-000000")
         assert "MMSEQS2_DATA_PIPELINE_MACHINE_TYPE" not in os.environ
         assert "MMSEQS2_ACCELERATOR_TYPE" not in os.environ
         assert "MMSEQS2_ACCELERATOR_COUNT" not in os.environ
@@ -59,7 +59,7 @@ class TestAF2CompileEnvIsolation:
 
         def worker(use_mmseqs2: bool) -> dict[str, str | None]:
             hw = hw_mmseqs2 if use_mmseqs2 else hw_jackhmmer
-            with tool._setup_compile_env(hw, "10.0.0.1", "projects/123/global/networks/default"):
+            with tool._setup_compile_env(hw, "psp-ref-db-20261214-000000"):
                 time.sleep(0.02)
                 return {
                     "predict_accel": os.environ.get("PREDICT_ACCELERATOR_TYPE"),
@@ -90,11 +90,7 @@ class TestAF2CompileEnvIsolation:
         hw_mmseqs2 = tool._get_hardware_config("L4", msa_method="mmseqs2")
         hw_jackhmmer = tool._get_hardware_config("L4", msa_method="jackhmmer")
 
-        with tool._setup_compile_env(
-            hw_mmseqs2, "10.0.0.1", "projects/123/global/networks/default"
-        ):
+        with tool._setup_compile_env(hw_mmseqs2, "psp-ref-db-20261214-000000"):
             assert os.environ.get("MMSEQS2_ACCELERATOR_TYPE") == "NVIDIA_L4"
-            with tool._setup_compile_env(
-                hw_jackhmmer, "10.0.0.1", "projects/123/global/networks/default"
-            ):
+            with tool._setup_compile_env(hw_jackhmmer, "psp-ref-db-20261214-000000"):
                 assert "MMSEQS2_ACCELERATOR_TYPE" not in os.environ

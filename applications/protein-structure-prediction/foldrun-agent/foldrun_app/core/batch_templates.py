@@ -21,6 +21,12 @@ import uuid
 from typing import Any
 
 from foldrun_app.core.hardware import resolve_boot_disk_type
+from foldrun_app.core.hyperdisk import (
+    MAX_HYPERDISK_SIZE_GB,
+    MIN_HYPERDISK_SIZE_GB,
+    validate_hyperdisk_device_name,
+    validate_hyperdisk_disk_name,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -215,6 +221,230 @@ def _template_nic_matches(existing: Any, network: str, subnet: str) -> bool:
     return True
 
 
+_MOCK_BOOKKEEPING_ATTRS: frozenset[str] = frozenset(
+    {"method_calls", "call_args", "call_args_list", "mock_calls"}
+)
+_EMPTY_FIELD_VALUES: tuple[Any, ...] = (None, "", 0, False, [], {}, ())
+_STAGE_DISK_ALLOWED_INIT_FIELDS: frozenset[str] = frozenset({"disk_type", "disk_size_gb"})
+_KNOWN_INIT_PARAM_FIELDS: tuple[str, ...] = (
+    "architecture",
+    "description",
+    "disk_name",
+    "disk_size_gb",
+    "disk_type",
+    "enable_confidential_compute",
+    "guest_os_features",
+    "labels",
+    "licenses",
+    "on_update_action",
+    "provisioned_iops",
+    "provisioned_throughput",
+    "replica_zones",
+    "resource_manager_tags",
+    "resource_policies",
+    "source_image",
+    "source_image_encryption_key",
+    "source_snapshot",
+    "source_snapshot_encryption_key",
+    "storage_pool",
+)
+
+
+def resolve_default_batch_sa(
+    project_id: str,
+    *,
+    sa_prefix: str = "batch-compute-sa",
+    explicit_email: str | None = None,
+) -> str:
+    """Resolve an explicit Batch service account or derive ``<sa_prefix>@<canonical-project>.iam.gserviceaccount.com``."""
+    cleaned = (explicit_email or "").strip()
+    if cleaned:
+        return cleaned
+    sa_project_id = (
+        (_resolve_gcp_project_id(project_id) or project_id) if project_id.isdigit() else project_id
+    )
+    return f"{sa_prefix}@{sa_project_id}.iam.gserviceaccount.com"
+
+
+def _is_proto_plus_message(obj: Any) -> bool:
+    """Return True if ``obj`` is a real proto-plus message (not a unittest.mock fake)."""
+    if type(obj).__module__.startswith("unittest.mock"):
+        return False
+    pb = getattr(obj, "_pb", None)
+    return pb is not None and callable(getattr(pb, "ListFields", None))
+
+
+def _collect_nonempty_keys(mapping: dict[str, Any], *, skip_mock_attrs: bool = False) -> set[str]:
+    """Return public keys from ``mapping`` whose values are not empty defaults."""
+    return {
+        k
+        for k, v in mapping.items()
+        if not k.startswith("_")
+        and (not skip_mock_attrs or k not in _MOCK_BOOKKEEPING_ATTRS)
+        and v not in _EMPTY_FIELD_VALUES
+    }
+
+
+def _populated_initialize_params_fields(init_p: Any) -> set[str]:
+    """Return the set of populated field names on an ``AttachedDiskInitializeParams`` object."""
+    if init_p is None:
+        return set()
+    if _is_proto_plus_message(init_p):
+        return {fd.name for fd, _ in init_p._pb.ListFields()}
+    if type(init_p).__module__.startswith("unittest.mock"):
+        return _collect_nonempty_keys(vars(init_p), skip_mock_attrs=True) | _collect_nonempty_keys(
+            getattr(init_p, "_mock_children", None) or {}, skip_mock_attrs=True
+        )
+    try:
+        obj_vars = vars(init_p)
+    except TypeError:
+        obj_vars = {}
+    if obj_vars:
+        return _collect_nonempty_keys(obj_vars)
+    return {
+        k for k in _KNOWN_INIT_PARAM_FIELDS if getattr(init_p, k, None) not in _EMPTY_FIELD_VALUES
+    }
+
+
+def _has_populated_initialize_params(disk: Any) -> bool:
+    """Return True if a GCE AttachedDisk carries any populated ``initialize_params`` fields.
+
+    Real proto-plus ``AttachedDisk`` objects expose an empty ``AttachedDiskInitializeParams()``
+    message where ``bool(init_p)`` is ``False`` rather than ``None``. Checking ``bool(init_p)``
+    on proto-plus messages inspects all protobuf fields (catching tampered ``source_snapshot``,
+    ``disk_name``, ``provisioned_throughput``, ``labels``, ``resource_policies``, etc.), while
+    non-proto test fakes are checked across all populated attributes.
+    """
+    init_p = getattr(disk, "initialize_params", None)
+    if init_p is None:
+        return False
+    if _is_proto_plus_message(init_p):
+        return bool(init_p)
+    return bool(_populated_initialize_params_fields(init_p))
+
+
+def _norm_enum_name(val: Any) -> str:
+    """Normalize a GCE enum or string field to its bare uppercase name."""
+    return str(val or "").rsplit(".", 1)[-1].upper()
+
+
+def _matches_disk_type(raw_disk_type: Any, expected_disk_type: str) -> bool:
+    """Return True if ``raw_disk_type`` (bare or full URL) matches ``expected_disk_type``."""
+    return (
+        isinstance(raw_disk_type, str)
+        and bool(raw_disk_type.strip())
+        and raw_disk_type.strip().rsplit("/", 1)[-1].lower() == expected_disk_type.lower()
+    )
+
+
+def _matches_exact_int(val: Any, expected: int) -> bool:
+    """Return True if ``val`` is an exact ``int`` (not ``bool``) equal to ``expected``."""
+    return isinstance(val, int) and not isinstance(val, bool) and val == expected
+
+
+def _boot_disk_matches(
+    boot_disk: Any,
+    expected_boot_disk_type: str,
+    expected_disk_size_gb: int,
+    expected_source_image: str,
+) -> bool:
+    """Verify boot disk flags, disk type, size, and source image URI."""
+    if getattr(boot_disk, "source", None) not in (None, ""):
+        return False
+    if (
+        getattr(boot_disk, "boot", None) is not True
+        or getattr(boot_disk, "auto_delete", None) is not True
+    ):
+        return False
+    init_params = getattr(boot_disk, "initialize_params", None)
+    if init_params is None:
+        return False
+    if not _matches_disk_type(getattr(init_params, "disk_type", None), expected_boot_disk_type):
+        return False
+    if not _matches_exact_int(getattr(init_params, "disk_size_gb", None), expected_disk_size_gb):
+        return False
+    source_image = getattr(init_params, "source_image", None)
+    if not isinstance(source_image, str) or not source_image.strip():
+        return False
+    prefix = "https://www.googleapis.com/compute/v1/"
+    return source_image.strip().removeprefix(prefix) == expected_source_image.strip().removeprefix(
+        prefix
+    )
+
+
+def _local_ssd_disk_matches(extra_disk: Any) -> bool:
+    """Verify an ephemeral NVMe Local SSD scratch disk entry."""
+    if getattr(extra_disk, "source", None) not in (None, ""):
+        return False
+    if (
+        bool(getattr(extra_disk, "boot", False))
+        or getattr(extra_disk, "auto_delete", None) is not True
+    ):
+        return False
+    if (
+        _norm_enum_name(getattr(extra_disk, "type_", "")) != "SCRATCH"
+        or _norm_enum_name(getattr(extra_disk, "interface", "")) != "NVME"
+    ):
+        return False
+    extra_init = getattr(extra_disk, "initialize_params", None)
+    return _matches_disk_type(getattr(extra_init, "disk_type", None), "local-ssd")
+
+
+def _stage_disk_matches(
+    stage_disk: Any,
+    expected_boot_disk_type: str,
+    expected_scratch_disk_size_gb: int,
+) -> bool:
+    """Verify an ephemeral persistent ``db-stage`` download staging disk entry."""
+    if getattr(stage_disk, "source", None) not in (None, ""):
+        return False
+    if (
+        bool(getattr(stage_disk, "boot", False))
+        or getattr(stage_disk, "auto_delete", None) is not True
+    ):
+        return False
+    if (
+        _norm_enum_name(getattr(stage_disk, "type_", "")) != "PERSISTENT"
+        or _norm_enum_name(getattr(stage_disk, "mode", "")) != "READ_WRITE"
+        or getattr(stage_disk, "device_name", None) != "db-stage"
+    ):
+        return False
+    stage_init = getattr(stage_disk, "initialize_params", None)
+    if stage_init is None:
+        return False
+    return (
+        _matches_disk_type(getattr(stage_init, "disk_type", None), expected_boot_disk_type)
+        and _matches_exact_int(
+            getattr(stage_init, "disk_size_gb", None), expected_scratch_disk_size_gb
+        )
+        and _populated_initialize_params_fields(stage_init) <= _STAGE_DISK_ALLOWED_INIT_FIELDS
+    )
+
+
+def _attached_disk_matches(
+    ref_disk: Any,
+    expected_source: str,
+    expected_device_name: str,
+    expected_mode: str,
+) -> bool:
+    """Verify an attached persistent disk (e.g., Zonal Hyperdisk ML) with zero initialize_params."""
+    if (
+        bool(getattr(ref_disk, "boot", False))
+        or getattr(ref_disk, "auto_delete", None) is not False
+    ):
+        return False
+    if (
+        _norm_enum_name(getattr(ref_disk, "type_", "")) != "PERSISTENT"
+        or _norm_enum_name(getattr(ref_disk, "mode", "")) != expected_mode.upper()
+        or getattr(ref_disk, "device_name", None) != expected_device_name
+    ):
+        return False
+    actual_source = getattr(ref_disk, "source", None)
+    if not isinstance(actual_source, str) or actual_source.strip() != expected_source:
+        return False
+    return not _has_populated_initialize_params(ref_disk)
+
+
 def _template_boot_disk_matches(
     existing: Any,
     expected_boot_disk_type: str,
@@ -222,8 +452,12 @@ def _template_boot_disk_matches(
     expected_disk_size_gb: int = 50,
     expected_source_image: str = _DEFAULT_LEGACY_SOURCE_IMAGE,
     expected_ssd_count: int = 0,
+    expected_scratch_disk_size_gb: int = 0,
+    expected_attached_disk_source: str | None = None,
+    expected_attached_disk_device_name: str = "ref-db",
+    expected_attached_disk_mode: str = "READ_ONLY",
 ) -> bool:
-    """Return True if an existing InstanceTemplate's disks match boot disk + exact Local SSD count (fail-closed)."""
+    """Return True if an existing InstanceTemplate's disks match all expected categories (fail-closed)."""
     props = getattr(existing, "properties", None)
     if props is None:
         return False
@@ -232,62 +466,40 @@ def _template_boot_disk_matches(
         disk_list = list(disks) if disks is not None else []
     except TypeError:
         return False
-    if len(disk_list) != 1 + expected_ssd_count:
-        return False
-    for candidate_disk in disk_list:
-        if getattr(candidate_disk, "source", None) not in (None, ""):
-            return False
-    if getattr(disk_list[0], "boot", None) is not True:
-        return False
-    if getattr(disk_list[0], "auto_delete", None) is not True:
-        return False
-    init_params = getattr(disk_list[0], "initialize_params", None)
-    if init_params is None:
+
+    has_scratch = expected_scratch_disk_size_gb > 0
+    has_attached = bool(expected_attached_disk_source)
+    expected_count = 1 + expected_ssd_count + (1 if has_scratch else 0) + (1 if has_attached else 0)
+    if len(disk_list) != expected_count:
         return False
 
-    disk_type = getattr(init_params, "disk_type", None)
-    if (
-        not isinstance(disk_type, str)
-        or not disk_type.strip()
-        or disk_type.strip().rsplit("/", 1)[-1].lower() != expected_boot_disk_type.lower()
+    if not _boot_disk_matches(
+        disk_list[0], expected_boot_disk_type, expected_disk_size_gb, expected_source_image
     ):
         return False
 
-    disk_size = getattr(init_params, "disk_size_gb", None)
-    if (
-        not isinstance(disk_size, int)
-        or isinstance(disk_size, bool)
-        or disk_size != expected_disk_size_gb
-    ):
-        return False
+    idx = 1
+    for _ in range(expected_ssd_count):
+        if not _local_ssd_disk_matches(disk_list[idx]):
+            return False
+        idx += 1
 
-    source_image = getattr(init_params, "source_image", None)
-    if not isinstance(source_image, str) or not source_image.strip():
-        return False
-    norm_actual = source_image.strip().removeprefix("https://www.googleapis.com/compute/v1/")
-    norm_expected = expected_source_image.strip().removeprefix(
-        "https://www.googleapis.com/compute/v1/"
-    )
-    if norm_actual != norm_expected:
-        return False
-
-    for extra_disk in disk_list[1:]:
-        if bool(getattr(extra_disk, "boot", False)):
-            return False
-        if getattr(extra_disk, "auto_delete", None) is not True:
-            return False
-        d_type = str(getattr(extra_disk, "type_", "") or "").rsplit(".", 1)[-1].upper()
-        d_iface = str(getattr(extra_disk, "interface", "") or "").rsplit(".", 1)[-1].upper()
-        if d_type != "SCRATCH" or d_iface != "NVME":
-            return False
-        extra_init = getattr(extra_disk, "initialize_params", None)
-        extra_dt = getattr(extra_init, "disk_type", None)
-        if (
-            not isinstance(extra_dt, str)
-            or not extra_dt.strip()
-            or extra_dt.strip().rsplit("/", 1)[-1].lower() != "local-ssd"
+    if has_scratch:
+        if not _stage_disk_matches(
+            disk_list[idx], expected_boot_disk_type, expected_scratch_disk_size_gb
         ):
             return False
+        idx += 1
+
+    if has_attached and expected_attached_disk_source is not None:
+        if not _attached_disk_matches(
+            disk_list[idx],
+            expected_attached_disk_source,
+            expected_attached_disk_device_name,
+            expected_attached_disk_mode,
+        ):
+            return False
+
     return True
 
 
@@ -460,6 +672,10 @@ def _instance_template_matches(
     expected_disk_size_gb: int,
     expected_source_image: str,
     expected_ssd_count: int = 0,
+    expected_scratch_disk_size_gb: int = 0,
+    expected_attached_disk_source: str | None = None,
+    expected_attached_disk_device_name: str = "ref-db",
+    expected_attached_disk_mode: str = "READ_ONLY",
     accelerator_type: str | None = None,
     accelerator_count: int,
     enable_flex_start: bool,
@@ -476,6 +692,10 @@ def _instance_template_matches(
             expected_disk_size_gb=expected_disk_size_gb,
             expected_source_image=expected_source_image,
             expected_ssd_count=expected_ssd_count,
+            expected_scratch_disk_size_gb=expected_scratch_disk_size_gb,
+            expected_attached_disk_source=expected_attached_disk_source,
+            expected_attached_disk_device_name=expected_attached_disk_device_name,
+            expected_attached_disk_mode=expected_attached_disk_mode,
         )
         and _template_machine_and_accelerator_matches(
             existing,
@@ -507,6 +727,10 @@ def get_or_create_instance_template(
     enable_flex_start: bool = False,
     max_run_duration_seconds: int = 14400,
     service_account_email: str | None = None,
+    attached_disk_source: str | None = None,
+    attached_disk_device_name: str = "ref-db",
+    attached_disk_mode: str = "READ_ONLY",
+    scratch_disk_size_gb: int = 0,
 ) -> str:
     """Create/reuse a Shielded VM instance template. Returns self_link."""
     from google.api_core import exceptions as gexc
@@ -524,15 +748,40 @@ def get_or_create_instance_template(
         raise ValueError(f"Invalid GCE source_image URI: {source_image!r}")
     source_image = source_image.strip()
 
+    if (
+        isinstance(scratch_disk_size_gb, bool)
+        or not isinstance(scratch_disk_size_gb, int)
+        or (
+            scratch_disk_size_gb != 0
+            and not (MIN_HYPERDISK_SIZE_GB <= scratch_disk_size_gb <= MAX_HYPERDISK_SIZE_GB)
+        )
+    ):
+        raise ValueError(
+            f"scratch_disk_size_gb must be 0 or an integer between "
+            f"{MIN_HYPERDISK_SIZE_GB} and {MAX_HYPERDISK_SIZE_GB}, got {scratch_disk_size_gb!r}"
+        )
+
+    if attached_disk_mode not in ("READ_ONLY", "READ_WRITE"):
+        raise ValueError(
+            f"Invalid attached_disk_mode {attached_disk_mode!r}; expected 'READ_ONLY' or 'READ_WRITE'."
+        )
+
+    norm_attached_source: str | None = None
+    if attached_disk_source is not None and attached_disk_source != "":
+        norm_attached_source = validate_hyperdisk_disk_name(attached_disk_source)
+        validate_hyperdisk_device_name(attached_disk_device_name)
+        if scratch_disk_size_gb > 0 and attached_disk_device_name == "db-stage":
+            raise ValueError(
+                "attached_disk_device_name cannot be 'db-stage' when scratch_disk_size_gb > 0 "
+                "(would collide with the ephemeral download staging disk device_name)."
+            )
+
     boot_disk_type = resolve_boot_disk_type(machine_type, legacy_default="pd-balanced")
     uses_hyperdisk = boot_disk_type == "hyperdisk-balanced"
     effective_ssd_count = (
         0 if (_is_lssd_machine_type(machine_type) or uses_hyperdisk) else local_ssd_count
     )
-    sa_project_id = (
-        (_resolve_gcp_project_id(project_id) or project_id) if project_id.isdigit() else project_id
-    )
-    default_sa = f"batch-compute-sa@{sa_project_id}.iam.gserviceaccount.com"
+    default_sa = resolve_default_batch_sa(project_id)
     resolved_sa = (service_account_email or "").strip() or default_sa
 
     hash_parts = f"{network}:{subnet}:{boot_disk_type}"
@@ -546,6 +795,12 @@ def get_or_create_instance_template(
         )
     if resolved_sa != default_sa:
         hash_parts += f":{resolved_sa}"
+    if norm_attached_source:
+        hash_parts += (
+            f":disk={norm_attached_source}:{attached_disk_device_name}:{attached_disk_mode}"
+        )
+    if scratch_disk_size_gb > 0:
+        hash_parts += f":scratch={scratch_disk_size_gb}"
 
     net_hash = hashlib.sha256(hash_parts.encode()).hexdigest()[:8]
     name_prefix = f"foldrun-batch-{machine_type.replace('_', '-')}"
@@ -565,6 +820,10 @@ def get_or_create_instance_template(
         "expected_disk_size_gb": boot_disk_size_gb,
         "expected_source_image": source_image,
         "expected_ssd_count": effective_ssd_count,
+        "expected_scratch_disk_size_gb": scratch_disk_size_gb,
+        "expected_attached_disk_source": norm_attached_source,
+        "expected_attached_disk_device_name": attached_disk_device_name,
+        "expected_attached_disk_mode": attached_disk_mode,
         "accelerator_type": accelerator_type,
         "accelerator_count": accelerator_count,
         "enable_flex_start": enable_flex_start,
@@ -621,6 +880,29 @@ def get_or_create_instance_template(
         init_ssd.disk_type = "local-ssd"
         scratch_disk.initialize_params = init_ssd
         props.disks.append(scratch_disk)
+
+    if scratch_disk_size_gb > 0:
+        stage_disk = compute_v1.AttachedDisk()
+        stage_disk.boot = False
+        stage_disk.auto_delete = True
+        stage_disk.type_ = "PERSISTENT"
+        stage_disk.mode = "READ_WRITE"
+        stage_disk.device_name = "db-stage"
+        stage_init = compute_v1.AttachedDiskInitializeParams()
+        stage_init.disk_type = boot_disk_type
+        stage_init.disk_size_gb = scratch_disk_size_gb
+        stage_disk.initialize_params = stage_init
+        props.disks.append(stage_disk)
+
+    if norm_attached_source:
+        ref_disk = compute_v1.AttachedDisk()
+        ref_disk.boot = False
+        ref_disk.auto_delete = False
+        ref_disk.type_ = "PERSISTENT"
+        ref_disk.mode = attached_disk_mode
+        ref_disk.source = norm_attached_source
+        ref_disk.device_name = attached_disk_device_name
+        props.disks.append(ref_disk)
 
     nic = compute_v1.NetworkInterface()
     nic.network = network

@@ -21,9 +21,21 @@
 _SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$_SCRIPT_DIR"
 
-PROJECT_ID=${1:?'Usage: ./check-status.sh <PROJECT_ID> [REGION]'}
+PROJECT_ID=${1:?'Usage: ./check-status.sh <PROJECT_ID> [REGION] [ZONE]'}
 REGION=${2:-"us-central1"}
+ZONE_ARG=${3:-""}
 TERRAFORM_DIR="terraform"
+
+# Resolve zone: 3rd positional arg -> ZONE env var -> Terraform output -> <region>-a
+if [ -n "$ZONE_ARG" ]; then
+    ZONE="$ZONE_ARG"
+elif [ -z "${ZONE:-}" ] && [ -d "$TERRAFORM_DIR/.terraform" ]; then
+    TF_ZONE=$(cd "$TERRAFORM_DIR" && terraform output -raw zone 2>/dev/null || echo "")
+    if [ -n "$TF_ZONE" ] && [[ ! "$TF_ZONE" == *"No outputs"* ]]; then
+        ZONE="$TF_ZONE"
+    fi
+fi
+ZONE=${ZONE:-"${REGION}-a"}
 
 # Scope gcloud commands to PROJECT_ID without mutating the user's global gcloud config
 export CLOUDSDK_CORE_PROJECT="$PROJECT_ID"
@@ -34,6 +46,7 @@ echo "==========================================================================
 
 echo "Project: $PROJECT_ID"
 echo "Region:  $REGION"
+echo "Zone:    $ZONE"
 echo "--------------------------------------------------------------------------------"
 
 # 1. Check Terraform
@@ -149,6 +162,115 @@ if [ -n "$DB_BUCKET_NAME" ] && [[ ! "$DB_BUCKET_NAME" == *"No outputs"* ]]; then
     fi
 else
     echo "❌ [Data] Cannot check data status without a valid DB bucket"
+fi
+
+# 6. Check Zonal Hyperdisk ML Reference Database Volumes
+HYPERDISK_ERR=0
+HYPERDISK_JSON=$(gcloud compute disks list \
+    --project="$PROJECT_ID" \
+    --zones="$ZONE" \
+    --filter="labels.psp-role=ref-db" \
+    --format="json(name,status,type,sizeGb,provisionedThroughput,accessMode,labels,users,creationTimestamp)" \
+    2>/dev/null) || HYPERDISK_ERR=$?
+
+if [ "$HYPERDISK_ERR" -ne 0 ]; then
+    echo "⚠️  [Hyperdisk ML] Could not query Compute Engine disks in $ZONE"
+else
+    HYPERDISK_JSON="$HYPERDISK_JSON" PROJECT_ID="$PROJECT_ID" REGION="$REGION" ZONE="$ZONE" python3 -c '
+import json
+import os
+import sys
+
+project_id = os.environ["PROJECT_ID"]
+region = os.environ["REGION"]
+zone = os.environ["ZONE"]
+
+try:
+    disks = json.loads(os.environ.get("HYPERDISK_JSON") or "[]")
+except json.JSONDecodeError:
+    print(f"⚠️  [Hyperdisk ML] Could not parse disk list response in {zone}")
+    sys.exit(0)
+
+if not isinstance(disks, list):
+    disks = []
+
+disks.sort(
+    key=lambda d: (d.get("creationTimestamp") or "", d.get("name") or ""),
+    reverse=True,
+)
+
+def _disk_type(raw):
+    return str(raw or "").rsplit("/", 1)[-1]
+
+active_ready = []
+active_unready = []
+hydrating = []
+cleanup_candidates = []
+
+for d in disks:
+    labels = d.get("labels") or {}
+    state = labels.get("psp-state", "unknown")
+    status = d.get("status", "UNKNOWN")
+    dtype = _disk_type(d.get("type", ""))
+    mode = d.get("accessMode", "UNKNOWN")
+    if state == "active":
+        if status == "READY" and dtype == "hyperdisk-ml" and mode == "READ_ONLY_MANY":
+            active_ready.append(d)
+        else:
+            active_unready.append(d)
+    elif state == "hydrating":
+        hydrating.append(d)
+    elif state in ("retired", "failed"):
+        cleanup_candidates.append(d)
+
+if active_ready:
+    primary = active_ready[0]
+    name = primary.get("name", "unknown")
+    size_gb = primary.get("sizeGb", "?")
+    tp = primary.get("provisionedThroughput", "?")
+    mode = primary.get("accessMode", "UNKNOWN")
+    status = primary.get("status", "UNKNOWN")
+    print(
+        f"✅ [Hyperdisk ML] Active {mode} disk '\''{name}'\'' in {zone} "
+        f"({size_gb} GiB, {tp} MiB/s, status={status})"
+    )
+    if len(active_ready) > 1:
+        extra = ", ".join(d.get("name", "?") for d in active_ready[1:])
+        print(f"   ⚠️  Additional active-labeled disk(s): {extra}")
+elif active_unready:
+    d = active_unready[0]
+    dname = d.get("name", "?")
+    dstatus = d.get("status")
+    dtype = _disk_type(d.get("type"))
+    dmode = d.get("accessMode")
+    print(
+        f"⚠️  [Hyperdisk ML] Active-labeled disk '\''{dname}'\'' in {zone} "
+        f"is not ready/sealed (status={dstatus}, type={dtype}, accessMode={dmode})"
+    )
+else:
+    print(
+        f"❌ [Hyperdisk ML] No active READ_ONLY_MANY reference disk in {zone} "
+        f"(run: ./deploy-all.sh {project_id} {region} --steps hydrate)"
+    )
+
+if hydrating:
+    names = ", ".join(d.get("name", "?") for d in hydrating)
+    print(f"   ⏳ Hydration in progress: {names}")
+
+if cleanup_candidates:
+    details = []
+    for d in cleanup_candidates:
+        state = (d.get("labels") or {}).get("psp-state", "unknown")
+        users = d.get("users") or []
+        attach_str = f"in-use by {len(users)} VM(s)" if users else "unattached"
+        dname = d.get("name", "?")
+        details.append(f"{dname} ({state}, {attach_str})")
+    print(
+        f"   ⚠️  Found {len(cleanup_candidates)} retired/failed disk(s) in {zone}: "
+        + ", ".join(details)
+    )
+    print("      Prune with: cd foldrun-agent && uv run python scripts/setup_data.py --prune-old-disks")
+'
 fi
 
 echo "================================================================================"

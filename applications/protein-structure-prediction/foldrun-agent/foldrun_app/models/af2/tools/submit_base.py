@@ -77,8 +77,8 @@ class AF2SubmitBaseTool(AF2Tool):
                     ),
                 }
             logger.info(
-                "MMseqs2 requested — requires pre-built MMseqs2 indexes on NFS. "
-                "If indexes are missing, run './deploy-all.sh <PROJECT_ID> <REGION> --steps convert' first."
+                "MMseqs2 requested — requires pre-built MMseqs2 indexes hydrated onto Hyperdisk ML. "
+                "If indexes are missing, run './deploy-all.sh <PROJECT_ID> <REGION> --steps convert,hydrate' first."
             )
 
         is_gcs = isinstance(sequence, str) and sequence.startswith("gs://")
@@ -133,7 +133,7 @@ class AF2SubmitBaseTool(AF2Tool):
             gcs_sequence_path = f"gs://{self.config.bucket_name}/fasta/{job_name}.fasta"
             self._upload_to_gcs(fasta_path, gcs_sequence_path)
 
-            filestore_ip, filestore_network = self._ensure_filestore_config()
+            vpc_network, hyperdisk_disk_name = self._ensure_storage_config()
 
             hardware_config = self._get_hardware_config(
                 gpu_type,
@@ -192,8 +192,8 @@ class AF2SubmitBaseTool(AF2Tool):
                 ),
                 package_path=pipeline_path,
                 hardware_config=hardware_config,
-                filestore_ip=filestore_ip,
-                filestore_network=filestore_network,
+                vpc_network=vpc_network,
+                hyperdisk_disk_name=hyperdisk_disk_name,
                 job_kwargs=job_kwargs,
                 service_account=self.config.pipelines_sa_email,
                 extra_temp_paths=extra_temp_paths,

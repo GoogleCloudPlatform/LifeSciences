@@ -47,9 +47,9 @@ class BOLTZ2Config(CoreConfig):
 
     @property
     def cache_path(self) -> str:
-        """NFS-relative path to Boltz-2 cache directory.
+        """Relative path in the databases bucket to Boltz-2 cache directory.
 
-        Must contain boltz2_conf.ckpt and mols/ subdirectory (Boltz-2's CCD).
+        Must contain boltz2_conf.ckpt and mols.tar (or mols/ subdirectory, Boltz-2's CCD).
         Passed as --cache to `boltz predict`.
         """
         return os.getenv("BOLTZ2_CACHE_PATH", "boltz2/cache")

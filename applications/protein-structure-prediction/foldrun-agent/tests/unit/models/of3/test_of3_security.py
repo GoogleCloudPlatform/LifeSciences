@@ -28,13 +28,12 @@ def mock_env():
         "GCP_PROJECT_ID": "test-project",
         "GCP_REGION": "us-central1",
         "GCS_BUCKET_NAME": "test-bucket",
-        "FILESTORE_ID": "test-nfs",
-        "FILESTORE_IP": "10.1.0.2",
-        "FILESTORE_NETWORK": "projects/123/global/networks/test-net",
+        "VPC_NETWORK": "projects/123/global/networks/test-net",
         "OPENFOLD3_COMPONENTS_IMAGE": "of3-image:stable",
-        "NFS_SERVER": "10.1.0.2",
-        "NFS_PATH": "/datasets",
-        "NFS_MOUNT_POINT": "/mnt/nfs/foldrun",
+        "HYPERDISK_ML_DISK_NAME": "psp-ref-db-20261214-000000",
+        "HYPERDISK_DEVICE_NAME": "ref-db",
+        "HYPERDISK_MOUNT_POINT": "/mnt/disks/ref-db",
+        "HYPERDISK_READ_AHEAD_KB": "4096",
     }
     with patch.dict(os.environ, env, clear=False):
         yield
@@ -53,6 +52,12 @@ def _make_tool():
     with patch("foldrun_app.core.base_tool._ensure_clients"):
         tool = OF3SubmitPredictionTool(tool_config={"name": "of3_submit_prediction"})
     tool.storage_client = mock_storage
+    tool._ensure_storage_config = MagicMock(
+        return_value=(
+            "projects/123/global/networks/test-net",
+            "psp-ref-db-20261214-000000",
+        )
+    )
     tool._prepare_batch_msa_template = MagicMock(
         return_value="projects/test-project/global/instanceTemplates/tmpl-1"
     )

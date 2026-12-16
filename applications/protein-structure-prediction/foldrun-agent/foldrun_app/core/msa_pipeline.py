@@ -36,8 +36,8 @@ def create_batch_msa_launcher_component(
     """Build a peering-free KFP launcher component for Cloud Batch MSA jobs.
 
     Runs on Gemini Platform Pipelines default compute (NEVER wrapped in
-    ``create_custom_training_job_from_component``; zero ``network`` and zero
-    ``nfs_mounts``). Delegates Cloud Batch submission, tuned-NFS setup,
+    ``create_custom_training_job_from_component``; zero ``network`` peering).
+    Delegates Cloud Batch submission, Hyperdisk ML mount tuning,
     deadlock-free ``SIGTERM`` + parent ``PipelineJob`` cancellation forwarding,
     and log tailing to ``batch_runner.batch_launcher``.
 
@@ -69,13 +69,11 @@ def create_batch_msa_launcher_component(
         worker_image: str,
         machine_type: str,
         instance_template_url: str,
-        filestore_ip: str,
-        nfs_share: str,
-        nfs_mount: str,
-        nfs_mount_options: str,
-        nfs_read_ahead_kb: int,
         updated_query_json: Output[Artifact],
         template_bundle: Output[Artifact],
+        hyperdisk_device_name: str = "ref-db",
+        hyperdisk_mount_path: str = "/mnt/disks/ref-db",
+        hyperdisk_read_ahead_kb: int = 4096,
         model_format: str = "of3",
         use_templates: bool = True,
         batch_msa_sa_email: str = "",
@@ -102,15 +100,20 @@ def create_batch_msa_launcher_component(
             validate_of3_query_schema,
         )
         from batch_runner.batch_launcher import (
-            build_batch_console_url,
-            build_batch_logs_explorer_url,
-            build_nfs_tune_script,
-            ensure_readonly_nfs_mount_options,
+            build_batch_job_metadata,
+            build_hyperdisk_tune_script,
             extract_pipeline_job_id,
             run_container_batch_job,
             validate_gcp_identifiers,
         )
-        from batch_runner.gcs_cache import _validate_bucket_name, parse_gcs_uri
+        from batch_runner.gcs_cache import (
+            _validate_bucket_name,
+            download_bounded_uri,
+            parse_gcs_uri,
+            promote_staged_prefix_blobs,
+            safe_delete_blob,
+            upload_text_blob,
+        )
 
         logging.basicConfig(level=logging.INFO)
         t0 = time.time()
@@ -134,9 +137,7 @@ def create_batch_msa_launcher_component(
             "worker_image": worker_image,
             "machine_type": machine_type,
             "instance_template_url": instance_template_url,
-            "filestore_ip": filestore_ip,
-            "nfs_share": nfs_share,
-            "nfs_mount": nfs_mount,
+            "hyperdisk_mount_path": hyperdisk_mount_path,
         }
         missing_params = [
             k for k, v in required_strings.items() if not isinstance(v, str) or not v.strip()
@@ -147,10 +148,15 @@ def create_batch_msa_launcher_component(
                 + ", ".join(sorted(missing_params))
             )
 
-        # Fail fast on GCP IDs, NFS mount path, options, read-ahead, and GCS bucket confinement.
+        # Fail fast on GCP IDs, Hyperdisk mount path, device name, read-ahead, and GCS bucket confinement.
+        diskless_core_mode = not bool((hyperdisk_device_name or "").strip())
         validate_gcp_identifiers(project, region, zone)
-        ensure_readonly_nfs_mount_options(nfs_mount_options)
-        build_nfs_tune_script(nfs_mount, nfs_read_ahead_kb)
+        build_hyperdisk_tune_script(
+            hyperdisk_mount_path,
+            device_name=hyperdisk_device_name,
+            read_ahead_kb=hyperdisk_read_ahead_kb,
+            diskless_core_mode=diskless_core_mode,
+        )
         query_bucket_name, _ = parse_gcs_uri(query_json.uri)
         dst_bucket_name, _ = parse_gcs_uri(updated_query_json.uri)
         tpl_bucket_name, _ = parse_gcs_uri(template_bundle.uri)
@@ -187,41 +193,6 @@ def create_batch_msa_launcher_component(
 
         storage_client = storage.Client(project=project)
 
-        def _upload_text(gcs_uri: str, text: str) -> None:
-            bkt_name, blob_name = parse_gcs_uri(gcs_uri)
-            storage_client.bucket(bkt_name).blob(blob_name).upload_from_string(
-                text, content_type="application/json"
-            )
-
-        def _download_bounded_bytes(gcs_uri: str, *, max_bytes: int, label: str) -> bytes:
-            bkt_name, blob_name = parse_gcs_uri(gcs_uri)
-            blob_meta = storage_client.bucket(bkt_name).get_blob(blob_name)
-            if blob_meta is None:
-                raise FileNotFoundError(f"{label} not found in GCS: {gcs_uri}")
-            size = getattr(blob_meta, "size", None)
-            if isinstance(size, int) and size > max_bytes:
-                raise ValueError(
-                    f"{label} at {gcs_uri} ({size} bytes) exceeds safety limit ({max_bytes} bytes)."
-                )
-            gen = getattr(blob_meta, "generation", None)
-            dl_kwargs: dict = {"start": 0, "end": max_bytes - 1}
-            if isinstance(gen, int):
-                dl_kwargs["if_generation_match"] = gen
-            data = blob_meta.download_as_bytes(**dl_kwargs)
-            if len(data) > max_bytes:
-                raise ValueError(
-                    f"{label} at {gcs_uri} ({len(data)} bytes) exceeds safety limit ({max_bytes} bytes)."
-                )
-            return data
-
-        def _safe_delete_blob(blob_obj) -> None:
-            delete_fn = getattr(blob_obj, "delete", None)
-            if callable(delete_fn):
-                try:
-                    delete_fn()
-                except Exception as exc:
-                    logging.debug("Best-effort cleanup of staged blob failed: %s", exc)
-
         request_payload = {
             "schema_version": "1",
             "mode": "msa",
@@ -236,7 +207,7 @@ def create_batch_msa_launcher_component(
             "db_paths": dict(ref_databases.metadata or {}),
             "use_templates": bool(use_templates),
         }
-        _upload_text(request_uri, json.dumps(request_payload, indent=2))
+        upload_text_blob(request_uri, json.dumps(request_payload, indent=2), client=storage_client)
         logging.info("Staged Cloud Batch MSA request at %s", request_uri)
 
         _, final_job = run_container_batch_job(
@@ -248,12 +219,11 @@ def create_batch_msa_launcher_component(
             mode="msa",
             request_gcs_uri=request_uri,
             machine_type=machine_type,
-            filestore_ip=filestore_ip,
-            nfs_share=nfs_share,
-            nfs_mount=nfs_mount,
             instance_template_url=instance_template_url,
-            nfs_mount_options=nfs_mount_options,
-            nfs_read_ahead_kb=nfs_read_ahead_kb,
+            hyperdisk_device_name=hyperdisk_device_name,
+            hyperdisk_mount_path=hyperdisk_mount_path,
+            hyperdisk_read_ahead_kb=hyperdisk_read_ahead_kb,
+            diskless_core_mode=diskless_core_mode,
             labels={"model": model_format},
             service_account_email=batch_msa_sa_email,
             parent_pipeline_job_id=extract_pipeline_job_id(updated_query_json.uri),
@@ -262,8 +232,11 @@ def create_batch_msa_launcher_component(
         )
 
         response = json.loads(
-            _download_bounded_bytes(
-                response_uri, max_bytes=_MAX_RESPONSE_BYTES, label="batch_response.json"
+            download_bounded_uri(
+                response_uri,
+                max_bytes=_MAX_RESPONSE_BYTES,
+                label="batch_response.json",
+                client=storage_client,
             ).decode("utf-8")
         )
         if not isinstance(response, dict):
@@ -274,10 +247,11 @@ def create_batch_msa_launcher_component(
                 "Unexpected output_query_gcs_uri in batch_response.json: "
                 f"{resp_output_uri!r} != {batch_output_query_uri!r}"
             )
-        output_bytes = _download_bounded_bytes(
+        output_bytes = download_bounded_uri(
             batch_output_query_uri,
             max_bytes=_MAX_QUERY_BYTES,
             label="batch_updated_query",
+            client=storage_client,
         )
 
         # Validate worker-produced query schema and embedded alignment URIs at the promotion
@@ -304,42 +278,17 @@ def create_batch_msa_launcher_component(
             staged_core_prefix = f"batch_msa_jobs/{batch_job_id}/core_msas/"
             dst_core_prefix = f"{parse_gcs_uri(task_dir_uri)[1].rstrip('/')}/core_msas"
             dst_bucket_obj = storage_client.bucket(dst_bucket_name)
-            core_blobs = list(dst_bucket_obj.list_blobs(prefix=staged_core_prefix))
-            if len(core_blobs) > _MAX_CORE_MSA_BLOBS:
-                raise ValueError(
-                    f"Core MSA blob count ({len(core_blobs)}) exceeds safety limit ({_MAX_CORE_MSA_BLOBS})."
-                )
-            core_total_bytes = 0
-            for cblob in core_blobs:
-                rel = cblob.name[len(staged_core_prefix) :]
-                if not rel or rel.endswith("/"):
-                    continue
-                if (
-                    "\x00" in rel
-                    or "\\" in rel
-                    or rel.startswith("/")
-                    or any(seg in ("", ".", "..") for seg in rel.split("/"))
-                ):
-                    raise ValueError(f"Unsafe relative core MSA path from worker: {cblob.name!r}")
-                csize = getattr(cblob, "size", None)
-                if not isinstance(csize, int) or csize <= 0:
-                    continue
-                core_total_bytes += csize
-                if core_total_bytes > _MAX_CORE_MSA_TOTAL_BYTES:
-                    raise ValueError(
-                        f"Core MSA total size ({core_total_bytes} bytes) exceeds safety limit "
-                        f"({_MAX_CORE_MSA_TOTAL_BYTES} bytes)."
-                    )
-                cgen = getattr(cblob, "generation", None)
-                c_copy_kwargs = (
-                    {"if_source_generation_match": cgen} if isinstance(cgen, int) else {}
-                )
-                dst_core_name = f"{dst_core_prefix}/{rel}"
-                dst_bucket_obj.copy_blob(cblob, dst_bucket_obj, dst_core_name, **c_copy_kwargs)
-                promoted_core_msa_map[f"gs://{dst_bucket_name}/{cblob.name}"] = (
-                    f"gs://{dst_bucket_name}/{dst_core_name}"
-                )
-                _safe_delete_blob(cblob)
+            promoted_core_msa_map = promote_staged_prefix_blobs(
+                dst_bucket_obj,
+                dst_bucket_obj,
+                staged_core_prefix,
+                dst_core_prefix,
+                max_blobs=_MAX_CORE_MSA_BLOBS,
+                max_total_bytes=_MAX_CORE_MSA_TOTAL_BYTES,
+                label="core MSA",
+                src_bucket_name=dst_bucket_name,
+                dst_bucket_name=dst_bucket_name,
+            )
 
             def _validate_and_rewrite_of3_uri(raw_uri: str) -> str:
                 cleaned = raw_uri.strip()
@@ -416,18 +365,7 @@ def create_batch_msa_launcher_component(
             response.get("query_metadata"), MSA_ALLOWED_QUERY_META_KEYS
         )
         query_meta.setdefault("category", "updated_query_json")
-        batch_job_uid = str(getattr(final_job, "uid", "") or "").strip()
-        batch_console_url = build_batch_console_url(project, region, batch_job_id)
-        try:
-            batch_logs_url = (
-                build_batch_logs_explorer_url(project, batch_job_uid) if batch_job_uid else ""
-            )
-        except ValueError:
-            batch_logs_url = ""
-        query_meta["batch_job_id"] = batch_job_id
-        query_meta["batch_job_uid"] = batch_job_uid
-        query_meta["batch_console_url"] = batch_console_url
-        query_meta["batch_logs_url"] = batch_logs_url
+        query_meta.update(build_batch_job_metadata(project, region, batch_job_id, final_job))
         for k, v in query_meta.items():
             updated_query_json.metadata[k] = v
 
@@ -467,7 +405,7 @@ def create_batch_msa_launcher_component(
                 dst_tpl_name,
                 **copy_kwargs,
             )
-            _safe_delete_blob(staged_tpl_blob)
+            safe_delete_blob(staged_tpl_blob)
             effective_template_uri = template_bundle.uri
 
         logging.info(

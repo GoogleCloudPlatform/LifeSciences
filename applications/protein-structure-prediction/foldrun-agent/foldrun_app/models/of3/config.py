@@ -53,7 +53,7 @@ class OF3Config(CoreConfig):
 
     @property
     def params_path(self) -> str:
-        """NFS-relative path to OF3 model checkpoint file.
+        """Relative path in the databases bucket to OF3 model checkpoint file.
 
         Must point to the .pt file directly (not the directory), because
         OF3's checkpoint loader treats directories as DeepSpeed checkpoints
@@ -68,17 +68,17 @@ class OF3Config(CoreConfig):
 
     @property
     def ccd_path(self) -> str:
-        """NFS-relative path to CCD (Chemical Component Dictionary)."""
+        """Relative path in the databases bucket to CCD (Chemical Component Dictionary)."""
         return os.getenv("OF3_CCD_PATH", "of3/ccd")
 
     @property
     def rfam_path(self) -> str:
-        """NFS-relative path to Rfam RNA database file."""
+        """Relative path on Hyperdisk ML to Rfam RNA database file."""
         return os.getenv("OF3_RFAM_PATH") or os.getenv("RFAM_PATH") or "rfam/rfam.fasta"
 
     @property
     def rnacentral_path(self) -> str:
-        """NFS-relative path to RNAcentral RNA database file."""
+        """Relative path on Hyperdisk ML to RNAcentral RNA database file."""
         return (
             os.getenv("OF3_RNACENTRAL_PATH")
             or os.getenv("RNACENTRAL_PATH")

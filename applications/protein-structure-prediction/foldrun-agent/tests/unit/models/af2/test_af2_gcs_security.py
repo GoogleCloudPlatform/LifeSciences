@@ -31,15 +31,18 @@ def mock_config():
     config.region = "us-central1"
     config.bucket_name = "authorized-pipeline-bucket"
     config.databases_bucket_name = "authorized-databases-bucket"
-    config.filestore_ip = "10.0.0.1"
-    config.filestore_network = "projects/test-project/global/networks/default"
+    config.vpc_network = "projects/test-project/global/networks/default"
+    config.hyperdisk_ml_disk_name = "psp-ref-db-20261214-000000"
+    config.hyperdisk_mount_point = "/mnt/disks/ref-db"
+    config.hyperdisk_read_ahead_kb = 4096
+    config.allow_diskless_core_mode = False
+    config.zone = "us-central1-a"
     config.pipelines_sa_email = "sa@test-project.iam.gserviceaccount.com"
     config.base_image = "gcr.io/test/af2:latest"
-    config.nfs_share = "/datasets"
-    config.nfs_mount_point = "/mnt/nfs/foldrun"
     config.parallelism = 5
     config.dws_max_wait_hours = 168
     config.supported_gpus = ["L4", "A100", "A100_80GB"]
+    config.resolve_msa_machine.return_value = "n4-standard-8"
     return config
 
 
@@ -52,6 +55,12 @@ def submit_monomer_tool(mock_config):
         )
         tool.storage_client = MagicMock()
         tool._upload_to_gcs = MagicMock()
+        tool._ensure_storage_config = MagicMock(
+            return_value=(
+                "projects/test-project/global/networks/default",
+                "psp-ref-db-20261214-000000",
+            )
+        )
         tool._prepare_batch_msa_template = MagicMock(
             return_value="projects/test-project/global/instanceTemplates/tmpl-1"
         )
@@ -67,6 +76,12 @@ def submit_multimer_tool(mock_config):
         )
         tool.storage_client = MagicMock()
         tool._upload_to_gcs = MagicMock()
+        tool._ensure_storage_config = MagicMock(
+            return_value=(
+                "projects/test-project/global/networks/default",
+                "psp-ref-db-20261214-000000",
+            )
+        )
         tool._prepare_batch_msa_template = MagicMock(
             return_value="projects/test-project/global/instanceTemplates/tmpl-1"
         )

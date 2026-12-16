@@ -98,7 +98,7 @@ The estimator was calibrated against production job data from Agent Platform. Us
 
 | Machine + GPU | On-Demand | DWS FLEX_START (spot) | Savings |
 |---|---|---|---|
-| n4-standard-8 (CPU, right-sized MSA pipeline; fallback: c2-standard-16) | $0.36/hr | $0.22/hr | 39% |
+| n4-standard-8 (CPU, right-sized MSA pipeline; Gen 3/4 ladder: n4/n4d/c4/c4d/c3/c3d) | $0.36/hr | $0.22/hr | 39% |
 | g2-standard-12 + 1x L4 | $1.00/hr | $0.40/hr | 60% |
 | a2-highgpu-1g + 1x A100 (40GB) | $3.67/hr | $1.80/hr | 51% |
 | g4-standard-48 + 1x RTX PRO 6000 (96GB) | $4.50/hr | $1.66/hr | 63% |
@@ -108,22 +108,21 @@ The estimator was calibrated against production job data from Agent Platform. Us
 
 | Service | List Price |
 |---|---|
-| Filestore Basic SSD (default tier, 2.5 TiB minimum) | $0.30/GiB-month |
-| Filestore Zonal (opt-in, 1–9.75 TiB) | $0.25/GiB-month |
-| Filestore Regional (opt-in, multi-zone) | $0.45/GiB-month |
+| Hyperdisk ML Capacity (Zonal `READ_ONLY_MANY`, default `2,000 GiB`) | $0.08/GiB-month |
+| Hyperdisk ML Provisioned Throughput (default `1,200 MiB/s`) | $0.12/(MiB/s)-month |
 | Cloud Storage Standard | $0.02/GiB-month |
 
 ## Always-On Infrastructure (estimated)
 
 | Component | Est. Monthly | Est. 12-Month |
 |---|---|---|
-| Filestore (2.5TB BASIC_SSD) | $768 | $9,216 |
-| GCS (~1TB backups + growing results) | $25 | $300 |
+| Zonal Hyperdisk ML (2,000 GiB, 1,200 MiB/s) | $304 | $3,648 |
+| GCS (~1TB canonical databases + growing results) | $25 | $300 |
 | Artifact Registry | $5 | $60 |
 | Agent Runtime | $50 | $600 |
 | Cloud Run (viewer) | $20 | $240 |
 | VPC / NAT | $45 | $540 |
-| **Infrastructure subtotal** | **~$913** | **~$10,956** |
+| **Infrastructure subtotal** | **~$449** | **~$5,388** |
 
 ## Per-Job Cost Estimates
 
@@ -189,10 +188,10 @@ AlphaFold 3 runs on a dedicated Vertex AI Online Endpoint (`a3-highgpu-1g`, 80GB
 
 | Category | On-Demand Monthly | On-Demand Annual | FLEX_START Monthly | FLEX_START Annual |
 |---|---|---|---|---|
-| Infrastructure (always-on) | $913 | $10,956 | $913 | $10,956 |
+| Infrastructure (always-on) | $449 | $5,388 | $449 | $5,388 |
 | Compute (GPU predictions) | $4,898 | $58,776 | $2,301 | $27,612 |
 | Other | $207 | $2,480 | $207 | $2,480 |
-| **Total** | **~$6,018** | **~$72,212** | **~$3,421** | **~$41,048** |
+| **Total** | **~$5,554** | **~$66,644** | **~$2,957** | **~$35,480** |
 
 The agent uses DWS FLEX_START by default, saving ~45% vs on-demand list pricing.
 
@@ -204,9 +203,9 @@ The agent uses DWS FLEX_START by default, saving ~45% vs on-demand list pricing.
 | **Fewer seeds per model** for multimer screening (1 instead of 5) | Up to 80% on multimer compute |
 | **CUD reservations** (1yr/3yr committed GPU usage) | Additional 20-40% beyond list pricing |
 | **Negotiated enterprise pricing** | Varies — check your Google Cloud contract |
-| **Filestore lifecycle** (delete when idle, restore from GCS) | Up to $768/mo during idle periods |
-| **Filestore tier** (opt-in `ZONAL` 1–2 TiB or `REGIONAL` 1 TiB instead of default `BASIC_SSD` 2.5 TiB) | ~$256–$512/mo (`ZONAL`) or ~$307/mo (`REGIONAL`) for lighter/cached workloads (see README Filestore Tier) |
-| **Reduced BFD** vs full BFD | Smaller Filestore, faster MSA |
+| **Hyperdisk ML lifecycle** (delete active disk when idle; rehydrate from GCS in ~5–15 min via `--steps hydrate`) | Up to $304/mo during idle periods |
+| **Hyperdisk ML right-sizing / diskless core mode** (`HYPERDISK_ML_SIZE_GB=auto` + tuned throughput, or `ALLOW_DISKLESS_CORE_MODE=true` for weights-only mode) | ~$100–$304/mo depending on DB set |
+| **Reduced BFD** vs full BFD | Smaller Hyperdisk ML capacity, faster MSA |
 
 ## Scaling Notes
 

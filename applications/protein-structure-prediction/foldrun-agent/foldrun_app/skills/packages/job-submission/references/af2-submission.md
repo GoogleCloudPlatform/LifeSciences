@@ -15,8 +15,8 @@
   - Multimer >=1,000 total residues → `A100_80GB` (`a2-ultragpu-1g`)
 - **Explicit override**: `gpu_type` accepts `'L4'`, `'A100'`, or `'A100_80GB'`. (`relax_gpu_type` is deprecated and ignored — AMBER relaxation runs inline on the prediction GPU.)
 - **MSA Method (`msa_method`)**:
-  - `'auto'` (default) / `'jackhmmer'`: CPU-based parallel search (`n4-standard-8`, with automatic fallback to `c3-standard-8` or `c2-standard-16`) using Jackhmmer (UniRef90, MGnify, small_bfd) and HHblits (UniRef30, BFD), sharing UniRef90/MGnify hits via `shared_msas_cache` with OpenFold 3, Boltz-2, and ESMFold2.
-  - `'mmseqs2'`: GPU-accelerated search (monomers with `use_small_bfd=True`; requires pre-built MMseqs2 indexes on Filestore via `./deploy-all.sh <PROJECT_ID> <REGION> --steps convert`).
+  - `'auto'` (default) / `'jackhmmer'`: CPU-based parallel search (`n4-standard-8`, with automatic fallback across Hyperdisk-ML-compatible Gen 3/4 families `n4d`/`c4`/`c4d`/`c3`/`c3d`) using Jackhmmer (UniRef90, MGnify, small_bfd) and HHblits (UniRef30, BFD), sharing UniRef90/MGnify hits via GCS `shared_msas_cache` with OpenFold 3, Boltz-2, and ESMFold2.
+  - `'mmseqs2'`: GPU-accelerated search (monomers with `use_small_bfd=True`; requires pre-built MMseqs2 indexes hydrated onto Zonal Hyperdisk ML via `./deploy-all.sh <PROJECT_ID> <REGION> --steps convert,hydrate`).
 - **Database (`use_small_bfd`)**: `True` (default, faster ~12–20 min cold / ~1–3 min warm) or `False` (Full BFD, ~25–50+ min, compatible with `jackhmmer` only).
 - **Templates (`max_template_date`)**: Default `'2030-01-01'` (all PDB templates enabled). Set an earlier date to restrict templates.
 - **Scheduling (`enable_flex_start`)**: `True` (default, DWS `FLEX_START` spot/preemptible queueing) or `False` (`ON_DEMAND`).

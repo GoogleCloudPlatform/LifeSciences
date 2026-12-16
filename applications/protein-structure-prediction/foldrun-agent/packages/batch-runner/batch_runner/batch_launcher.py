@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared Cloud Batch container job submission, polling, cancellation, and NFS tuning.
+"""Shared Cloud Batch container job submission, polling, cancellation, and Hyperdisk ML tuning.
 
 Single source of truth imported by both peering-free KFP launcher components
 (``batch_msa_launcher`` and ``batch_data_pipeline``) inside the
@@ -25,7 +25,6 @@ Maintains Python 3.11-3.14 runtime compatibility.
 
 from __future__ import annotations
 
-import ipaddress
 import logging
 import os
 import re
@@ -47,8 +46,9 @@ logger = logging.getLogger(__name__)
 # with zero extra template disks.
 BATCH_INSTANCE_SELECTIONS: dict[str, tuple[tuple[str, ...], ...]] = {
     "c4-standard-4-lssd": (
-        ("c4-standard-4-lssd", "c4d-standard-4-lssd"),
-        ("c3-standard-4-lssd", "c3d-standard-4-lssd"),
+        # C4D and C3D -lssd shapes start at 8 vCPUs (no c4d/c3d-standard-4-lssd in GCE).
+        ("c4-standard-4-lssd",),
+        ("c3-standard-4-lssd",),
     ),
     "c4-highmem-32-lssd": (
         ("c4-highmem-32-lssd", "c4d-highmem-32-lssd"),
@@ -71,22 +71,29 @@ BATCH_INSTANCE_SELECTIONS: dict[str, tuple[tuple[str, ...], ...]] = {
     "n4-standard-16": (
         ("n4-standard-16", "n4d-standard-16"),
         ("c4-standard-16", "c4d-standard-16"),
-        ("c3-standard-16", "c3d-standard-16"),
+        # C3 shapes skip 16 vCPUs (4, 8, 22, 44, ...; no c3-standard-16 in GCE).
+        ("c3d-standard-16",),
+    ),
+    "c4-standard-16": (
+        ("c4-standard-16", "c4d-standard-16"),
+        ("n4-standard-16", "n4d-standard-16"),
+        # C3 shapes skip 16 vCPUs (4, 8, 22, 44, ...; no c3-standard-16 in GCE).
+        ("c3d-standard-16",),
     ),
 }
 
-DEFAULT_NFS_MOUNT_OPTIONS: tuple[str, ...] = (
-    "vers=3",
-    "nconnect=7",
-    "rsize=1048576",
-    "wsize=524288",
-    "hard",
-    "timeo=600",
-    "retrans=3",
+DEFAULT_HYPERDISK_DEVICE_NAME: str = "ref-db"
+DEFAULT_HYPERDISK_MOUNT_PATH: str = "/mnt/disks/ref-db"
+DEFAULT_HYPERDISK_READ_AHEAD_KB: int = 4096
+MIN_HYPERDISK_READ_AHEAD_KB: int = 128
+MAX_HYPERDISK_READ_AHEAD_KB: int = 65536
+READONLY_HYPERDISK_MOUNT_OPTIONS: tuple[str, ...] = (
+    "ro",
+    "noload",
+    "nosuid",
+    "nodev",
+    "noexec",
 )
-DEFAULT_NFS_READ_AHEAD_KB: int = 15360
-READONLY_NFS_HARDENING_OPTIONS: tuple[str, ...] = ("ro", "nosuid", "nodev", "noexec")
-FORBIDDEN_READONLY_NFS_OPTIONS: frozenset[str] = frozenset({"rw", "suid", "dev", "exec", "remount"})
 CONTAINER_HARDENING_OPTIONS: str = (
     "--user 10001:10001 --cap-drop=ALL --security-opt=no-new-privileges:true"
 )
@@ -94,8 +101,8 @@ PINNED_FALLBACK_PYTHON_IMAGE: str = (
     "python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7"
 )
 
-_NFS_MOUNT_OPTION_RE = re.compile(r"^[a-zA-Z0-9_=.-]+$")
-_NFS_MOUNT_PATH_RE = re.compile(r"^/[a-zA-Z0-9_./-]+$")
+_MOUNT_PATH_RE = re.compile(r"^/[a-zA-Z0-9_./-]+$")
+_DEVICE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
 _PROJECT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 _LOCATION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 _JOB_UID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
@@ -147,7 +154,7 @@ def _resolve_canonical_project_id(project_number: str) -> str | None:
     return None
 
 
-_TERMINAL_FAILURE_STATES: frozenset[str] = frozenset(
+TERMINAL_FAILURE_STATES: frozenset[str] = frozenset(
     {
         "FAILED",
         "DELETION_IN_PROGRESS",
@@ -155,27 +162,32 @@ _TERMINAL_FAILURE_STATES: frozenset[str] = frozenset(
         "CANCELLED",
     }
 )
+_TERMINAL_FAILURE_STATES = TERMINAL_FAILURE_STATES
 _QUEUE_STATES: frozenset[str] = frozenset({"QUEUED", "SCHEDULED", "STATE_UNSPECIFIED", ""})
 
 __all__ = [
     "BATCH_INSTANCE_SELECTIONS",
     "CONTAINER_HARDENING_OPTIONS",
-    "DEFAULT_NFS_MOUNT_OPTIONS",
-    "DEFAULT_NFS_READ_AHEAD_KB",
-    "FORBIDDEN_READONLY_NFS_OPTIONS",
+    "DEFAULT_HYPERDISK_DEVICE_NAME",
+    "DEFAULT_HYPERDISK_MOUNT_PATH",
+    "DEFAULT_HYPERDISK_READ_AHEAD_KB",
+    "MAX_HYPERDISK_READ_AHEAD_KB",
+    "MIN_HYPERDISK_READ_AHEAD_KB",
     "PINNED_FALLBACK_PYTHON_IMAGE",
-    "READONLY_NFS_HARDENING_OPTIONS",
+    "READONLY_HYPERDISK_MOUNT_OPTIONS",
+    "TERMINAL_FAILURE_STATES",
     "build_batch_console_url",
+    "build_batch_job_metadata",
     "build_batch_logs_explorer_url",
+    "build_hyperdisk_tune_script",
     "build_instance_flexibility_policy",
-    "build_nfs_tune_script",
     "build_parent_cancel_checker",
     "cancel_batch_job",
-    "ensure_readonly_nfs_mount_options",
     "extract_allocated_machine_type",
     "extract_job_state_name",
     "extract_pipeline_job_id",
-    "parse_nfs_mount_options",
+    "format_batch_job_failure",
+    "get_transient_poll_errors",
     "poll_batch_job",
     "promote_kfp_executor_to_pid1",
     "resolve_launcher_image",
@@ -183,63 +195,10 @@ __all__ = [
     "sanitize_gcp_labels",
     "submit_container_batch_job",
     "tail_batch_task_logs",
+    "validate_device_name",
     "validate_gcp_identifiers",
     "validate_mount_path",
 ]
-
-
-def parse_nfs_mount_options(raw: str | list[str] | tuple[str, ...] | None) -> list[str]:
-    """Parse and strictly validate Cloud Batch NFS mount options."""
-    if raw is None:
-        return list(DEFAULT_NFS_MOUNT_OPTIONS)
-    if isinstance(raw, str):
-        if any(ch in raw for ch in ("\r", "\n", "\x00")):
-            raise ValueError(f"Control characters are not allowed in nfs_mount_options: {raw!r}")
-        stripped = raw.strip()
-        if not stripped:
-            return list(DEFAULT_NFS_MOUNT_OPTIONS)
-        tokens = [tok.strip() for tok in stripped.split(",")]
-    elif isinstance(raw, (list, tuple)):
-        if len(raw) == 0:
-            return list(DEFAULT_NFS_MOUNT_OPTIONS)
-        tokens = []
-        for item in raw:
-            if not isinstance(item, str):
-                raise ValueError(
-                    f"NFS mount option entries must be strings, got {type(item).__name__}: {item!r}"
-                )
-            if any(ch in item for ch in ("\r", "\n", "\x00")):
-                raise ValueError(
-                    f"Control characters are not allowed in nfs_mount_options: {item!r}"
-                )
-            tokens.append(item.strip())
-    else:
-        raise ValueError(f"Unsupported nfs_mount_options type: {type(raw).__name__}")
-
-    validated: list[str] = []
-    for tok in tokens:
-        if not tok or not _NFS_MOUNT_OPTION_RE.fullmatch(tok):
-            raise ValueError(f"Invalid NFS mount option token: {tok!r}")
-        validated.append(tok)
-    return validated
-
-
-def ensure_readonly_nfs_mount_options(
-    raw: str | list[str] | tuple[str, ...] | None,
-) -> list[str]:
-    """Parse NFS mount options and enforce host-level read-only hardening (ro, nosuid, nodev)."""
-    opts = parse_nfs_mount_options(raw)
-    for tok in opts:
-        if tok.lower() in FORBIDDEN_READONLY_NFS_OPTIONS:
-            raise ValueError(
-                f"NFS mount option {tok!r} is not allowed for read-only Cloud Batch MSA/AF2 jobs."
-            )
-    hardening_lower = {opt.lower() for opt in READONLY_NFS_HARDENING_OPTIONS}
-    # Strip any earlier occurrences of hardening flags and append them last so
-    # Linux mount(8) last-option-wins precedence always keeps ro, nosuid, nodev active.
-    hardened = [tok for tok in opts if tok.lower() not in hardening_lower]
-    hardened.extend(READONLY_NFS_HARDENING_OPTIONS)
-    return hardened
 
 
 def validate_gcp_identifiers(project_id: str, region: str, zone: str) -> None:
@@ -289,7 +248,7 @@ def validate_mount_path(path: str, label: str = "mount path") -> str:
     """Strictly validate an absolute Unix mount path (rejects ':', '//', '.', '..', '/', control chars)."""
     if (
         not isinstance(path, str)
-        or not _NFS_MOUNT_PATH_RE.fullmatch(path)
+        or not _MOUNT_PATH_RE.fullmatch(path)
         or "//" in path
         or any(seg in (".", "..") for seg in path.split("/"))
         or os.path.normpath(path) == "/"
@@ -298,33 +257,85 @@ def validate_mount_path(path: str, label: str = "mount path") -> str:
     return path
 
 
-def build_nfs_tune_script(
-    nfs_mount: str,
-    read_ahead_kb: int = DEFAULT_NFS_READ_AHEAD_KB,
+def validate_device_name(device_name: str, label: str = "device name") -> str:
+    """Strictly validate a GCE attached disk device name (``^[a-z][a-z0-9-]{0,62}$``)."""
+    if not isinstance(device_name, str) or not _DEVICE_NAME_RE.fullmatch(device_name):
+        raise ValueError(f"Invalid {label}: {device_name!r}")
+    return device_name
+
+
+def build_hyperdisk_tune_script(
+    mount_path: str,
+    *,
+    device_name: str = DEFAULT_HYPERDISK_DEVICE_NAME,
+    read_ahead_kb: int = DEFAULT_HYPERDISK_READ_AHEAD_KB,
+    diskless_core_mode: bool = False,
 ) -> str:
-    """Build host Runnable[0] bash script to tune BDI ``read_ahead_kb`` on an NFS mount."""
-    validate_mount_path(nfs_mount, "NFS mount path for tuning script")
+    """Build host Runnable[0] bash script to verify/mount Hyperdisk ML and tune ``read_ahead_kb``."""
+    validate_mount_path(mount_path, "Hyperdisk mount path for tuning script")
     if isinstance(read_ahead_kb, bool) or not isinstance(read_ahead_kb, int):
         raise ValueError(f"Invalid read_ahead_kb (expected int): {read_ahead_kb!r}")
-    if not (128 <= read_ahead_kb <= 65536):
-        raise ValueError(f"read_ahead_kb must be between 128 and 65536, got {read_ahead_kb}")
+    if not (MIN_HYPERDISK_READ_AHEAD_KB <= read_ahead_kb <= MAX_HYPERDISK_READ_AHEAD_KB):
+        raise ValueError(
+            f"read_ahead_kb must be between {MIN_HYPERDISK_READ_AHEAD_KB} and "
+            f"{MAX_HYPERDISK_READ_AHEAD_KB}, got {read_ahead_kb}"
+        )
 
+    if diskless_core_mode:
+        return (
+            "#!/bin/bash\n"
+            "set -euo pipefail\n"
+            f"MOUNT_POINT='{mount_path}'\n"
+            'mkdir -p "$MOUNT_POINT"\n'
+            'chmod 0555 "$MOUNT_POINT"\n'
+            'echo "[batch-hyperdisk-tune] mode=diskless-core-mode mount=${MOUNT_POINT}"\n'
+        )
+
+    validate_device_name(device_name, "Hyperdisk device name for tuning script")
     return (
         "#!/bin/bash\n"
-        "set -u\n"
-        f"MOUNT_POINT='{nfs_mount}'\n"
+        "set -euo pipefail\n"
+        f"MOUNT_POINT='{mount_path}'\n"
+        f"DEVICE_NAME='{device_name}'\n"
         f"READ_AHEAD_KB={read_ahead_kb}\n"
-        'if mountpoint -q "$MOUNT_POINT"; then\n'
-        '  DEV_ID="$(mountpoint -d "$MOUNT_POINT" 2>/dev/null || true)"\n'
-        '  if [ -n "$DEV_ID" ] && [ -w "/sys/class/bdi/${DEV_ID}/read_ahead_kb" ]; then\n'
-        '    echo "$READ_AHEAD_KB" > "/sys/class/bdi/${DEV_ID}/read_ahead_kb" || true\n'
+        'if ! mountpoint -q "$MOUNT_POINT" 2>/dev/null; then\n'
+        '  DEV="/dev/disk/by-id/google-${DEVICE_NAME}"\n'
+        "  for _ in $(seq 1 30); do\n"
+        '    if [ -b "$DEV" ]; then\n'
+        "      break\n"
+        "    fi\n"
+        "    sleep 1\n"
+        "  done\n"
+        '  if [ ! -b "$DEV" ]; then\n'
+        '    echo "[batch-hyperdisk-tune] ERROR: block device ${DEV} not found after 30s" >&2\n'
+        "    exit 1\n"
         "  fi\n"
-        '  ACTUAL_RA="$(cat "/sys/class/bdi/${DEV_ID}/read_ahead_kb" 2>/dev/null || echo unknown)"\n'
-        '  MOUNT_INFO="$(findmnt -n -o SOURCE,TARGET,FSTYPE,OPTIONS "$MOUNT_POINT" 2>/dev/null || true)"\n'
-        '  echo "[batch-nfs-tune] mount=${MOUNT_INFO} dev=${DEV_ID:-unknown} read_ahead_kb=${ACTUAL_RA}"\n'
-        "else\n"
-        '  echo "[batch-nfs-tune] WARNING: ${MOUNT_POINT} is not mounted"\n'
+        '  mkdir -p "$MOUNT_POINT"\n'
+        '  mount -t ext4 -o ro,noload,nosuid,nodev,noexec "/dev/disk/by-id/google-${DEVICE_NAME}" "$MOUNT_POINT"\n'
         "fi\n"
+        'DEV_ID="$(mountpoint -d "$MOUNT_POINT" 2>/dev/null || true)"\n'
+        'if [ -n "$DEV_ID" ] && [ -w "/sys/class/bdi/${DEV_ID}/read_ahead_kb" ]; then\n'
+        '  echo "$READ_AHEAD_KB" > "/sys/class/bdi/${DEV_ID}/read_ahead_kb" || true\n'
+        "fi\n"
+        'SRC_DEV="$(findmnt -n -o SOURCE "$MOUNT_POINT" 2>/dev/null || true)"\n'
+        'BLK_NAME=""\n'
+        'if [ -n "$SRC_DEV" ]; then\n'
+        '  BLK_NAME="$(lsblk -no PKNAME "$SRC_DEV" 2>/dev/null | head -n1 | tr -d \'[:space:]\' || true)"\n'
+        '  if [ -z "$BLK_NAME" ]; then\n'
+        '    BLK_NAME="$(lsblk -no KNAME "$SRC_DEV" 2>/dev/null | head -n1 | tr -d \'[:space:]\' || true)"\n'
+        "  fi\n"
+        "fi\n"
+        'if [ -n "$BLK_NAME" ] && [ -w "/sys/block/${BLK_NAME}/queue/read_ahead_kb" ]; then\n'
+        '  echo "$READ_AHEAD_KB" > "/sys/block/${BLK_NAME}/queue/read_ahead_kb" || true\n'
+        "fi\n"
+        'ACTUAL_RA="unknown"\n'
+        'if [ -n "$DEV_ID" ] && [ -r "/sys/class/bdi/${DEV_ID}/read_ahead_kb" ]; then\n'
+        '  ACTUAL_RA="$(cat "/sys/class/bdi/${DEV_ID}/read_ahead_kb" 2>/dev/null || echo unknown)"\n'
+        'elif [ -n "$BLK_NAME" ] && [ -r "/sys/block/${BLK_NAME}/queue/read_ahead_kb" ]; then\n'
+        '  ACTUAL_RA="$(cat "/sys/block/${BLK_NAME}/queue/read_ahead_kb" 2>/dev/null || echo unknown)"\n'
+        "fi\n"
+        'MOUNT_INFO="$(findmnt -n -o SOURCE,TARGET,FSTYPE,OPTIONS "$MOUNT_POINT" 2>/dev/null || true)"\n'
+        'echo "[batch-hyperdisk-tune] mount=${MOUNT_INFO} dev=${DEV_ID:-unknown} read_ahead_kb=${ACTUAL_RA}"\n'
     )
 
 
@@ -451,12 +462,11 @@ def submit_container_batch_job(
     mode: str,
     request_gcs_uri: str,
     machine_type: str,
-    filestore_ip: str,
-    nfs_share: str,
-    nfs_mount: str,
     instance_template_url: str,
-    nfs_mount_options: str | list[str] | None = None,
-    nfs_read_ahead_kb: int = DEFAULT_NFS_READ_AHEAD_KB,
+    hyperdisk_device_name: str = DEFAULT_HYPERDISK_DEVICE_NAME,
+    hyperdisk_mount_path: str = DEFAULT_HYPERDISK_MOUNT_PATH,
+    hyperdisk_read_ahead_kb: int = DEFAULT_HYPERDISK_READ_AHEAD_KB,
+    diskless_core_mode: bool = False,
     container_db_mount: str = "/mnt/ref-db",
     is_gpu: bool = False,
     enable_flex_start: bool = False,
@@ -466,7 +476,7 @@ def submit_container_batch_job(
     service_account_email: str | None = None,
     client: Any | None = None,
 ) -> dict[str, Any]:
-    """Submit a 2-runnable containerized Cloud Batch job with tuned read-only NFS mount."""
+    """Submit a 2-runnable containerized Cloud Batch job with tuned read-only Hyperdisk ML mount."""
     from google.cloud import batch_v1alpha as batch_v1
 
     validate_gcp_identifiers(project_id, region, zone)
@@ -506,16 +516,10 @@ def submit_container_batch_job(
         )
     instance_template_url = clean_tmpl
 
-    clean_ip = filestore_ip.strip() if isinstance(filestore_ip, str) else ""
-    try:
-        ipaddress.IPv4Address(clean_ip)
-    except ValueError as exc:
-        raise ValueError(f"Invalid filestore_ip {filestore_ip!r}; expected IPv4 address.") from exc
-    filestore_ip = clean_ip
-
-    validate_mount_path(nfs_share, "nfs_share")
-    validate_mount_path(nfs_mount, "nfs_mount")
+    validate_mount_path(hyperdisk_mount_path, "hyperdisk_mount_path")
     validate_mount_path(container_db_mount, "container_db_mount")
+    if not diskless_core_mode:
+        validate_device_name(hyperdisk_device_name, "hyperdisk_device_name")
     if mode not in ("msa", "af2"):
         raise ValueError(f"Invalid Cloud Batch runner mode {mode!r}; expected 'msa' or 'af2'.")
     parse_gcs_uri(request_gcs_uri)
@@ -535,7 +539,12 @@ def submit_container_batch_job(
         raise ValueError(
             f"max_retry_count must be an integer between 0 and 10, got {max_retry_count!r}"
         )
-    hardened_mount_opts = ensure_readonly_nfs_mount_options(nfs_mount_options)
+    tune_script = build_hyperdisk_tune_script(
+        hyperdisk_mount_path,
+        device_name=hyperdisk_device_name,
+        read_ahead_kb=hyperdisk_read_ahead_kb,
+        diskless_core_mode=diskless_core_mode,
+    )
     if not canonical_project or canonical_project.isdigit():
         raise ValueError(
             f"Cannot validate or derive service_account_email for numeric project {project_id!r}: "
@@ -556,7 +565,7 @@ def submit_container_batch_job(
 
     r0 = batch_v1.Runnable(
         script=batch_v1.Runnable.Script(
-            text=build_nfs_tune_script(nfs_mount, nfs_read_ahead_kb),
+            text=tune_script,
         )
     )
     r1 = batch_v1.Runnable(
@@ -571,21 +580,27 @@ def submit_container_batch_job(
                 "--request-gcs-uri",
                 request_gcs_uri,
             ],
-            volumes=[f"{nfs_mount}:{container_db_mount}:ro"],
+            volumes=[f"{hyperdisk_mount_path}:{container_db_mount}:ro"],
             options=CONTAINER_HARDENING_OPTIONS,
         ),
         environment=batch_v1.Environment(variables={"HOME": "/tmp"}),
     )
 
-    nfs_volume = batch_v1.Volume(
-        nfs=batch_v1.NFS(server=filestore_ip, remote_path=nfs_share),
-        mount_path=nfs_mount,
-        mount_options=hardened_mount_opts,
+    task_volumes = (
+        []
+        if diskless_core_mode
+        else [
+            batch_v1.Volume(
+                device_name=hyperdisk_device_name,
+                mount_path=hyperdisk_mount_path,
+                mount_options=list(READONLY_HYPERDISK_MOUNT_OPTIONS),
+            )
+        ]
     )
 
     task_spec = batch_v1.TaskSpec(
         runnables=[r0, r1],
-        volumes=[nfs_volume],
+        volumes=task_volumes,
         max_retry_count=max_retry_count,
         max_run_duration=f"{max_run_duration_seconds}s",
     )
@@ -740,6 +755,82 @@ def tail_batch_task_logs(project_id: str, job_uid: str, max_lines: int = 50) -> 
         return ""
 
 
+def build_batch_job_metadata(
+    project_id: str,
+    region: str,
+    batch_job_id: str,
+    final_job: Any,
+) -> dict[str, str]:
+    """Build standard ``batch_job_*`` artifact metadata fields for a completed Cloud Batch job."""
+    batch_job_uid = str(getattr(final_job, "uid", "") or "").strip()
+    batch_console_url = build_batch_console_url(project_id, region, batch_job_id)
+    try:
+        batch_logs_url = (
+            build_batch_logs_explorer_url(project_id, batch_job_uid) if batch_job_uid else ""
+        )
+    except ValueError:
+        batch_logs_url = ""
+    return {
+        "batch_job_id": batch_job_id,
+        "batch_job_uid": batch_job_uid,
+        "batch_console_url": batch_console_url,
+        "batch_logs_url": batch_logs_url,
+    }
+
+
+def get_transient_poll_errors() -> tuple[type[BaseException], ...]:
+    """Return the tuple of transient GCP/network exceptions tolerated during Cloud Batch polling."""
+    from google.api_core import exceptions as gexc
+
+    return (
+        gexc.ServiceUnavailable,
+        gexc.DeadlineExceeded,
+        gexc.InternalServerError,
+        gexc.TooManyRequests,
+        gexc.Aborted,
+        ConnectionError,
+        TimeoutError,
+    )
+
+
+def format_batch_job_failure(
+    job: Any,
+    *,
+    job_name: str,
+    state_name: str,
+    project_id: str,
+    max_log_lines: int = 50,
+    console_url: str = "",
+    logs_url: str = "",
+    header_prefix: str = "Cloud Batch job",
+    include_logs_url_fallback: bool = True,
+    tail_fn: Callable[..., str] | None = None,
+) -> str:
+    """Format a diagnostic failure summary with console/logs URLs, status events, and tailed logs."""
+    status = getattr(job, "status", None)
+    raw_events = list(getattr(status, "status_events", None) or [])
+    event_msgs = [str(getattr(ev, "description", ev)) for ev in raw_events[-10:]]
+    raw_uid = getattr(job, "uid", None)
+    job_uid = raw_uid.strip() if isinstance(raw_uid, str) else ""
+    eff_logs_url = logs_url
+    if not eff_logs_url and job_uid and _JOB_UID_RE.fullmatch(job_uid):
+        eff_logs_url = build_batch_logs_explorer_url(project_id, job_uid)
+    effective_tail = tail_fn if tail_fn is not None else tail_batch_task_logs
+    tailed_logs = effective_tail(project_id, job_uid, max_lines=max_log_lines) if job_uid else ""
+    details = [f"{header_prefix} {job_name} ended in state {state_name}."]
+    if console_url:
+        details.append(f"Batch Console: {console_url}")
+    if eff_logs_url and include_logs_url_fallback:
+        details.append(f"Batch Logs Explorer: {eff_logs_url}")
+    if event_msgs:
+        details.append("Status events:\n" + "\n".join(f"  - {m}" for m in event_msgs))
+    if tailed_logs:
+        details.append("Recent task logs:\n" + tailed_logs)
+    elif eff_logs_url and include_logs_url_fallback:
+        details.append(f"Recent task logs unavailable; inspect full worker logs at: {eff_logs_url}")
+    return "\n".join(details)
+
+
 def build_parent_cancel_checker(
     project_id: str,
     region: str,
@@ -867,7 +958,6 @@ def poll_batch_job(
     queue/provisioning wait is tracked separately from active runtime so VM boot,
     image pulls, DWS queueing, and retries never cancel a healthy attempt early.
     """
-    from google.api_core import exceptions as gexc
     from google.cloud import batch_v1alpha as batch_v1
 
     if not isinstance(project_id, str) or not _PROJECT_ID_RE.fullmatch(project_id):
@@ -891,15 +981,7 @@ def poll_batch_job(
     cap_interval = max(interval, float(max_interval))
     heartbeat_interval = max(0.0, float(heartbeat_interval_seconds))
 
-    transient_poll_errors = (
-        gexc.ServiceUnavailable,
-        gexc.DeadlineExceeded,
-        gexc.InternalServerError,
-        gexc.TooManyRequests,
-        gexc.Aborted,
-        ConnectionError,
-        TimeoutError,
-    )
+    transient_poll_errors = get_transient_poll_errors()
     consecutive_poll_errors = 0
     last_state_name = "QUEUED" if use_dual_budgets else "STATE_UNSPECIFIED"
     prev_logged_state: str | None = None
@@ -1084,29 +1166,18 @@ def poll_batch_job(
                 )
                 return job
 
-            if state_name in _TERMINAL_FAILURE_STATES:
+            if state_name in TERMINAL_FAILURE_STATES:
                 job_terminal = True
-                event_msgs = [str(getattr(ev, "description", ev)) for ev in raw_events[-10:]]
-                raw_uid = getattr(job, "uid", None)
-                job_uid = raw_uid.strip() if isinstance(raw_uid, str) else ""
-                eff_logs_url = logs_url
-                if not eff_logs_url and job_uid and _JOB_UID_RE.fullmatch(job_uid):
-                    eff_logs_url = build_batch_logs_explorer_url(project_id, job_uid)
-                tailed_logs = tail_batch_task_logs(project_id, job_uid, max_lines=50)
-                details = [f"Cloud Batch job {job_name} ended in state {state_name}."]
-                if console_url:
-                    details.append(f"Batch Console: {console_url}")
-                if eff_logs_url:
-                    details.append(f"Batch Logs Explorer: {eff_logs_url}")
-                if event_msgs:
-                    details.append("Status events:\n" + "\n".join(f"  - {m}" for m in event_msgs))
-                if tailed_logs:
-                    details.append("Recent task logs:\n" + tailed_logs)
-                elif eff_logs_url:
-                    details.append(
-                        f"Recent task logs unavailable; inspect full worker logs at: {eff_logs_url}"
-                    )
-                failure_msg = "\n".join(details)
+                failure_msg = format_batch_job_failure(
+                    job,
+                    job_name=job_name,
+                    state_name=state_name,
+                    project_id=project_id,
+                    max_log_lines=50,
+                    console_url=console_url,
+                    logs_url=logs_url,
+                    tail_fn=tail_batch_task_logs,
+                )
                 logger.error("%s", failure_msg)
                 raise RuntimeError(failure_msg)
 
@@ -1136,12 +1207,11 @@ def run_container_batch_job(
     mode: str,
     request_gcs_uri: str,
     machine_type: str,
-    filestore_ip: str,
-    nfs_share: str,
-    nfs_mount: str,
     instance_template_url: str,
-    nfs_mount_options: str | list[str] | None = None,
-    nfs_read_ahead_kb: int = DEFAULT_NFS_READ_AHEAD_KB,
+    hyperdisk_device_name: str = DEFAULT_HYPERDISK_DEVICE_NAME,
+    hyperdisk_mount_path: str = DEFAULT_HYPERDISK_MOUNT_PATH,
+    hyperdisk_read_ahead_kb: int = DEFAULT_HYPERDISK_READ_AHEAD_KB,
+    diskless_core_mode: bool = False,
     container_db_mount: str = "/mnt/ref-db",
     is_gpu: bool = False,
     enable_flex_start: bool = False,
@@ -1213,12 +1283,11 @@ def run_container_batch_job(
             mode=mode,
             request_gcs_uri=request_gcs_uri,
             machine_type=machine_type,
-            filestore_ip=filestore_ip,
-            nfs_share=nfs_share,
-            nfs_mount=nfs_mount,
             instance_template_url=instance_template_url,
-            nfs_mount_options=nfs_mount_options,
-            nfs_read_ahead_kb=nfs_read_ahead_kb,
+            hyperdisk_device_name=hyperdisk_device_name,
+            hyperdisk_mount_path=hyperdisk_mount_path,
+            hyperdisk_read_ahead_kb=hyperdisk_read_ahead_kb,
+            diskless_core_mode=diskless_core_mode,
             container_db_mount=container_db_mount,
             is_gpu=is_gpu,
             enable_flex_start=enable_flex_start,

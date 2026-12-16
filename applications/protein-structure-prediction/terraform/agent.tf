@@ -29,7 +29,6 @@ resource "google_project_iam_member" "agent_roles" {
     "roles/batch.jobsEditor",
     "roles/compute.instanceAdmin.v1",
     "roles/compute.viewer",
-    "roles/file.viewer",
     "roles/logging.logWriter",
     "roles/run.developer",
     "roles/serviceusage.serviceUsageConsumer",

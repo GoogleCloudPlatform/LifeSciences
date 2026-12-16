@@ -63,7 +63,7 @@ def predict_of3(
 
     Stages checkpoint weights, ``gs://`` MSA/template alignments, and matched-only
     ``template_bundle_gcs_uri`` archives from GCS into per-invocation ephemeral
-    storage with zero VPC peering or NFS mounts. When ``use_templates=True``,
+    storage with zero VPC peering. When ``use_templates=True``,
     configures OF3's template preprocessor with ``fetch_missing_structures=False``
     to stay air-gapped with zero RCSB egress.
     """

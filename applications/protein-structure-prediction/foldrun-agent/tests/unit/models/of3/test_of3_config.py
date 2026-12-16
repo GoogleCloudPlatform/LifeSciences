@@ -26,7 +26,7 @@ def mock_env():
         "GCP_PROJECT_ID": "test-project",
         "GCP_REGION": "us-central1",
         "GCS_BUCKET_NAME": "test-bucket",
-        "FILESTORE_ID": "test-nfs",
+        "VPC_NETWORK": "projects/test-project/global/networks/foldrun-network",
         "OPENFOLD3_COMPONENTS_IMAGE": "test-of3-image:stable",
         "OF3_PARAMS_PATH": "of3/params",
         "OF3_CCD_PATH": "of3/ccd",
@@ -60,7 +60,7 @@ class TestOF3Config:
         assert config.ccd_path == "of3/ccd"
 
     def test_config_rna_database_default_paths(self, monkeypatch):
-        """Ensure OF3Config and pipeline.config default to databases.yaml NFS paths."""
+        """Ensure OF3Config and pipeline.config default to databases.yaml db_path values."""
         import importlib
 
         import foldrun_app.models.of3.pipeline.config as pipeline_config
@@ -153,7 +153,8 @@ class TestOF3Config:
             "region",
             "zone",
             "bucket_name",
-            "filestore_id",
+            "vpc_network",
+            "hyperdisk_ml_disk_name",
             "base_image",
             "params_path",
             "ccd_path",

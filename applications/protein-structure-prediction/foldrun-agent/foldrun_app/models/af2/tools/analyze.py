@@ -324,9 +324,9 @@ class AF2AnalysisTool(AF2Tool):
 
         resolved_path = os.path.realpath(local_path)
         allowed_roots = [os.path.realpath(tempfile.gettempdir())]
-        nfs_mount = getattr(self.config, "nfs_mount_point", None)
-        if nfs_mount:
-            allowed_roots.append(os.path.realpath(nfs_mount))
+        hyperdisk_mount = getattr(self.config, "hyperdisk_mount_point", None)
+        if hyperdisk_mount:
+            allowed_roots.append(os.path.realpath(hyperdisk_mount))
 
         if not any(os.path.commonpath([resolved_path, root]) == root for root in allowed_roots):
             raise ValueError(

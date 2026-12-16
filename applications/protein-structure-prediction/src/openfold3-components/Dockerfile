@@ -96,5 +96,5 @@ RUN python3 -m pip --version \
     && command -v run_openfold jackhmmer nhmmer \
     && run_openfold --help >/dev/null
 
-# Do NOT bake in weights — they are staged from GCS or NFS at runtime
-# Do NOT bake in databases — they are mounted read-only via NFS at runtime
+# Do NOT bake in weights — they are staged from GCS at runtime
+# Do NOT bake in databases — they are mounted read-only via Zonal Hyperdisk ML at runtime

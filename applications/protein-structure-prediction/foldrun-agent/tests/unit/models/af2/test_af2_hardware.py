@@ -26,7 +26,7 @@ def mock_env():
         "GCP_PROJECT_ID": "test-project",
         "GCP_REGION": "us-central1",
         "GCS_BUCKET_NAME": "test-bucket",
-        "FILESTORE_ID": "test-nfs",
+        "VPC_NETWORK": "projects/test-project/global/networks/foldrun-network",
         "ALPHAFOLD_COMPONENTS_IMAGE": "test-af2-image:latest",
     }
     with patch.dict(os.environ, env, clear=False):
@@ -180,8 +180,9 @@ class TestAF2HardwareConfig:
             config = tool._get_hardware_config(gpu)
             assert config["data_pipeline"] == "n4-standard-8"
 
-    def test_data_pipeline_generation_compensated_cpu_quota_fallback(self):
-        """When Gen 3/4 CPU quota is 0, MSA scales back up to 16-vCPU Gen 1/2 legacy baselines."""
+    def test_data_pipeline_hyperdisk_compatible_gen3_gen4_cpu_quota_fallback(self):
+        """MSA CPU fallback steps strictly across Hyperdisk-ML-compatible Gen 3/4 families (never c2/n2d/n1)."""
+        from foldrun_app.core.hardware import is_hyperdisk_ml_supported_machine
         from foldrun_app.models.af2.base import AF2Tool
 
         tool = AF2Tool({"name": "test", "description": "test"})
@@ -195,39 +196,52 @@ class TestAF2HardwareConfig:
         )
         assert tool._get_hardware_config("A100")["data_pipeline"] == "c3-standard-8"
 
-        # 2. N4_CPUS=0, C3_CPUS=0, C2_CPUS=64 -> scales up to 16-vCPU Gen 2 c2-standard-16
+        # 2. N4/N4D/C4/C4D/C3=0, C3D_CPUS=16 -> steps to c3d-standard-8
         tool.config.set_cpu_quotas(
             {
                 "N4_CPUS": {"limit": 0, "usage": 0, "available": 0},
-                "C3_CPUS": {"limit": 0, "usage": 0, "available": 0},
-                "C2_CPUS": {"limit": 64, "usage": 0, "available": 64},
-            }
-        )
-        assert tool._get_hardware_config("A100")["data_pipeline"] == "c2-standard-16"
-
-        # 3. C2_CPUS=8 (<16 required for Gen 2), N2D_CPUS=32 -> skips c2-standard-16 for n2d-standard-16
-        tool.config.set_cpu_quotas(
-            {
-                "N4_CPUS": {"limit": 0, "usage": 0, "available": 0},
-                "C3_CPUS": {"limit": 0, "usage": 0, "available": 0},
-                "C2_CPUS": {"limit": 8, "usage": 0, "available": 8},
-                "N2D_CPUS": {"limit": 32, "usage": 0, "available": 32},
-            }
-        )
-        assert tool._get_hardware_config("A100")["data_pipeline"] == "n2d-standard-16"
-
-        # 4. N4_CPUS and C3_CPUS omitted while C4_CPUS=0 and C2_CPUS=64 are present ->
-        #    steps down to c2-standard-16 rather than assuming missing N4_CPUS is available
-        tool.config.set_cpu_quotas(
-            {
+                "N4D_CPUS": {"limit": 0, "usage": 0, "available": 0},
                 "C4_CPUS": {"limit": 0, "usage": 0, "available": 0},
-                "C2_CPUS": {"limit": 64, "usage": 0, "available": 64},
+                "C4D_CPUS": {"limit": 0, "usage": 0, "available": 0},
+                "C3_CPUS": {"limit": 0, "usage": 0, "available": 0},
+                "C3D_CPUS": {"limit": 16, "usage": 0, "available": 16},
             }
         )
-        assert tool._get_hardware_config("A100")["data_pipeline"] == "c2-standard-16"
+        assert tool._get_hardware_config("A100")["data_pipeline"] == "c3d-standard-8"
 
-        # 5. GCE Region.quotas-only snapshot (legacy C3_CPUS/C2_CPUS present, dimensional
-        #    CPUS_PER_VM_FAMILY metrics omitted) -> keeps preferred n4-standard-8 when CPUS >= 8
+        # 3. N4/N4D=0, C4_CPUS=16 -> steps to c4-standard-8; C4=0, C4D=16 -> c4d-standard-8
+        tool.config.set_cpu_quotas(
+            {
+                "N4_CPUS": {"limit": 0, "usage": 0, "available": 0},
+                "N4D_CPUS": {"limit": 0, "usage": 0, "available": 0},
+                "C4_CPUS": {"limit": 16, "usage": 0, "available": 16},
+            }
+        )
+        assert tool._get_hardware_config("A100")["data_pipeline"] == "c4-standard-8"
+        tool.config.set_cpu_quotas(
+            {
+                "N4_CPUS": {"limit": 0, "usage": 0, "available": 0},
+                "N4D_CPUS": {"limit": 0, "usage": 0, "available": 0},
+                "C4_CPUS": {"limit": 0, "usage": 0, "available": 0},
+                "C4D_CPUS": {"limit": 16, "usage": 0, "available": 16},
+            }
+        )
+        assert tool._get_hardware_config("A100")["data_pipeline"] == "c4d-standard-8"
+
+        # 4. Even when legacy C2_CPUS/N2D_CPUS are abundant and Gen 3/4 are 0, NEVER selects legacy Gen 1/2
+        tool.config.set_cpu_quotas(
+            {
+                "N4_CPUS": {"limit": 0, "usage": 0, "available": 0},
+                "C3_CPUS": {"limit": 0, "usage": 0, "available": 0},
+                "C2_CPUS": {"limit": 64, "usage": 0, "available": 64},
+                "N2D_CPUS": {"limit": 64, "usage": 0, "available": 64},
+            }
+        )
+        chosen = tool._get_hardware_config("A100")["data_pipeline"]
+        assert is_hyperdisk_ml_supported_machine(chosen)
+        assert chosen == "c3d-standard-8"
+
+        # 5. GCE Region.quotas-only snapshot -> keeps preferred n4-standard-8 when CPUS >= 8
         tool.config.set_cpu_quotas(
             {
                 "CPUS": {"limit": 200, "usage": 0, "available": 200},
@@ -253,6 +267,18 @@ class TestAF2HardwareConfig:
             }
         )
         assert tool._get_hardware_config("A100")["data_pipeline"] == "n4-standard-8"
+
+        # 8. Direct verification of is_hyperdisk_ml_supported_machine()
+        for ok_mt in (
+            "n4-standard-8",
+            "n4d-standard-8",
+            "c4-standard-16",
+            "c3d-standard-8",
+            "g2-standard-12",
+        ):
+            assert is_hyperdisk_ml_supported_machine(ok_mt) is True
+        for bad_mt in ("c2-standard-16", "n2d-standard-16", "n1-standard-16", "e2-standard-8", ""):
+            assert is_hyperdisk_ml_supported_machine(bad_mt) is False
 
     def test_mmseqs2_adds_gpu_dp_config(self):
         """MMseqs2 MSA method adds GPU data pipeline config."""

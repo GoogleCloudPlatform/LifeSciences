@@ -97,6 +97,9 @@ class TestAF3Config:
         assert "endpoint_location" in d
         assert "default_msa_free" in d
         assert "timeout_seconds" in d
+        assert "hyperdisk_ml_disk_name" not in d
+        assert "vpc_network" not in d
+        assert "filestore_id" not in d
         assert d["endpoint_id"] == "projects/test-project/locations/us-central1/endpoints/123456789"
 
     def test_region_and_endpoint_location_alignment_ignores_global(self, monkeypatch):

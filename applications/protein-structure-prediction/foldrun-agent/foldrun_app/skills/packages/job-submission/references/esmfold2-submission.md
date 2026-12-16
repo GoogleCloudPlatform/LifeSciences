@@ -2,7 +2,7 @@
 
 ## When to Select ESMFold2 / ESMFold2-Fast (`submit_esmfold2_prediction`)
 - **ESMFold2-Fast (`model_variant="fast"`, default)**: Uses `biohub/ESMFold2-Fast` (ESM C backbone + 24-block trunk + all-atom diffusion head). Always runs in **zero-MSA single-sequence mode** (`use_msa=False`), bypassing CPU database searches for rapid structure folding.
-- **Full ESMFold2 (`model_variant="full"`)**: Uses `biohub/ESMFold2` (ESM C backbone + 48-block trunk + all-atom diffusion head). Defaults to `use_msa=True` (runs CPU Jackhmmer alignment against `uniref90` + `mgnify` with NFS sequence-hash MSA cache) and also supports `use_msa=False`.
+- **Full ESMFold2 (`model_variant="full"`)**: Uses `biohub/ESMFold2` (ESM C backbone + 48-block trunk + all-atom diffusion head). Defaults to `use_msa=True` (runs CPU Jackhmmer alignment against Zonal Hyperdisk ML `uniref90` + `mgnify` with cross-model GCS sequence-hash MSA cache) and also supports `use_msa=False`.
 - **Supported Molecule Types**: Supports proteins (with optional CCD modifications), RNA, DNA, and small-molecule CCD or SMILES ligands. Note: ESMFold2 does not predict IC50 binding affinity (use Boltz-2 for affinity).
 
 ## Input Formats (`submit_esmfold2_prediction`)
