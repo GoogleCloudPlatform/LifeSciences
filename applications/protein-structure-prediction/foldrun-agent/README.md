@@ -4,7 +4,7 @@ AI-powered biomolecular structure prediction assistant supporting **AlphaFold 2*
 
 ## Overview
 
-![Protein Structure Prediction Architecture](../img/foldrun-architecture.png)
+![Protein Structure Prediction Architecture](../img/architecture.svg)
 
 The Protein Structure Prediction Agent is a modular, stateful conversational agent for biomolecular structure prediction. It manages the full prediction lifecycle through natural language:
 

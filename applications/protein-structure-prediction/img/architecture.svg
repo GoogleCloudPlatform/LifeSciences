@@ -1,0 +1,283 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 912" width="1440" height="912">
+  <rect width="1440" height="912" fill="#FFFFFF" />
+
+  <!-- ==================== HEADER ==================== -->
+  <g id="header">
+    <text x="40" y="46" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="22" font-weight="700" fill="#202124">Protein Structure Prediction Agent — Architecture</text>
+    <text x="40" y="68" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="13" font-weight="400" fill="#5F6368">Multi-Model Biomolecular Structure Prediction on Google Cloud</text>
+
+    <!-- 4-color Google accent bar -->
+    <rect x="40" y="84" width="340" height="3" fill="#4285F4" />
+    <rect x="380" y="84" width="340" height="3" fill="#EA4335" />
+    <rect x="720" y="84" width="340" height="3" fill="#FBBC04" />
+    <rect x="1060" y="84" width="340" height="3" fill="#34A853" />
+  </g>
+
+  <!-- ==================== ROW 1: USER INTERFACES, AGENT & MODEL REGISTRY ==================== -->
+  <g id="row1-interfaces">
+    <rect x="40" y="102" width="320" height="130" rx="12" fill="#F8FAFD" stroke="#D2E3FC" stroke-width="1.5" />
+    <text x="56" y="123" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="11" font-weight="700" fill="#174EA6" letter-spacing="0.5">USER INTERFACES</text>
+
+    <!-- Sub-card 1: Conversational UI & A2A -->
+    <rect x="56" y="134" width="288" height="40" rx="8" fill="#FFFFFF" stroke="#AECBFA" stroke-width="1.2" />
+    <rect x="66" y="144" width="20" height="14" rx="3" fill="#E8F0FE" stroke="#1A73E8" stroke-width="1.5" />
+    <polygon points="70,158 76,158 70,163" fill="#1A73E8" />
+    <text x="96" y="151" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="12" font-weight="700" fill="#202124">Conversational UI &amp; A2A</text>
+    <text x="96" y="166" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10.5" font-weight="400" fill="#5F6368">Gemini Enterprise • ADK Web • CLI</text>
+
+    <!-- Sub-card 2: 3D Structure Viewer -->
+    <rect x="56" y="182" width="288" height="40" rx="8" fill="#FFFFFF" stroke="#AECBFA" stroke-width="1.2" />
+    <polygon points="76,191 85,196 85,206 76,211 67,206 67,196" fill="#E8F0FE" stroke="#1A73E8" stroke-width="1.5" />
+    <line x1="76" y1="201" x2="76" y2="211" stroke="#1A73E8" stroke-width="1.2" />
+    <line x1="76" y1="201" x2="85" y2="196" stroke="#1A73E8" stroke-width="1.2" />
+    <line x1="76" y1="201" x2="67" y2="196" stroke="#1A73E8" stroke-width="1.2" />
+    <text x="96" y="199" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="12" font-weight="700" fill="#202124">3D Structure Viewer (Cloud Run)</text>
+    <text x="96" y="214" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10.5" font-weight="400" fill="#5F6368">3Dmol.js • IAP • V4 Signed ZIPs</text>
+  </g>
+
+  <g id="row1-agent">
+    <rect x="400" y="102" width="420" height="130" rx="12" fill="#E8F0FE" stroke="#1A73E8" stroke-width="2" />
+    <rect x="495" y="112" width="230" height="20" rx="10" fill="#1A73E8" />
+    <text x="610" y="126" text-anchor="middle" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#FFFFFF" letter-spacing="0.4">GEMINI PLATFORM AGENT RUNTIME</text>
+    <text x="610" y="156" text-anchor="middle" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="15.5" font-weight="700" fill="#174EA6">Protein Structure Prediction Agent</text>
+    <text x="610" y="178" text-anchor="middle" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="11.5" font-weight="500" fill="#3C4043">Google ADK • Native Skills • A2A Protocol • Powered by Gemini</text>
+    <text x="610" y="197" text-anchor="middle" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="11" font-weight="400" fill="#5F6368">Active Hyperdisk ML discovery &amp; Shielded VM templates</text>
+    <text x="610" y="215" text-anchor="middle" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="11" font-weight="400" fill="#5F6368">Direct EMBL-EBI AlphaFold DB lookups • Cost &amp; Quota tools</text>
+  </g>
+
+  <g id="row1-models">
+    <rect x="860" y="102" width="540" height="130" rx="12" fill="#F8FAFD" stroke="#D2E3FC" stroke-width="1.5" />
+    <text x="876" y="123" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="11" font-weight="700" fill="#174EA6" letter-spacing="0.5">EXTENSIBLE MODEL PLUGIN REGISTRY (5 MODELS)</text>
+
+    <rect x="875" y="138" width="94" height="46" rx="8" fill="#FFFFFF" stroke="#4285F4" stroke-width="1.5" />
+    <text x="922" y="158" text-anchor="middle" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="11.5" font-weight="700" fill="#174EA6">AlphaFold 2</text>
+    <text x="922" y="174" text-anchor="middle" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10" font-weight="400" fill="#5F6368">Protein</text>
+
+    <rect x="979" y="138" width="94" height="46" rx="8" fill="#FFFFFF" stroke="#4285F4" stroke-width="1.5" />
+    <text x="1026" y="158" text-anchor="middle" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="11.5" font-weight="700" fill="#174EA6">AlphaFold 3</text>
+    <text x="1026" y="174" text-anchor="middle" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10" font-weight="400" fill="#5F6368">All-Atom</text>
+
+    <rect x="1083" y="138" width="94" height="46" rx="8" fill="#FFFFFF" stroke="#4285F4" stroke-width="1.5" />
+    <text x="1130" y="158" text-anchor="middle" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="11.5" font-weight="700" fill="#174EA6">OpenFold 3</text>
+    <text x="1130" y="174" text-anchor="middle" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10" font-weight="400" fill="#5F6368">All-Atom+RNA</text>
+
+    <rect x="1187" y="138" width="94" height="46" rx="8" fill="#FFFFFF" stroke="#4285F4" stroke-width="1.5" />
+    <text x="1234" y="158" text-anchor="middle" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="11.5" font-weight="700" fill="#174EA6">Boltz-2</text>
+    <text x="1234" y="174" text-anchor="middle" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10" font-weight="400" fill="#5F6368">Ligand+Aff.</text>
+
+    <rect x="1291" y="138" width="94" height="46" rx="8" fill="#FFFFFF" stroke="#4285F4" stroke-width="1.5" />
+    <text x="1338" y="158" text-anchor="middle" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="11.5" font-weight="700" fill="#174EA6">ESMFold 2</text>
+    <text x="1338" y="174" text-anchor="middle" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10" font-weight="400" fill="#5F6368">Full &amp; Fast</text>
+
+    <text x="1130" y="210" text-anchor="middle" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="11" font-weight="400" fill="#5F6368">Unified ModelDescriptor plugin API • Shared cross-model protein MSA cache in GCS</text>
+  </g>
+
+  <!-- Row 1 Connectors -->
+  <line x1="368" y1="167" x2="392" y2="167" stroke="#5F6368" stroke-width="2" />
+  <polygon points="370,161 360,167 370,173" fill="#5F6368" />
+  <polygon points="390,161 400,167 390,173" fill="#5F6368" />
+
+  <line x1="820" y1="167" x2="852" y2="167" stroke="#5F6368" stroke-width="2" />
+  <polygon points="850,161 860,167 850,173" fill="#5F6368" />
+  <text x="840" y="158" text-anchor="middle" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10.5" font-weight="600" fill="#5F6368">Skills</text>
+
+  <!-- ==================== ROW 2: COMPUTE & EXECUTION PLANES ==================== -->
+  <!-- Left Zone: Gemini Platform -->
+  <g id="row2-gemini-platform">
+    <rect x="40" y="272" width="845" height="302" rx="14" fill="#F8FAFD" stroke="#4285F4" stroke-width="1.5" />
+    <rect x="40" y="272" width="845" height="5" rx="2.5" fill="#4285F4" />
+    <text x="60" y="300" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="13" font-weight="700" fill="#174EA6" letter-spacing="0.4">GEMINI PLATFORM — PIPELINES &amp; ENDPOINTS</text>
+
+    <!-- Sub-box A: Air-Gapped KFP v2 Control Plane -->
+    <rect x="60" y="318" width="805" height="62" rx="10" fill="#FFFFFF" stroke="#AECBFA" stroke-width="1.5" />
+    <text x="76" y="340" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="13" font-weight="700" fill="#174EA6">Air-Gapped KFP v2 Control Plane</text>
+    <rect x="305" y="326" width="106" height="18" rx="9" fill="#E8F0FE" stroke="#4285F4" stroke-width="1" />
+    <text x="358" y="339" text-anchor="middle" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1A73E8">batch-launcher</text>
+    <text x="76" y="357" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="11" font-weight="500" fill="#3C4043">ConfigureRun / ConfigureSeeds -&gt; BatchMSALauncherOp / BatchDataPipelineOp</text>
+    <text x="76" y="372" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10.5" font-weight="400" fill="#5F6368">DAG lineage • enable_caching=True • SIGTERM &amp; parent-poll cancel safety</text>
+
+    <!-- Sub-box B: Serverless GPU Predict -->
+    <rect x="60" y="396" width="525" height="162" rx="10" fill="#FFFFFF" stroke="#4285F4" stroke-width="1.5" />
+    <text x="76" y="420" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="13" font-weight="700" fill="#174EA6">Serverless GPU Predict</text>
+    <rect x="384" y="405" width="186" height="20" rx="10" fill="#E8F0FE" stroke="#4285F4" stroke-width="1" />
+    <text x="477" y="419" text-anchor="middle" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1A73E8">GCS-Backed • DWS FLEX_START</text>
+
+    <!-- 2x2 Grid of Model Cards -->
+    <rect x="74" y="436" width="242" height="50" rx="8" fill="#F8FAFD" stroke="#D2E3FC" stroke-width="1.2" />
+    <text x="86" y="456" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="12" font-weight="700" fill="#174EA6">AlphaFold 2</text>
+    <text x="86" y="474" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10.5" font-weight="400" fill="#5F6368">Monomer &amp; Multimer • Predict + Relax</text>
+
+    <rect x="328" y="436" width="242" height="50" rx="8" fill="#F8FAFD" stroke="#D2E3FC" stroke-width="1.2" />
+    <text x="340" y="456" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="12" font-weight="700" fill="#174EA6">OpenFold 3</text>
+    <text x="340" y="474" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10.5" font-weight="400" fill="#5F6368">All-Atom Complexes • Protein + RNA MSA</text>
+
+    <rect x="74" y="496" width="242" height="50" rx="8" fill="#F8FAFD" stroke="#D2E3FC" stroke-width="1.2" />
+    <text x="86" y="516" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="12" font-weight="700" fill="#174EA6">Boltz-2</text>
+    <text x="86" y="534" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10.5" font-weight="400" fill="#5F6368">All-Atom • Ligands &amp; Binding Affinity</text>
+
+    <rect x="328" y="496" width="242" height="50" rx="8" fill="#F8FAFD" stroke="#D2E3FC" stroke-width="1.2" />
+    <text x="340" y="516" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="12" font-weight="700" fill="#174EA6">ESMFold 2 / Fast</text>
+    <text x="340" y="534" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10.5" font-weight="400" fill="#5F6368">ESM C + Diffusion • Fast skips MSA</text>
+
+    <!-- Sub-box C: AlphaFold 3 Model Garden Endpoint -->
+    <rect x="601" y="396" width="264" height="162" rx="10" fill="#FFFFFF" stroke="#1A73E8" stroke-width="1.5" />
+    <rect x="617" y="405" width="162" height="18" rx="9" fill="#E8F0FE" stroke="#1A73E8" stroke-width="1" />
+    <text x="698" y="417" text-anchor="middle" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="9.5" font-weight="700" fill="#1A73E8">MODEL GARDEN ENDPOINT</text>
+    <text x="617" y="442" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="14" font-weight="700" fill="#174EA6">AlphaFold 3</text>
+    <text x="617" y="466" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10.5" font-weight="400" fill="#3C4043">• 4-Stage KFP + FIFO slot queue</text>
+    <text x="617" y="488" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10.5" font-weight="400" fill="#3C4043">• Reservation-aware GPU auto-fallback</text>
+    <text x="617" y="510" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10.5" font-weight="400" fill="#3C4043">• Managed 630 GB NVMe MSA</text>
+    <text x="617" y="532" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10.5" font-weight="400" fill="#3C4043">• 20m idle auto-drain ($0/hr)</text>
+
+    <!-- Internal arrows from Control Plane to GPU Predict & AF3 -->
+    <line x1="322" y1="380" x2="322" y2="390" stroke="#4285F4" stroke-width="2" />
+    <polygon points="317,388 322,396 327,388" fill="#4285F4" />
+
+    <line x1="733" y1="380" x2="733" y2="390" stroke="#1A73E8" stroke-width="2" />
+    <polygon points="728,388 733,396 738,388" fill="#1A73E8" />
+  </g>
+
+  <!-- Right Zone: Customer VPC / Shared VPC Subnet -->
+  <g id="row2-vpc">
+    <rect x="945" y="272" width="455" height="302" rx="14" fill="#F2FAFB" stroke="#00897B" stroke-width="1.5" />
+    <rect x="945" y="272" width="455" height="5" rx="2.5" fill="#00897B" />
+    <text x="965" y="298" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="12.5" font-weight="700" fill="#00695C" letter-spacing="0.4">CUSTOMER VPC / SHARED VPC SUBNET</text>
+    <text x="965" y="316" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="11" font-weight="400" fill="#5F6368">Private-Only via Cloud NAT • Shielded VMs</text>
+
+    <!-- Sub-box D: Cloud Batch MSA Workers -->
+    <rect x="965" y="330" width="415" height="106" rx="10" fill="#FFFFFF" stroke="#00897B" stroke-width="1.5" />
+    <text x="980" y="356" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="13" font-weight="700" fill="#00695C">Cloud Batch MSA Workers</text>
+    <text x="980" y="384" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10.5" font-weight="400" fill="#3C4043">• CPU MSA: Parallel jackhmmer / nhmmer search</text>
+    <text x="980" y="408" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10.5" font-weight="400" fill="#3C4043">• AF2 GPU MSA (opt-in): MMseqs2 acceleration</text>
+
+    <!-- Sub-box E: Zonal Hyperdisk ML -->
+    <rect x="965" y="470" width="415" height="88" rx="10" fill="#E6F4EA" stroke="#34A853" stroke-width="2" />
+    <text x="980" y="498" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="13" font-weight="700" fill="#137333">Zonal Hyperdisk ML (READ_ONLY_MANY)</text>
+    <text x="980" y="520" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10.5" font-weight="500" fill="#202124">Versioned psp-ref-db-&lt;ts&gt; • 2,000 GiB • 1,200 MiB/s (~$304/mo)</text>
+    <text x="980" y="540" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10.5" font-weight="400" fill="#3C4043">Concurrent multi-VM attach (ro,noload) • Up to ~735 MiB/s read</text>
+
+    <!-- Internal arrow: Cloud Batch MSA Workers -> Zonal Hyperdisk ML -->
+    <line x1="1172" y1="436" x2="1172" y2="462" stroke="#34A853" stroke-width="2" />
+    <polygon points="1166,460 1172,470 1178,460" fill="#34A853" />
+    <text x="1182" y="457" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10.5" font-weight="600" fill="#137333">Read-only attach</text>
+  </g>
+
+  <!-- Agent -> Gemini Platform connector -->
+  <line x1="610" y1="232" x2="610" y2="264" stroke="#1A73E8" stroke-width="2" />
+  <polygon points="604,262 610,272 616,262" fill="#1A73E8" />
+  <text x="620" y="256" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10.5" font-weight="600" fill="#1A73E8">Submit KFP v2 / Endpoint</text>
+
+  <!-- KFP Control Plane -> Cloud Batch MSA Workers connector -->
+  <line x1="865" y1="352" x2="957" y2="352" stroke="#00897B" stroke-width="2" />
+  <polygon points="955,346 965,352 955,358" fill="#00897B" />
+  <rect x="887" y="335" width="56" height="14" rx="3" fill="#FFFFFF" />
+  <text x="915" y="345" text-anchor="middle" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#00695C">Batch API</text>
+  <rect x="887" y="357" width="56" height="14" rx="3" fill="#FFFFFF" />
+  <text x="915" y="367" text-anchor="middle" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10" font-weight="500" fill="#5F6368">create·poll</text>
+
+  <!-- ==================== ROW 3: ANALYSIS, CLOUD STORAGE & DB HYDRATION ==================== -->
+  <!-- Box 1: Parallel Post-Prediction Analysis -->
+  <g id="row3-analysis">
+    <rect x="40" y="618" width="380" height="136" rx="12" fill="#FFFDF5" stroke="#F9AB00" stroke-width="1.5" />
+    <rect x="40" y="618" width="380" height="5" rx="2.5" fill="#FBBC04" />
+    <text x="56" y="644" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="12" font-weight="700" fill="#B06000" letter-spacing="0.3">PARALLEL POST-PREDICTION ANALYSIS</text>
+    <rect x="312" y="629" width="94" height="18" rx="9" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1" />
+    <text x="359" y="641" text-anchor="middle" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="9.5" font-weight="700" fill="#B06000">Cloud Run Jobs</text>
+    <text x="56" y="668" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10.5" font-weight="400" fill="#3C4043">• Metrics for all 5 models (pLDDT, PAE/PDE, ipTM)</text>
+    <text x="56" y="688" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10.5" font-weight="400" fill="#3C4043">• Per-residue plots, heatmaps &amp; summary.json</text>
+    <text x="56" y="708" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10.5" font-weight="400" fill="#3C4043">• Multimodal Gemini Expert Analysis (8-section)</text>
+    <text x="56" y="728" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10.5" font-weight="400" fill="#3C4043">• Served directly to 3D Structure Viewer</text>
+  </g>
+
+  <!-- Box 2: Cloud Storage (GCS) -->
+  <g id="row3-gcs">
+    <rect x="456" y="618" width="449" height="136" rx="12" fill="#F8FAFD" stroke="#4285F4" stroke-width="1.5" />
+    <rect x="456" y="618" width="449" height="5" rx="2.5" fill="#4285F4" />
+    <text x="472" y="642" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="12.5" font-weight="700" fill="#174EA6" letter-spacing="0.3">CLOUD STORAGE (GCS)</text>
+    <text x="893" y="642" text-anchor="end" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10.5" font-weight="400" fill="#5F6368">Canonical Source of Truth &amp; Artifacts</text>
+
+    <rect x="468" y="654" width="207" height="88" rx="8" fill="#FFFFFF" stroke="#AECBFA" stroke-width="1.2" />
+    <text x="478" y="672" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="11.5" font-weight="700" fill="#174EA6">Outputs &amp; Caches</text>
+    <text x="478" y="689" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10" font-weight="400" fill="#3C4043">• Pipeline &amp; AF3 outputs</text>
+    <text x="478" y="703" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10" font-weight="400" fill="#3C4043">• Shared MSA &amp; feature caches</text>
+    <text x="478" y="717" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10" font-weight="400" fill="#3C4043">• Matched templates.tar</text>
+    <text x="478" y="731" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10" font-weight="400" fill="#3C4043">• V4 signed ZIP bundles</text>
+
+    <rect x="686" y="654" width="207" height="88" rx="8" fill="#FFFFFF" stroke="#A8DAB5" stroke-width="1.2" />
+    <text x="696" y="672" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="11.5" font-weight="700" fill="#137333">Databases &amp; Weights</text>
+    <text x="696" y="692" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10" font-weight="400" fill="#3C4043">• Canonical MSA/template DBs</text>
+    <text x="696" y="710" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10" font-weight="400" fill="#3C4043">• GPU weights &amp; CCD/mols.tar</text>
+    <text x="696" y="728" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10" font-weight="400" fill="#3C4043">• Optional diskless core mode</text>
+  </g>
+
+  <!-- Box 3: DB Ingestion & Blue/Green Hydration -->
+  <g id="row3-hydration">
+    <rect x="945" y="618" width="455" height="136" rx="12" fill="#F4FBF6" stroke="#34A853" stroke-width="1.5" />
+    <rect x="945" y="618" width="455" height="5" rx="2.5" fill="#34A853" />
+    <text x="961" y="644" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="12" font-weight="700" fill="#137333" letter-spacing="0.3">DB INGESTION &amp; HYDRATION</text>
+    <rect x="1296" y="629" width="88" height="18" rx="9" fill="#E6F4EA" stroke="#34A853" stroke-width="1" />
+    <text x="1340" y="641" text-anchor="middle" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="9.5" font-weight="700" fill="#137333">Cloud Batch</text>
+    <text x="961" y="671" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10.5" font-weight="400" fill="#3C4043">• --steps data/convert: Parallel downloads &amp; MMseqs2 -&gt; GCS</text>
+    <text x="961" y="694" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10.5" font-weight="400" fill="#3C4043">• --steps hydrate: Syncs GCS -&gt; ext4 (~625 MiB/s)</text>
+    <text x="961" y="717" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10.5" font-weight="400" fill="#3C4043">• Seals READ_ONLY_MANY, promotes active &amp; prunes retired disks</text>
+  </g>
+
+  <!-- Row 2 <-> Row 3 Connectors (zero crossings) -->
+  <!-- Serverless GPU Predict -> Parallel Analysis -->
+  <line x1="230" y1="574" x2="230" y2="610" stroke="#F9AB00" stroke-width="2" />
+  <polygon points="224,608 230,618 236,608" fill="#F9AB00" />
+  <text x="238" y="600" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10.5" font-weight="600" fill="#B06000">Outputs</text>
+
+  <!-- Serverless GPU Predict <-> GCS -->
+  <line x1="520" y1="582" x2="520" y2="610" stroke="#4285F4" stroke-width="2" />
+  <polygon points="514,584 520,574 526,584" fill="#4285F4" />
+  <polygon points="514,608 520,618 526,608" fill="#4285F4" />
+  <text x="528" y="600" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10.5" font-weight="600" fill="#174EA6">Weights &amp; MSAs</text>
+
+  <!-- AlphaFold 3 -> GCS -->
+  <line x1="733" y1="574" x2="733" y2="610" stroke="#1A73E8" stroke-width="2" />
+  <polygon points="727,608 733,618 739,608" fill="#1A73E8" />
+  <text x="741" y="600" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10.5" font-weight="600" fill="#174EA6">AF3 Results</text>
+
+  <!-- Cloud Batch MSA Workers <-> GCS (routed cleanly in the x=885..945 channel) -->
+  <polyline points="957,412 922,412 922,596 878,596 878,610" fill="none" stroke="#00897B" stroke-width="2" />
+  <polygon points="955,406 965,412 955,418" fill="#00897B" />
+  <polygon points="872,608 878,618 884,608" fill="#00897B" />
+  <rect x="897" y="497" width="50" height="28" rx="4" fill="#FFFFFF" stroke="#B2DFDB" stroke-width="1" />
+  <text x="922" y="510" text-anchor="middle" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="9.5" font-weight="700" fill="#00695C">GCS</text>
+  <text x="922" y="521" text-anchor="middle" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="9.5" font-weight="700" fill="#00695C">Caches</text>
+
+  <!-- Parallel Analysis <-> GCS -->
+  <line x1="428" y1="686" x2="448" y2="686" stroke="#5F6368" stroke-width="2" />
+  <polygon points="430,680 420,686 430,692" fill="#5F6368" />
+  <polygon points="446,680 456,686 446,692" fill="#5F6368" />
+
+  <!-- GCS <-> DB Ingestion & Hydration -->
+  <line x1="913" y1="686" x2="937" y2="686" stroke="#34A853" stroke-width="2" />
+  <polygon points="915,680 905,686 915,692" fill="#34A853" />
+  <polygon points="935,680 945,686 935,692" fill="#34A853" />
+
+  <!-- DB Ingestion & Hydration -> Zonal Hyperdisk ML -->
+  <line x1="1172" y1="618" x2="1172" y2="566" stroke="#34A853" stroke-width="2" />
+  <polygon points="1166,568 1172,558 1178,568" fill="#34A853" />
+  <rect x="1178" y="582" width="96" height="16" rx="3" fill="#FFFFFF" />
+  <text x="1182" y="594" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="10.5" font-weight="600" fill="#137333">Seal &amp; promote</text>
+
+  <!-- ==================== ROW 4: INFRASTRUCTURE, CI/CD & SECURITY ==================== -->
+  <g id="row4-infra">
+    <rect x="40" y="784" width="1360" height="108" rx="12" fill="#F8F9FA" stroke="#DADCE0" stroke-width="1.5" />
+    <text x="56" y="804" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="11.5" font-weight="700" fill="#3C4043" letter-spacing="0.4">PLATFORM INFRASTRUCTURE, CI/CD &amp; SECURITY</text>
+
+    <rect x="56" y="814" width="432" height="66" rx="8" fill="#FFFFFF" stroke="#DADCE0" stroke-width="1.2" />
+    <text x="72" y="839" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="12.5" font-weight="700" fill="#202124">Cloud Build &amp; Artifact Registry</text>
+    <text x="72" y="860" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="11" font-weight="400" fill="#5F6368">8 non-root images • batch-launcher • portable scripts/ci/</text>
+
+    <rect x="504" y="814" width="432" height="66" rx="8" fill="#FFFFFF" stroke="#DADCE0" stroke-width="1.2" />
+    <text x="520" y="839" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="12.5" font-weight="700" fill="#202124">Terraform (Infrastructure as Code)</text>
+    <text x="520" y="860" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="11" font-weight="400" fill="#5F6368">Private VPC + Cloud NAT • GCS • Cloud Run • optional AF3</text>
+
+    <rect x="952" y="814" width="432" height="66" rx="8" fill="#FFFFFF" stroke="#DADCE0" stroke-width="1.2" />
+    <text x="968" y="839" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="12.5" font-weight="700" fill="#202124">Least-Privilege IAM &amp; Shielded VMs</text>
+    <text x="968" y="860" font-family="Roboto, Arial, Helvetica, sans-serif" font-size="11" font-weight="400" fill="#5F6368">7 isolated service accounts • least-privilege RBAC • core mode</text>
+  </g>
+</svg>

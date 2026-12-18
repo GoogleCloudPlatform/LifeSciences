@@ -289,7 +289,7 @@ GCS_SOURCE_BUCKET=SOURCE_PROJECT-foldrun-gdbs ./deploy-all.sh YOUR_PROJECT_ID
 | VPC + Subnet + Cloud NAT | `foldrun-network` | Private network with outbound internet (**Zero PSA peering**) |
 | Zonal Hyperdisk ML *(outside Terraform)* | `psp-ref-db-<YYYYMMDD-HHMMSS>` | Versioned `READ_ONLY_MANY` reference database volume in `GCP_ZONE` (default `2,000 GiB`, `1,200 MiB/s`, `~$304/mo`), managed by `--steps hydrate` |
 | GCS Bucket | `{project}-foldrun-data` | Pipeline outputs, AF3 results, cross-model GCS MSA/feature caches, analysis bundles |
-| GCS Bucket | `{project}-foldrun-gdbs` | Canonical genetic databases, model weights, Boltz-2 `mols.tar`, AF3 630 GB MSA bundle, Hyperdisk ML hydration source |
+| GCS Bucket | `{project}-foldrun-gdbs` | Canonical genetic databases, model weights, Boltz-2 `mols.tar`, Hyperdisk ML hydration source |
 | Artifact Registry | `foldrun-repo` | Container images (`batch-launcher`, model components, viewer, analysis) |
 | Vertex AI Endpoint | `alphafold3-endpoint` | Managed AlphaFold 3 endpoint (`a3-highgpu-1g` H100 80GB, scales to `$0.00/hr` when idle) |
 | Cloud Run Service | `foldrun-viewer` | 3D structure viewer (IAP-secured, AF2 + AF3 + OF3 + Boltz-2 + ESMFold 2) |

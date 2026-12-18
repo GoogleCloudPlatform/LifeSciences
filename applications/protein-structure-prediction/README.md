@@ -28,7 +28,7 @@
 - **A2A**: Native Agent-to-Agent protocol integration for agent interoperability
 - **AI**: Gemini 3.8 Flash (agent orchestration) & Gemini 4 Argon (multimodal structural expert analysis)
 - **Compute**: Agent Platform Pipelines (KFP v2), Vertex AI Dedicated Endpoints (`a3-highgpu-1g` H100 80GB), Cloud Run, Cloud Batch
-- **Storage**: GCS (artifacts, V4 signed bundles, canonical reference databases, model weights, AF3 630 GB MSA bundle), Zonal Hyperdisk ML (`READ_ONLY_MANY`, ~$304/mo, Zero Filestore / Zero PSA)
+- **Storage**: GCS (artifacts, V4 signed bundles, canonical reference databases, model weights), Zonal Hyperdisk ML (`READ_ONLY_MANY`, ~$304/mo, Zero Filestore / Zero PSA)
 - **Infrastructure**: Terraform, Cloud Build
 - **Language**: Python 3.13+
 
@@ -507,7 +507,7 @@ Or check the [Cloud Batch console](https://console.cloud.google.com/batch/jobs).
 | VPC + Subnet + Cloud NAT | `foldrun-network` | Private network for Cloud Batch + Cloud Run (**Zero PSA peering**) |
 | Zonal Hyperdisk ML *(managed via `--steps hydrate`)* | `psp-ref-db-<YYYYMMDD-HHMMSS>` | Versioned `READ_ONLY_MANY` reference database disk in `GCP_ZONE` (`2,000 GiB`, `1,200 MiB/s`, `~$304/mo`) |
 | GCS Bucket | `{project}-foldrun-data` | Pipeline outputs, AF3 results, cross-model GCS MSA/feature caches, analysis bundles |
-| GCS Bucket | `{project}-foldrun-gdbs` | Canonical genetic databases, GPU model weights, Boltz-2 `mols.tar`, AF3 630 GB MSA bundle |
+| GCS Bucket | `{project}-foldrun-gdbs` | Canonical genetic databases, GPU model weights, Boltz-2 `mols.tar`, Hyperdisk ML hydration source |
 | Artifact Registry | `foldrun-repo` | Container images (`batch-launcher`, model components, viewer, analysis) |
 | Vertex AI Endpoint | `alphafold3-endpoint` | Managed AlphaFold 3 endpoint (`a3-highgpu-1g` H100 80GB, scales to `$0.00/hr` when idle) |
 | Cloud Run Service | `foldrun-viewer` | 3D structure viewer (AF2 + AF3 + OF3 + Boltz-2 + ESMFold 2) |
@@ -535,7 +535,7 @@ uv run adk web foldrun_app
 | Component | Estimated Cost |
 |-----------|---------------|
 | Zonal Hyperdisk ML (`2,000 GiB`, `1,200 MiB/s`) | ~$304/mo |
-| GCS (~1TB canonical databases + AF3 630 GB MSA tar.gz) | ~$25/mo |
+| GCS (~1TB canonical databases & model weights) | ~$20/mo |
 | Artifact Registry (~16GB) | ~$2/mo |
 | Agent Runtime (idle) | ~$0 (pay per query) |
 | Cloud Run (viewer, idle) | ~$0 (scale to zero) |
@@ -646,17 +646,19 @@ protein-structure-prediction/
 
 ## Architecture
 
+![Protein Structure Prediction Architecture](img/architecture.svg)
+
 ```
-                      ┌──────────────────┐
-   A2A clients ──→    │  foldrun-agent   │ ← Exposes native A2A endpoints (/api/a2a/foldrun_app)
-                      │  (Agent Runtime)  │   Conversational AI (Gemini + 36 Tools across 4 Models)
-                      └───────┬──────────┘
-                              │ Native tool calls
-        ├──→ Agent Platform Pipelines  ← AF2 + AF3 (4-stage KFP) + OF3 + Boltz-2 orchestration
-        ├──→ Vertex AI H100 Endpoint   ← AlphaFold 3 (a3-highgpu-1g + 630 GB NVMe MSA + 20m auto-drain)
-        ├──→ Cloud Batch               ← Genetic database downloads
-        ├──→ Cloud Run Jobs            ← Parallel analysis + Gemini 4 Argon multimodal expert analysis
-        └──→ Cloud Run Service         ← Interactive 3D viewer & V4 signed ZIP bundle downloads
+                      ┌───────────────────────────────────────┐
+   A2A clients ──→    │  Protein Structure Prediction Agent   │ ← Native A2A (/api/a2a/foldrun_app)
+                      │  (Gemini Platform Agent Runtime)      │   Conversational AI (Gemini + 5 Models)
+                      └──────────────────┬────────────────────┘
+                                         │ Native tool calls
+        ├──→ Gemini Platform Pipelines   ← AF2 + AF3 (4-stage KFP) + OF3 + Boltz-2 + ESMFold 2
+        ├──→ Gemini Platform H100 Endpoint ← AlphaFold 3 (a3-highgpu-1g + 630 GB NVMe MSA + 20m auto-drain)
+        ├──→ Cloud Batch                 ← CPU/GPU MSA (Zonal Hyperdisk ML) & DB downloads/hydration
+        ├──→ Cloud Run Jobs              ← Parallel analysis + Gemini multimodal expert analysis
+        └──→ Cloud Run Service           ← Interactive 3D viewer & V4 signed ZIP bundle downloads
 ```
 
 ## Why Self-Hosted Agentic Prediction vs ColabFold / Public Servers
