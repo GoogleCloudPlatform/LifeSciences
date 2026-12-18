@@ -90,6 +90,7 @@ HOST_QPS: dict[str, float] = {
     # ── Other ────────────────────────────────────────────────────────
     "www.inbirg.com": 2.0,  # disignatlas=2
     "patents.google.com": 0.5,  # patent=0.5
+    "ops.epo.org": 0.5,  # epo_ops baseline (30/min); X-Throttling-Control may throttle lower
     "askcos.mit.edu": 1.0,  # retro=1
 }
 

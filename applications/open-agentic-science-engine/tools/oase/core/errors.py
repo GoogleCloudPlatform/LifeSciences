@@ -101,6 +101,17 @@ class EndpointUnavailable(OASEError):
 
     exit_code = 7
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        remedy: str | None = None,
+        detail: str | None = None,
+        status_code: int | None = None,
+    ):
+        super().__init__(message, remedy=remedy, detail=detail)
+        self.status_code = status_code
+
 
 class DependencyError(OASEError):
     """A required binary or Python package is not installed."""

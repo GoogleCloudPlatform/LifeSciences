@@ -738,6 +738,40 @@ def _check_credentials(report: Report) -> None:
             kind=HOUSEKEEPING,
         )
 
+    # --- EPO OPS credentials: optional OAuth2 pair for --source epo-ops ---
+    from ..core.epo_ops import (
+        CONSUMER_KEY_ENV,
+        CONSUMER_SECRET_ENV,
+        missing_credentials,
+    )
+
+    missing_epo = missing_credentials()
+    if not missing_epo:
+        report.add(
+            "credential EPO_OPS",
+            OK,
+            "present — enables `oase patent search --source epo-ops`",
+        )
+    elif len(missing_epo) == 1:
+        missing = missing_epo[0]
+        report.add(
+            "credential EPO_OPS",
+            WARN,
+            f"incomplete — {missing} is not set; `--source epo-ops` requires both",
+            f"set {missing} (https://developers.epo.org/) alongside the paired variable",
+            kind=CAPABILITY,
+        )
+    else:
+        report.add(
+            "credential EPO_OPS",
+            WARN,
+            "not set — `oase patent search` defaults to Google Patents (preliminary); "
+            "`--source epo-ops` is unavailable without both variables",
+            f"set {CONSUMER_KEY_ENV} and {CONSUMER_SECRET_ENV} "
+            "(https://developers.epo.org/)",
+            kind=CAPABILITY,
+        )
+
     # --- GCP credentials: try ADC resolution ---
     if os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"):
         report.add(

@@ -22,12 +22,39 @@
 
 from __future__ import annotations
 
+import json
+import time
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
+from urllib.parse import quote
 
 from oase.core import http
 from oase.core.errors import EndpointError, EndpointUnavailable
 from oase.core.http import _sanitize_text, _sanitize_url
+
+
+class _ChunkedResp:
+    """Streaming response fake whose ``.text`` reflects bytes drained so far."""
+
+    def __init__(self, status: int, data: bytes, headers=None, chunk_limit: int = 256):
+        self.status_code = status
+        self.headers = headers or {}
+        self._raw = data
+        self._content = b""
+        self._chunk_limit = chunk_limit
+
+    @property
+    def text(self) -> str:
+        return self._content.decode("utf-8", errors="replace")
+
+    def iter_content(self, chunk_size: int = 8192):
+        step = min(chunk_size, self._chunk_limit)
+        for i in range(0, len(self._raw), step):
+            yield self._raw[i : i + step]
+
+    def close(self) -> None:
+        pass
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -302,6 +329,58 @@ class TestSanitizeUrl(unittest.TestCase):
         url = "https://api.example.com/data?format=json&limit=10"
         self.assertEqual(_sanitize_url(url), url)
 
+    def test_query_subdelimiters_and_oauth_params_redacted(self):
+        cleaned = _sanitize_url(
+            "https://api.ex.com/x?secret=cs_3,part2;s3's4)&x-api-key=xk1"
+            "&x-goog-api-key=xg2&consumer_secret=cs9&keep=ok#frag"
+        )
+        for leaked in ("cs_3", "part2", "s3", "s4", "xk1", "xg2", "cs9"):
+            self.assertNotIn(leaked, cleaned)
+        self.assertIn("keep=ok#frag", cleaned)
+
+    def test_authority_at_sign_in_password_redacted(self):
+        cleaned = _sanitize_url("https://user:p@ss@host.example:8443/path")
+        self.assertEqual(cleaned, "https://host.example:8443/path")
+
+    def test_authority_redacted_for_protocol_relative_ctrl_chars_and_malformed_urls(
+        self,
+    ):
+        cases = [
+            (
+                "//user:secret@example.com/cb?next=https://other.example",
+                "//example.com/cb?next=https://other.example",
+            ),
+            (
+                "//user:secret@example.com/cb?next=https://a@other.example",
+                "//example.com/cb?next=https://a@other.example",
+            ),
+            (
+                "https://user:secret\t\t\t\t\t@a.co/path",
+                "https://a.co/path",
+            ),
+            (
+                "https://u:p@ss\r\n\r\n\r\n@a.co/path",
+                "https://a.co/path",
+            ),
+            (
+                "http:/\n/user:secret@a.co/path",
+                "http:/\n/a.co/path",
+            ),
+            (
+                "https://user:p[ass@proxy:8080/path",
+                "https://proxy:8080/path",
+            ),
+            (
+                "https://user:secret@evil\uff0ecom/path",
+                "https://evil\uff0ecom/path",
+            ),
+            ("mailto:user@example.com", "mailto:user@example.com"),
+            ("/path/to/file@2x.png", "/path/to/file@2x.png"),
+        ]
+        for raw, expected in cases:
+            with self.subTest(url=raw):
+                self.assertEqual(_sanitize_url(raw), expected)
+
 
 class TestSanitizeText(unittest.TestCase):
     """_sanitize_text must redact credentials in free-form error bodies."""
@@ -323,6 +402,103 @@ class TestSanitizeText(unittest.TestCase):
         body = '{"error": "invalid request", "url": "https://api.ex.com/x?access_token=LEAKED"}'
         result = _sanitize_text(body)
         self.assertNotIn("LEAKED", result)
+
+    def test_auth_headers_and_json_secrets_redacted(self):
+        body = (
+            "Authorization: Bearer tok_live_12345 Basic dXNlcjpwYXNz "
+            '{"access_token": "tok_json_999", "client_secret":"sec_xyz", '
+            '"code": "CLIENT.InvalidAccessToken"} client_secret=form_sec'
+        )
+        result = _sanitize_text(body)
+        for secret in (
+            "tok_live_12345",
+            "dXNlcjpwYXNz",
+            "tok_json_999",
+            "sec_xyz",
+            "form_sec",
+        ):
+            self.assertNotIn(secret, result)
+        self.assertIn("CLIENT.InvalidAccessToken", result)
+
+    def test_extra_oauth_keys_escaped_json_and_punctuation_redacted(self):
+        body = (
+            "Authorization: Bearer abc:def "
+            '{"client_id": "cid_1", "consumer_key": "ck_2", '
+            '"consumer_secret": "cs_3,part2", "accessToken": "at_tok\\"4", '
+            '"oauth_token": "ot_5", "authorization": "Bearer nested_6"} '
+            '"{\\"access_token\\": \\"escaped_7\\"}" '
+            "(Caused by ProxyError: https://puser:ppass@proxy:8080/path?token=q8)"
+        )
+        result = _sanitize_text(body)
+        for secret in (
+            "abc:def",
+            "cid_1",
+            "ck_2",
+            "cs_3",
+            "part2",
+            "at_tok",
+            "ot_5",
+            "nested_6",
+            "escaped_7",
+            "puser",
+            "ppass",
+            "q8",
+        ):
+            self.assertNotIn(secret, result)
+        self.assertIn("proxy:8080/path", result)
+        self.assertTrue(result.endswith(")"))
+
+    def test_literal_secret_raw_url_and_json_variants_redacted(self):
+        secret = 'sec/val+1=2"q'
+        for variant in (secret, quote(secret, safe=""), r"sec/val+1=2\"q"):
+            scrubbed = _sanitize_text(f"err {variant} end", secrets=(secret,))
+            self.assertNotIn("sec/val", scrubbed)
+            self.assertNotIn("sec%2Fval", scrubbed)
+            self.assertIn("<REDACTED>", scrubbed)
+
+    def test_overlapping_literal_secrets_and_linear_time_kmp(self):
+        self.assertEqual(_sanitize_text("ababa", secrets=("aba",)), "<REDACTED>")
+        self.assertEqual(_sanitize_text("aaaaa", secrets=("aaa",)), "<REDACTED>")
+        self.assertEqual(
+            _sanitize_text("abaxaba", secrets=("aba",)), "<REDACTED>x<REDACTED>"
+        )
+        self.assertEqual(
+            _sanitize_text("abcxabc", secrets=("abc",)), "<REDACTED>x<REDACTED>"
+        )
+        t0 = time.monotonic()
+        scrubbed = _sanitize_text("a" * 65536, secrets=("a" * 8192,))
+        self.assertEqual(scrubbed, "<REDACTED>")
+        self.assertLess(time.monotonic() - t0, 0.5)
+
+    def test_escaped_json_inner_quote_and_truncated_embedded_json_redacted(self):
+        double_encoded = json.dumps(
+            {"upstream": json.dumps({"access_token": 'abc"def', "ok": 1})}
+        )
+        scrubbed = _sanitize_text(double_encoded)
+        self.assertNotIn("abc", scrubbed)
+        self.assertNotIn("def", scrubbed)
+        self.assertIn(r"\"ok\": 1", scrubbed)
+
+        with_backslash = json.dumps(
+            {"upstream": json.dumps({"access_token": "abc\\", "ok": 2})}
+        )
+        scrubbed_bs = _sanitize_text(with_backslash)
+        self.assertNotIn("abc", scrubbed_bs)
+        self.assertIn(r"\"ok\": 2", scrubbed_bs)
+
+        truncated = '{"upstream": "{\\"access_token\\": \\"SUPERSECRET"}'
+        scrubbed_trunc = _sanitize_text(truncated)
+        self.assertNotIn("SUPERSECRET", scrubbed_trunc)
+        self.assertEqual(
+            scrubbed_trunc, '{"upstream": "{\\"access_token\\": \\"<REDACTED>"}'
+        )
+
+    def test_escaped_json_and_quoted_regex_linear_time(self):
+        for rem in range(4):
+            payload = '"{\\"access_token\\": \\"' + ("\\" * (20_000 + rem)) + '"'
+            t0 = time.monotonic()
+            self.assertIn("<REDACTED>", _sanitize_text(payload))
+            self.assertLess(time.monotonic() - t0, 0.5)
 
 
 class TestErrorBodySanitization(unittest.TestCase):
@@ -377,6 +553,211 @@ class TestErrorBodySanitization(unittest.TestCase):
 
         self.assertNotIn("pwd", ctx.exception.detail or "")
         self.assertNotIn("user:", ctx.exception.detail or "")
+        self.assertEqual(ctx.exception.status_code, 503)
+
+    def test_secret_across_truncation_boundary_redacted(self):
+        prefix = "x" * 490
+        error_body = f'{prefix} "access_token": "SUPERSECRETVALUE123456"'.encode()
+        resp = _make_response(status_code=403, content=error_body)
+        with patch.object(http, "requests") as mock_lib:
+            mock_lib.request.return_value = resp
+            with self.assertRaises(EndpointError) as ctx:
+                http.request("GET", "https://example.com/api", qps=0)
+        self.assertNotIn("SUPER", ctx.exception.detail or "")
+
+    def test_bare_secret_straddling_500_cutoff_redacted(self):
+        secret = "bare_secret_straddle_token"
+        body = (("x" * 490) + secret + " end").encode("utf-8")
+        with patch.object(http, "requests") as mock_lib, patch("time.sleep"):
+            mock_lib.request.return_value = _ChunkedResp(500, body)
+            with self.assertRaises(EndpointUnavailable) as ctx:
+                http.request(
+                    "GET",
+                    "https://example.com/api",
+                    qps=0,
+                    max_attempts=1,
+                    secrets=(secret,),
+                )
+        self.assertNotIn(secret[:10], ctx.exception.detail or "")
+
+    def test_transport_exception_and_retry_after_sanitized(self):
+        with patch.object(http, "requests") as mock_lib, patch("time.sleep"):
+            mock_lib.request.side_effect = ValueError(
+                "InvalidHeader: 'Bearer tok_hdr_secret' via (https://u:p@proxy:8080)"
+            )
+            with self.assertRaises(EndpointUnavailable) as ctx:
+                http.request("GET", "https://example.com/api", qps=0, max_attempts=1)
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.status_code)
+        detail = ctx.exception.detail or ""
+        self.assertNotIn("tok_hdr_secret", detail)
+        self.assertNotIn("u:p", detail)
+
+        resp = _ChunkedResp(
+            503, b"busy", headers={"Retry-After": "10; Bearer leaked_retry_tok"}
+        )
+        with patch.object(http, "requests") as mock_lib, patch("time.sleep"):
+            mock_lib.request.return_value = resp
+            with self.assertRaises(EndpointUnavailable) as ctx2:
+                http.request("GET", "https://example.com/api", qps=0, max_attempts=1)
+        self.assertNotIn("leaked_retry_tok", ctx2.exception.remedy or "")
+
+    def test_retry_after_capped_and_non_ascii_fallback(self):
+        for header_val, expected_delay in (
+            ("999999999", 60.0),
+            ("9" * 400, 60.0),
+            ("15", 15.0),
+            ("\u00b2", 2.0),
+            ("a" * 200_000, 2.0),
+        ):
+            with (
+                patch.object(http, "requests") as mock_lib,
+                patch("time.sleep") as mock_sleep,
+            ):
+                mock_lib.request.side_effect = [
+                    _make_response(
+                        status_code=429,
+                        content=b"slow",
+                        headers={"Retry-After": header_val},
+                    ),
+                    _make_response(status_code=429, content=b"slow"),
+                ]
+                with self.assertRaises(EndpointUnavailable):
+                    http.request(
+                        "GET", "https://example.com/api", qps=0, max_attempts=2
+                    )
+            self.assertEqual(mock_sleep.call_args_list, [call(expected_delay)])
+
+    def test_content_length_error_uses_bounded_integer(self):
+        resp = _make_response(status_code=200, headers={"Content-Length": "9" * 200})
+        with patch.object(http, "requests") as mock_lib:
+            mock_lib.request.return_value = resp
+            with self.assertRaises(EndpointError) as ctx:
+                http.request("GET", "https://example.com/api", qps=0)
+        self.assertEqual(ctx.exception.detail, f"Content-Length: {'9' * 64}")
+
+    def test_control_chars_stripped_from_error_detail_and_remedy(self):
+        secret = "tab\tsec_val"
+        payload = f"bad \x1b[31m{secret}\r\n\x00end".encode()
+        with patch.object(http, "requests") as mock_lib, patch("time.sleep"):
+            mock_lib.request.return_value = _ChunkedResp(
+                503, payload, headers={"Retry-After": "5\x1b[2J\r\n"}
+            )
+            with self.assertRaises(EndpointUnavailable) as ctx:
+                http.request(
+                    "GET",
+                    "https://example.com/api",
+                    qps=0,
+                    max_attempts=1,
+                    secrets=(secret,),
+                )
+        for text in (ctx.exception.detail or "", ctx.exception.remedy or ""):
+            for ch in ("\x1b", "\r", "\n", "\x00", "sec_val"):
+                self.assertNotIn(ch, text)
+
+    def test_whitespace_only_retry_after_uses_generic_remedy(self):
+        with patch.object(http, "requests") as mock_lib, patch("time.sleep"):
+            mock_lib.request.return_value = _ChunkedResp(
+                503, b"busy", headers={"Retry-After": "\x1b\r\n"}
+            )
+            with self.assertRaises(EndpointUnavailable) as ctx:
+                http.request("GET", "https://example.com/api", qps=0, max_attempts=1)
+        remedy = ctx.exception.remedy or ""
+        self.assertNotIn("retry after", remedy)
+        self.assertIn("retry later", remedy)
+
+    def test_truncated_url_authority_redacted_when_prefix_shrinks(self):
+        body = b"\n" * 1979 + b"https://admin:supersecret@proxy:8080"
+        with patch.object(http, "requests") as mock_lib:
+            mock_lib.request.return_value = _ChunkedResp(403, body, chunk_limit=10_000)
+            with self.assertRaises(EndpointError) as ctx:
+                http.request("GET", "https://example.com/api", qps=0)
+        detail = ctx.exception.detail or ""
+        self.assertNotIn("admin", detail)
+        self.assertNotIn("supersecret", detail)
+        self.assertIn("https://<REDACTED>", detail)
+
+        padded_body = b"\n" * 2019 + b"https://admin:supersecret@proxy:8080"
+        with patch.object(http, "requests") as mock_lib:
+            mock_lib.request.return_value = _ChunkedResp(
+                403, padded_body, chunk_limit=10_000
+            )
+            with self.assertRaises(EndpointError) as ctx2:
+                http.request(
+                    "GET", "https://example.com/api", qps=0, secrets=("x" * 10,)
+                )
+        detail2 = ctx2.exception.detail or ""
+        self.assertNotIn("admin", detail2)
+        self.assertNotIn("supersecret", detail2)
+
+        for raw in (
+            "\n" * 4071 + "https://admin:supersecret@proxy:8080",
+            "\n" * 4082 + "https://admin:supersecret@proxy:8080",
+            "\n" * 4074 + "https://admin:p@ssword@proxy:8080/path",
+            "\n" * 4080 + "https://admin:p@ssword@proxy:8080/path",
+        ):
+            scrubbed = http.scrub_bounded(raw, limit=500)
+            for leaked in ("admin", "supersecret", "ssword", "p@"):
+                self.assertNotIn(leaked, scrubbed)
+
+        bearer_body = (
+            b"Bearer " + b"x" * 1974 + b" https://admin:p@ssword@proxy:8080/path"
+        )
+        with patch.object(http, "requests") as mock_lib:
+            mock_lib.request.return_value = _ChunkedResp(
+                403, bearer_body, chunk_limit=10_000
+            )
+            with self.assertRaises(EndpointError) as ctx3:
+                http.request("GET", "https://example.com/api", qps=0)
+        self.assertNotIn("ssword", ctx3.exception.detail or "")
+        self.assertIn("https://<REDACTED>", ctx3.exception.detail or "")
+
+    def test_retry_after_remedy_accepts_only_bounded_ascii_integers(self):
+        for header, expected_sub, forbidden_sub in (
+            ("300", "retry after 300s", "retry later"),
+            ("0", "retry after 0s", "retry later"),
+            ("Wed, 21 Oct 2026 07:28:00 GMT", "retry later", "GMT"),
+            ("10; run rm -rf /", "retry later", "rm -rf"),
+            ("9" * 400, "retry later", "retry after"),
+        ):
+            with (
+                self.subTest(header=header[:24]),
+                patch.object(http, "requests") as mock_lib,
+                patch("time.sleep"),
+            ):
+                mock_lib.request.return_value = _ChunkedResp(
+                    503, b"busy", headers={"Retry-After": header}
+                )
+                with self.assertRaises(EndpointUnavailable) as ctx:
+                    http.request(
+                        "GET", "https://example.com/api", qps=0, max_attempts=1
+                    )
+            remedy = ctx.exception.remedy or ""
+            self.assertIn(expected_sub, remedy)
+            self.assertNotIn(forbidden_sub, remedy)
+
+    def test_x_prefixed_auth_headers_and_proxy_authorization_redacted(self):
+        text = (
+            "X-Auth-Token: t1, X-Access-Token=t2, X-Session-Token: t3, "
+            "X-Api-Secret=s4, X-Client-Secret: s5, X-Consumer-Key=k6, "
+            "X-Consumer-Secret: s7, Proxy-Authorization: Digest_cred8, "
+            "page_token=keep_cursor"
+        )
+        scrubbed = _sanitize_text(text)
+        for leaked in ("t1", "t2", "t3", "s4", "s5", "k6", "s7", "Digest_cred8"):
+            self.assertNotIn(leaked, scrubbed)
+        self.assertIn("page_token=keep_cursor", scrubbed)
+
+        self.assertEqual(
+            http.scrub_bounded(
+                "\n" * 4071 + "https://example.com/api/v1/extra", limit=500
+            ),
+            " https://example.com/api/v",
+        )
+        self.assertEqual(
+            http.scrub_bounded("see https://example.com", limit=500),
+            "see https://example.com",
+        )
 
 
 if __name__ == "__main__":

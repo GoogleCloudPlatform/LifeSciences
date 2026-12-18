@@ -51,7 +51,6 @@ Usage with the patent tool::
 from __future__ import annotations
 
 import datetime
-import json
 import re
 from pathlib import Path
 from typing import Any
@@ -66,13 +65,29 @@ from ..common import (
     output_options,
     pass_state,
 )
-from ..core import provenance
-from ..core.errors import ArtifactError, SchemaError
+from ..core import http, provenance
+from ..core.errors import SchemaError
 from ..core.output import warn
-from .patent import coverage_limit_clauses, coverage_relays
+from .patent import (
+    DEFAULT_SOURCE,
+    EPO_OPS_SOURCE,
+    PATENT_SOURCES,
+    assignee_label,
+    check_confined_path,
+    coverage_limit_clauses,
+    coverage_relays,
+    load_typed_artifact,
+    patent_source_option,
+    resolve_artifact_dir,
+    safe_cli_query,
+    slug,
+    source_cli_flag,
+    write_json_bytes,
+)
 
 TOOL = "oase.differentiation"
 ARTIFACT_CLASS = "ip"
+_MAX_DECLARED_QUERY_CHARS = 2000
 
 # ---------------------------------------------------------------------------
 # Mandatory disclaimer — the brief's hard constraint.
@@ -98,6 +113,43 @@ DEFAULT_COVERAGE_LIMITS = (
     "patent databases other than Google Patents were not queried; "
     "this search is not exhaustive"
 )
+
+EPO_OPS_DEFAULT_COVERAGE_LIMITS = (
+    "EPO OPS covers published DOCDB/INPADOC bibliographic records; "
+    "non-English titles or abstracts may be absent or underrepresented; "
+    "unpublished applications (within 18-month window) are not visible; "
+    "patent databases other than EPO OPS were not queried; "
+    "this search is not exhaustive"
+)
+
+
+def _default_coverage_limits(source: str) -> str:
+    return (
+        EPO_OPS_DEFAULT_COVERAGE_LIMITS
+        if source == EPO_OPS_SOURCE
+        else DEFAULT_COVERAGE_LIMITS
+    )
+
+
+def _validate_source(source: Any) -> str:
+    if not isinstance(source, str) or source not in PATENT_SOURCES:
+        raise SchemaError(
+            f"unsupported patent source: {source!r}",
+            detail=f"expected one of {', '.join(PATENT_SOURCES)}",
+        )
+    return source
+
+
+def _evidence_method(source: str) -> str:
+    return "epo_ops_v32" if source == EPO_OPS_SOURCE else "google_patents_xhr"
+
+
+def _diff_stem(term_slug: str, source: str) -> str:
+    """Return filename stem; keep default google-patents unsuffixed."""
+    if source == DEFAULT_SOURCE:
+        return f"{term_slug}.differentiation"
+    return f"{term_slug}.differentiation-{source}"
+
 
 # ---------------------------------------------------------------------------
 # Evidence types following the naming convention from design §1.5
@@ -134,7 +186,7 @@ def _assess_competitor_activity(
     recent_patents: list[dict[str, Any]] = []
 
     for p in patents:
-        assignee = p.get("assignee", "") or "Unknown"
+        assignee = assignee_label(p)
         assignee_counts[assignee] = assignee_counts.get(assignee, 0) + 1
 
         priority_date = p.get("priority_date", "")
@@ -322,7 +374,7 @@ def _assess_fto(
     # Recent assignees with potential blocking filings.
     recent_assignees: set[str] = set()
     for p in recent_patents:
-        a = p.get("assignee", "")
+        a = assignee_label(p, default="")
         if a:
             recent_assignees.add(a)
 
@@ -406,6 +458,7 @@ def assess_competitive_differentiation(
     search_date: str | None = None,
     search_scope: str | None = None,
     coverage_limits: str | None = None,
+    source: str = DEFAULT_SOURCE,
 ) -> dict[str, Any]:
     """Produce a three-dimension competitive differentiation assessment.
 
@@ -440,13 +493,19 @@ def assess_competitive_differentiation(
     dict
         Structured assessment with three separate dimension findings.
     """
+    _validate_source(source)
     now = search_date or datetime.datetime.now(datetime.timezone.utc).strftime(
         "%Y-%m-%dT%H:%M:%SZ"
     )
 
-    scope = search_scope or (f"Google Patents public search for {query_term!r}")
+    default_scope = (
+        f"EPO Open Patent Services (OPS) search for {query_term!r}"
+        if source == EPO_OPS_SOURCE
+        else f"Google Patents public search for {query_term!r}"
+    )
+    scope = search_scope or default_scope
 
-    limits = coverage_limits or DEFAULT_COVERAGE_LIMITS
+    limits = coverage_limits or _default_coverage_limits(source)
 
     competitor = _assess_competitor_activity(
         patents,
@@ -490,7 +549,7 @@ def assess_competitive_differentiation(
             "search_date": now,
             "search_scope": scope,
             "coverage_limits": limits,
-            "source": "google-patents",
+            "source": source,
         },
         # Top-level disclaimers.
         "fto_disclaimer": FTO_DISCLAIMER,
@@ -510,6 +569,7 @@ def build_assessment_records(
     concept_ref: str,
     *,
     assessed_by: str = "oase.differentiation",
+    artifact_path: str | None = None,
 ) -> list[dict[str, Any]]:
     """Build ``oase.evidence-assessment.v1`` records from the assessment.
 
@@ -534,6 +594,24 @@ def build_assessment_records(
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     dims = differentiation.get("dimensions", {})
     query = differentiation.get("query_term", "")
+    search_meta = differentiation.get("search_metadata")
+    if search_meta is None:
+        search_meta = {}
+    elif not isinstance(search_meta, dict):
+        raise SchemaError(
+            "differentiation search_metadata must be a JSON object",
+            detail=f"got {type(search_meta).__name__}",
+        )
+    raw_source = search_meta.get("source")
+    source = _validate_source(
+        DEFAULT_SOURCE if raw_source in (None, "") else raw_source
+    )
+    method = _evidence_method(source)
+    record_artifact_path = (
+        artifact_path
+        if artifact_path is not None
+        else f"raw/ip/{_diff_stem(slug(query), source)}.json"
+    )
     records: list[dict[str, Any]] = []
 
     # --- Competitor activity assessment ---
@@ -550,11 +628,11 @@ def build_assessment_records(
             "evidence_status": "supported",
             "execution_outcome": "completed",
             "evidence": {
-                "artifact_path": f"raw/ip/{_slug(query)}.differentiation.json",
+                "artifact_path": record_artifact_path,
                 "evidence_type": EVIDENCE_TYPE_COMPETITOR,
                 "metric_name": "recent_patents",
                 "metric_value": comp.get("recent_patents", 0),
-                "method": "google_patents_xhr",
+                "method": method,
                 "context": comp.get("summary", ""),
             },
             "confidence": "moderate",
@@ -584,11 +662,11 @@ def build_assessment_records(
             ),
             "execution_outcome": "completed",
             "evidence": {
-                "artifact_path": f"raw/ip/{_slug(query)}.differentiation.json",
+                "artifact_path": record_artifact_path,
                 "evidence_type": EVIDENCE_TYPE_PATENT,
                 "metric_name": "modality_overlap_count",
                 "metric_value": pat.get("modality_overlap_count", 0),
-                "method": "google_patents_xhr",
+                "method": method,
                 "context": pat.get("summary", ""),
             },
             "confidence": "low",
@@ -616,11 +694,11 @@ def build_assessment_records(
             "evidence_status": _fto_to_evidence_status(fto.get("risk_level", "")),
             "execution_outcome": "completed",
             "evidence": {
-                "artifact_path": f"raw/ip/{_slug(query)}.differentiation.json",
+                "artifact_path": record_artifact_path,
                 "evidence_type": EVIDENCE_TYPE_PATENT,
                 "metric_name": "recent_filings",
                 "metric_value": fto.get("recent_filings", 0),
-                "method": "google_patents_xhr",
+                "method": method,
                 "context": (f"{fto.get('summary', '')} DISCLAIMER: {FTO_DISCLAIMER}"),
             },
             "confidence": "low",
@@ -646,7 +724,7 @@ def build_assessment_records(
                 "evidence_status": "supported",
                 "execution_outcome": "completed",
                 "evidence": {
-                    "artifact_path": f"raw/ip/{_slug(query)}.differentiation.json",
+                    "artifact_path": record_artifact_path,
                     "evidence_type": EVIDENCE_TYPE_COMPETITOR,
                     "method": "charter_review",
                     "context": (
@@ -694,11 +772,6 @@ def _fto_to_evidence_status(risk_level: str) -> str:
     elif risk_level == "high_risk":
         return "contradicted"
     return "not_assessed"
-
-
-def _slug(text: str) -> str:
-    """Slugify a string for filenames."""
-    return re.sub(r"[^a-z0-9._-]+", "-", text.lower()).strip("-")[:80] or "query"
 
 
 # ---------------------------------------------------------------------------
@@ -752,6 +825,7 @@ def differentiation() -> None:
 
 @differentiation.command("assess")
 @click.argument("query_term")
+@patent_source_option("Which patent search source to assess (default: google-patents).")
 @click.option("--concept", default=None, help="Concept ID (e.g. IC-001).")
 @click.option(
     "--modality", default=None, help="Concept modality (e.g. small_molecule)."
@@ -773,6 +847,7 @@ def differentiation() -> None:
 def assess_cmd(
     state: AppState,
     query_term: str,
+    source: str,
     concept: str | None,
     modality: str | None,
     indication: str | None,
@@ -799,23 +874,23 @@ def assess_cmd(
     search is not formal legal clearance.  No network access.
     """
     emit = emitter(as_json, quiet)
-    source_dir = state.project().artifact_dir(ARTIFACT_CLASS, from_dir)
-    target_dir = state.project().artifact_dir(ARTIFACT_CLASS, out)
+    project = state.project()
+    source_dir = resolve_artifact_dir(project, from_dir)
+    target_dir = source_dir if out == from_dir else resolve_artifact_dir(project, out)
 
-    slug = _slug(query_term)
-    artifact_path = source_dir / f"{slug}.patent-google-patents.artifact.json"
-    if not artifact_path.is_file():
-        raise ArtifactError(
-            f"no patent search artifact for {query_term!r}",
-            remedy=f"run `oase patent search {query_term!r}` first",
-        )
-
-    artifact = provenance.read_json(artifact_path, "patent artifact")
-    if artifact.get("schema") != "oase.patent.v1":
-        raise SchemaError(
-            f"unexpected schema in {artifact_path.name}",
-            detail=f"expected oase.patent.v1, got {artifact.get('schema')!r}",
-        )
+    term_slug = slug(query_term)
+    artifact_path = source_dir / f"{term_slug}.patent-{source}.artifact.json"
+    artifact = load_typed_artifact(
+        artifact_path,
+        "patent artifact",
+        "oase.patent.v1",
+        project_root=project.root,
+        missing_message=f"no patent search artifact for {query_term!r}",
+        missing_remedy=(
+            f"run `oase patent search{source_cli_flag(source)} "
+            f"{safe_cli_query(query_term)}` first"
+        ),
+    )
 
     patents = artifact.get("patents", [])
 
@@ -826,8 +901,30 @@ def assess_cmd(
     summary = artifact.get("summary") or {}
     retained_relays = coverage_relays(summary)
     clauses = coverage_limit_clauses(summary)
-    coverage_limits = (
-        "; ".join([*clauses, DEFAULT_COVERAGE_LIMITS]) if clauses else None
+    base_limits = _default_coverage_limits(source)
+    coverage_limits = "; ".join([*clauses, base_limits]) if clauses else None
+    raw_query = artifact.get("query")
+    if raw_query is not None and not isinstance(raw_query, dict):
+        raise SchemaError(
+            f"unexpected query metadata in {artifact_path.name}",
+            detail=f"expected object, got {type(raw_query).__name__}",
+        )
+    raw_declared = raw_query.get("declared_query") if raw_query else None
+    if raw_declared is not None and not isinstance(raw_declared, str):
+        raise SchemaError(
+            f"unexpected declared_query in {artifact_path.name}",
+            detail=f"expected string, got {type(raw_declared).__name__}",
+        )
+    declared_query = (
+        http.strip_control_chars(raw_declared).strip() if raw_declared else ""
+    )
+    if len(declared_query) > _MAX_DECLARED_QUERY_CHARS:
+        declared_query = declared_query[: _MAX_DECLARED_QUERY_CHARS - 3] + "..."
+    search_scope = (
+        f"EPO Open Patent Services (OPS) search for {query_term!r} "
+        f"(CQL: {declared_query})"
+        if source == EPO_OPS_SOURCE and declared_query
+        else None
     )
 
     # ------------------------------------------------------------------
@@ -856,11 +953,13 @@ def assess_cmd(
         indication=indication,
         entity=entity,
         charter_constraints=list(charter_constraints),
+        search_scope=search_scope,
         coverage_limits=coverage_limits,
+        source=source,
     )
 
     # Inject source-transparency metadata into the result.
-    result["sources_used"] = [_SOURCE_PATENT]
+    result["sources_used"] = [f"patent-{source}"]
     result["sources_available_but_unused"] = unconsumed_trial_tags
 
     # Build relays.
@@ -899,10 +998,15 @@ def assess_cmd(
     # the primary assessment AFTER this check prevents inconsistent state
     # where the .differentiation.json is overwritten but the analysis
     # record is refused.
-    out_path = target_dir / f"{slug}.differentiation.json"
+    stem = _diff_stem(term_slug, source)
+    out_path = target_dir / f"{stem}.json"
+    analysis_target = target_dir / f"{stem}.analysis.json"
+    for target in (analysis_target, out_path):
+        check_confined_path(project.root, target)
+    target_dir.mkdir(parents=True, exist_ok=True)
     analysis_path = provenance.write_analysis(
-        target_dir / f"{slug}.differentiation.analysis.json",
-        source=state.project().relative(artifact_path),
+        analysis_target,
+        source=project.relative(artifact_path),
         threshold_set="differentiation",
         thresholds_applied={
             "recent_years": 5,
@@ -930,10 +1034,11 @@ def assess_cmd(
         },
         mandatory_relays=relays,
         suppress_warnings=as_json,
+        project_root=project.root,
     )
 
     # Write assessment — only reached if provenance check passed.
-    out_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    write_json_bytes(out_path, result)
 
     # Emit output.
     dims = result["dimensions"]
@@ -966,6 +1071,9 @@ def assess_cmd(
 @differentiation.command("report")
 @click.argument("query_term")
 @click.option("--concept", required=True, help="Concept ID (e.g. IC-001 or IC-001-r2).")
+@patent_source_option(
+    "Which patent source assessment to report (default: google-patents)."
+)
 @from_option
 @out_option
 @output_options
@@ -974,6 +1082,7 @@ def report_cmd(
     state: AppState,
     query_term: str,
     concept: str,
+    source: str,
     from_dir: str | None,
     out: str | None,
     as_json: bool,
@@ -986,34 +1095,33 @@ def report_cmd(
     No network access.
     """
     emit = emitter(as_json, quiet)
-    source_dir = state.project().artifact_dir(ARTIFACT_CLASS, from_dir)
-    target_dir = state.project().artifact_dir(ARTIFACT_CLASS, out)
+    project = state.project()
+    source_dir = resolve_artifact_dir(project, from_dir)
+    target_dir = source_dir if out == from_dir else resolve_artifact_dir(project, out)
 
-    slug = _slug(query_term)
-    assess_path = source_dir / f"{slug}.differentiation.json"
-    if not assess_path.is_file():
-        raise ArtifactError(
-            f"no differentiation assessment for {query_term!r}",
-            remedy=f"run `oase differentiation assess {query_term!r}` first",
-        )
-
-    differentiation_data = provenance.read_json(
-        assess_path, "differentiation assessment"
+    stem = _diff_stem(slug(query_term), source)
+    assess_path = source_dir / f"{stem}.json"
+    differentiation_data = load_typed_artifact(
+        assess_path,
+        "differentiation assessment",
+        "oase.competitive-differentiation.v1",
+        project_root=project.root,
+        missing_message=f"no differentiation assessment for {query_term!r}",
+        missing_remedy=(
+            f"run `oase differentiation assess{source_cli_flag(source)} "
+            f"{safe_cli_query(query_term)}` first"
+        ),
     )
-    if differentiation_data.get("schema") != "oase.competitive-differentiation.v1":
-        raise SchemaError(
-            f"unexpected schema in {assess_path.name}",
-            detail=(
-                "expected oase.competitive-differentiation.v1, "
-                f"got {differentiation_data.get('schema')!r}"
-            ),
-        )
 
-    records = build_assessment_records(differentiation_data, concept)
+    records = build_assessment_records(
+        differentiation_data, concept, artifact_path=project.relative(assess_path)
+    )
 
     # Write records as a batch file (caller assigns final IDs via controlstore).
-    batch_path = target_dir / f"{slug}.differentiation-assessments.json"
-    batch_path.write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
+    batch_path = target_dir / f"{stem}-assessments.json"
+    check_confined_path(project.root, batch_path)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    write_json_bytes(batch_path, records)
 
     emit.data("concept_ref", concept)
     emit.data("n_records", len(records))

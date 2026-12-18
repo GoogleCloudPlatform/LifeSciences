@@ -38,6 +38,16 @@ This document summarizes the authentication mechanism for each external service 
 
 ---
 
+## EPO Open Patent Services (OPS) — optional OAuth2 client credentials (`EPO_OPS_CONSUMER_KEY`, `EPO_OPS_CONSUMER_SECRET`)
+
+**Mechanism:** Optional OAuth2 `client_credentials` pair read from `EPO_OPS_CONSUMER_KEY` and `EPO_OPS_CONSUMER_SECRET` and exchanged at `https://ops.epo.org/3.2/auth/accesstoken` for an in-memory Bearer token (never persisted to disk or printed to stdout; sidecars record only `credential_source: "env"`). Without them, `oase patent search` defaults to the unauthenticated Google Patents XHR endpoint (preliminary).
+
+**Used by:** `oase patent search --source epo-ops` (and its `fetch` alias).
+
+**Doctor check:** Checks presence of both variables (values are never printed); emits a capability `WARN` when one or both are unset (does not block `PROCEED` or `--strict`).
+
+---
+
 ## Public Scientific APIs (Unauthenticated HTTPS)
 
 The following public scientific registries require no API key or authentication header (outbound HTTPS only):
@@ -64,6 +74,7 @@ The following public scientific registries require no API key or authentication 
 | GCP (Gemini platform) | ADC (`google.auth.default()`) | Scion metadata emulation / workload identity | `alphafold predict`, `alphagenome` (Gemini platform backend) |
 | AlphaGenome pip | API key | `ALPHAGENOME_API_KEY` | `alphagenome ism` (`score-variant --backend pip` not yet implemented) |
 | NCBI E-utilities | Optional API key | `NCBI_API_KEY` (3 QPS without, 10 QPS with) | `pubmed`, `gwas` (ClinVar) |
+| EPO Open Patent Services (OPS) | Optional OAuth2 client credentials | `EPO_OPS_CONSUMER_KEY`, `EPO_OPS_CONSUMER_SECRET` | `patent search --source epo-ops` |
 | AlphaFold DB | Public, no auth | — | `alphafold fetch` |
 | UniProt | Public, no auth | — | `alphafold fetch` (coverage cross-check) |
 | gnomAD | Public, no auth | — | `genetics fetch` |

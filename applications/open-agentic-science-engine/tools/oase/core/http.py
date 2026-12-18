@@ -34,13 +34,14 @@ the interval independently.
 from __future__ import annotations
 
 import fcntl
+import json
 import math
 import os
 import re
 import time
 from pathlib import Path
-from typing import Any
-from urllib.parse import urlparse, urlsplit, urlunsplit
+from typing import Any, NamedTuple
+from urllib.parse import quote, urlparse
 
 from .errors import (
     DependencyError,
@@ -66,7 +67,12 @@ DEFAULT_CHUNK_SIZE = 8192
 
 USER_AGENT = "oase-cli/1.0 (+https://github.com/GoogleCloudPlatform/LifeSciences)"
 
-_RETRY_STATUS = {429, 500, 502, 503, 504}
+RETRY_STATUS = {429, 500, 502, 503, 504}
+# Retained for existing tests referencing ``http._RETRY_STATUS``.
+_RETRY_STATUS = RETRY_STATUS
+_ERROR_DETAIL_LIMIT = 500
+_MAX_RETRY_AFTER_SECONDS = 60.0
+_MAX_ERROR_DRAIN_BYTES = 65536
 
 
 def _resolve_pace_dir() -> tuple[Path, str]:
@@ -125,58 +131,270 @@ _PACE_SHARED_REQUIRED = os.environ.get("OASE_PACE_REQUIRE_SHARED", "") == "1"
 # In-process fallback when disk pacing is unavailable.
 _last_call: dict[str, float] = {}
 
+_REDACTED = "<REDACTED>"
+_SECRET_KEYS = (
+    r"(?:x[_-])?"
+    r"(?:(?:client|consumer|access|auth|session|refresh|id|oauth|bearer|api)[_-]?)?"
+    r"(?:secret|token)"
+    r"|(?:x[_-])?(?:(?:goog[_-])?api[_-]?key|client[_-]?id|consumer[_-]?key)"
+    r"|password|passwd|(?:proxy[_-])?authorization"
+)
 # Query-string parameter names that must never appear in error messages,
 # log lines, or exception detail.  Checked case-insensitively.
+_SENSITIVE_PARAM_NAMES = rf"{_SECRET_KEYS}|key"
+# URL-scoped: redact through '&' or '#' (keeps RFC 3986 sub-delimiters like ',').
 _SENSITIVE_PARAMS = re.compile(
-    r"([?&])(client_secret|access_token|auth_token|session_token"
-    r"|refresh_token|api_key|api-key|apikey|password|passwd"
-    r"|key|token|secret)=[^&]*",
+    rf"([?&])({_SENSITIVE_PARAM_NAMES})=[^&#]*",
     re.IGNORECASE,
 )
+# Bare-text fragment scoped: stop before surrounding prose/JSON delimiters.
+_SENSITIVE_TEXT_PARAMS = re.compile(
+    rf"""([?&])({_SENSITIVE_PARAM_NAMES})=[^&\s)"',;}}\]]*""",
+    re.IGNORECASE,
+)
+_AUTH_HEADER_RE = re.compile(
+    r"""\b((?:Bearer|Basic)\s+)[^\s"',;}\]<>]+""",
+    re.IGNORECASE,
+)
+_SECRET_KEY_BOUNDARY = rf"(?<![A-Za-z0-9_-])(?:{_SECRET_KEYS})"
+_QUOTED_OR_BARE_KEY = rf"""(?:(?<![A-Za-z0-9_-])"(?:{_SECRET_KEYS})"|'(?:{_SECRET_KEYS})'|{_SECRET_KEY_BOUNDARY})"""
 
 
-def _sanitize_url(url: str) -> str:
-    """Strip credential-bearing query parameters and authority credentials.
-
-    Handles two leak vectors:
-    1. Query-string parameters matching ``_SENSITIVE_PARAMS``.
-    2. URL authority credentials (``https://user:pass@host/...``).
-
-    Used in every error message that includes a URL so that credentials
-    cannot leak through exception text, stderr, or sidecar records.
-    """
-    # Redact authority credentials (user:password@host).
-    try:
-        parts = urlsplit(url)
-        if parts.username or parts.password:
-            # Rebuild netloc without credentials.
-            host = parts.hostname or ""
-            if parts.port:
-                host = f"{host}:{parts.port}"
-            url = urlunsplit(
-                (parts.scheme, host, parts.path, parts.query, parts.fragment)
-            )
-    except ValueError:
-        pass  # Malformed URL — fall through to param redaction.
-    # Redact sensitive query-string parameters.
-    return _SENSITIVE_PARAMS.sub(r"\1\2=<REDACTED>", url)
-
-
-def _sanitize_text(text: str) -> str:
-    """Redact credentials that may appear in error response bodies.
-
-    Applies ``_sanitize_url`` to any URL-like substrings and scrubs
-    ``_SENSITIVE_PARAMS`` patterns even when they appear outside a URL
-    context (e.g. a server echoing ``access_token=...`` in a JSON error).
-    """
-    # Redact any embedded URLs with authority credentials.
-    text = re.sub(
-        r"https?://[^\s\"'<>]+",
-        lambda m: _sanitize_url(m.group(0)),
-        text,
+def _compile_quoted_secret_re(quote_char: str) -> re.Pattern[str]:
+    return re.compile(
+        rf"({_QUOTED_OR_BARE_KEY}\s*[:=]\s*{quote_char})"
+        rf"(?:\\[\s\S]|[^{quote_char}\\])*\\?({quote_char}|\Z)",
+        re.IGNORECASE,
     )
-    # Redact bare sensitive-param patterns (server echo).
-    return _SENSITIVE_PARAMS.sub(r"\1\2=<REDACTED>", text)
+
+
+_SECRET_DQUOTED_RE = _compile_quoted_secret_re('"')
+_SECRET_SQUOTED_RE = _compile_quoted_secret_re("'")
+# 4-backslash literal, 3-backslash escaped quote, or 1-3 other backslashes;
+# disjoint prefixes keep matching linear while stopping before an unescaped '"'.
+_SECRET_ESCAPED_JSON_RE = re.compile(
+    rf'((?:(?<![A-Za-z0-9_-])\\"(?:{_SECRET_KEYS})\\"|{_SECRET_KEY_BOUNDARY})\s*[:=]\s*\\")'
+    r'(?:[^\\"]|\\{4}|\\{3}"|\\{1,3}(?![\\"]))*(?:(\\")|\\{0,2}(?=")|\Z)',
+    re.IGNORECASE,
+)
+_SECRET_UNQUOTED_RE = re.compile(
+    rf"""({_QUOTED_OR_BARE_KEY}\s*[:=]\s*['"]?)[^\s,'"&;)}}\]]+""",
+    re.IGNORECASE,
+)
+_URL_IN_TEXT_RE = re.compile(r"""https?://[^\s"'<>]+""", re.IGNORECASE)
+_AUTH_PREFIX_RE = re.compile(
+    r"\A[\x00-\x20]*(?:[A-Za-z][A-Za-z0-9+.\t\r\n-]*:[\t\r\n]*/[\t\r\n]*/|/[\t\r\n]*/)"
+)
+CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+
+
+class _Span(NamedTuple):
+    start: int
+    end: int
+    replacement: str
+
+
+def strip_control_chars(text: str) -> str:
+    """Replace C0/C1 control characters with spaces after secret redaction."""
+    return CONTROL_RE.sub(" ", text)
+
+
+def _expand_secrets(secrets: tuple[str, ...]) -> tuple[str, ...]:
+    """Return deduplicated raw, percent-encoded, and JSON-escaped secret variants."""
+    if not secrets:
+        return ()
+    variants: list[str] = []
+    for secret in secrets:
+        if not secret:
+            continue
+        variants.append(secret)
+        variants.append(quote(secret, safe=""))
+        variants.append(json.dumps(secret)[1:-1])
+    return tuple(dict.fromkeys(v for v in variants if v))
+
+
+def _kmp_lps(pattern: str) -> list[int]:
+    """Compute the KMP longest-proper-prefix-suffix table without caching secrets."""
+    lps = [0] * len(pattern)
+    length = 0
+    for i in range(1, len(pattern)):
+        while length and pattern[i] != pattern[length]:
+            length = lps[length - 1]
+        if pattern[i] == pattern[length]:
+            length += 1
+            lps[i] = length
+    return lps
+
+
+def _append_literal_spans(text: str, secret: str, spans: list[_Span]) -> None:
+    """Append merged ``_REDACTED`` spans for all (including overlapping) *secret* hits."""
+    slen = len(secret)
+    if slen > len(text):
+        return
+    idx = text.find(secret)
+    if idx == -1:
+        return
+    cur_start, cur_end = idx, idx + slen
+    lps = _kmp_lps(secret)
+    if lps[-1] == 0:
+        while (idx := text.find(secret, cur_end)) != -1:
+            if idx <= cur_end:
+                cur_end = idx + slen
+            else:
+                spans.append(_Span(cur_start, cur_end, _REDACTED))
+                cur_start, cur_end = idx, idx + slen
+        spans.append(_Span(cur_start, cur_end, _REDACTED))
+        return
+    j = lps[-1]
+    for i in range(cur_end, len(text)):
+        ch = text[i]
+        while j and ch != secret[j]:
+            j = lps[j - 1]
+        if ch == secret[j]:
+            j += 1
+            if j == slen:
+                hit_end = i + 1
+                hit_start = hit_end - slen
+                if hit_start <= cur_end:
+                    cur_end = hit_end
+                else:
+                    spans.append(_Span(cur_start, cur_end, _REDACTED))
+                    cur_start, cur_end = hit_start, hit_end
+                j = lps[-1]
+    spans.append(_Span(cur_start, cur_end, _REDACTED))
+
+
+def _url_redaction_spans(url: str, offset: int = 0) -> list[_Span]:
+    """Collect spans for URL authority credentials and sensitive query parameters."""
+    spans: list[_Span] = []
+    prefix = _AUTH_PREFIX_RE.match(url)
+    if prefix is not None:
+        auth_start = prefix.end()
+        auth_end = min(
+            (i for ch in "/?#" if (i := url.find(ch, auth_start)) != -1),
+            default=len(url),
+        )
+        at = url.rfind("@", auth_start, auth_end)
+        if at != -1:
+            spans.append(_Span(offset + auth_start, offset + at + 1, ""))
+    for match in _SENSITIVE_PARAMS.finditer(url):
+        spans.append(_Span(offset + match.end(2) + 1, offset + match.end(), _REDACTED))
+    return spans
+
+
+def _text_redaction_spans(
+    text: str,
+    expanded_secrets: tuple[str, ...] = (),
+    *,
+    include_urls: bool,
+    truncated: bool = False,
+) -> list[_Span]:
+    """Collect regex and literal-secret spans against unmodified *text*."""
+    spans: list[_Span] = []
+    if include_urls:
+        last_url_match: re.Match[str] | None = None
+        for match in _URL_IN_TEXT_RE.finditer(text):
+            last_url_match = match
+            trimmed = match.group(0).rstrip(")]}.,;:")
+            spans.extend(_url_redaction_spans(trimmed, offset=match.start()))
+        if (
+            truncated
+            and last_url_match is not None
+            and last_url_match.end() == len(text)
+        ):
+            raw_url = last_url_match.group(0)
+            auth_start = last_url_match.start() + raw_url.find("://") + 3
+            if not any(ch in text[auth_start:] for ch in "/?#"):
+                spans.append(_Span(auth_start, len(text), _REDACTED))
+    for match in _SENSITIVE_TEXT_PARAMS.finditer(text):
+        spans.append(_Span(match.end(2) + 1, match.end(), _REDACTED))
+    for pattern in (_AUTH_HEADER_RE, _SECRET_UNQUOTED_RE):
+        for match in pattern.finditer(text):
+            spans.append(_Span(match.end(1), match.end(), _REDACTED))
+    for match in _SECRET_ESCAPED_JSON_RE.finditer(text):
+        end = match.start(2) if match.group(2) is not None else match.end()
+        spans.append(_Span(match.end(1), end, _REDACTED))
+    for pattern in (_SECRET_DQUOTED_RE, _SECRET_SQUOTED_RE):
+        for match in pattern.finditer(text):
+            spans.append(_Span(match.end(1), match.start(2), _REDACTED))
+    for secret in expanded_secrets:
+        _append_literal_spans(text, secret, spans)
+    return spans
+
+
+def _apply_redaction_spans(text: str, spans: list[_Span]) -> str:
+    """Merge overlapping spans and apply substitutions in a single pass.
+
+    Empty replacements (stripped ``user:pass@``) win over a nested ``<REDACTED>``
+    span when covering strictly more text, while ``<REDACTED>`` wins if it
+    extends past the strip or starts first at equal/longer length.
+    """
+    if not spans:
+        return text
+    spans.sort(key=lambda s: (s.start, -s.end, 0 if s.replacement == "" else 1))
+    parts: list[str] = []
+    cursor = 0
+    cur_start, cur_end, cur_repl = spans[0]
+    for start, end, repl in spans[1:]:
+        if start < cur_end or (start == cur_end and cur_repl == repl):
+            if repl and (cur_repl or end > cur_end):
+                cur_repl = repl
+            if end > cur_end:
+                cur_end = end
+        else:
+            parts.append(text[cursor:cur_start])
+            parts.append(cur_repl)
+            cursor = cur_end
+            cur_start, cur_end, cur_repl = start, end, repl
+    parts.append(text[cursor:cur_start])
+    parts.append(cur_repl)
+    parts.append(text[cur_end:])
+    return "".join(parts)
+
+
+def _scrub_bounded_expanded(
+    text: str,
+    expanded_secrets: tuple[str, ...],
+    limit: int,
+    *,
+    truncated: bool = False,
+) -> str:
+    """Cap *text*, redact using pre-expanded secrets, strip control chars, and slice."""
+    max_secret_len = max((len(s) for s in expanded_secrets), default=0)
+    cap = min(max(limit, 4096) + max_secret_len, _MAX_ERROR_DRAIN_BYTES)
+    if len(text) > cap:
+        text = text[:cap]
+        truncated = True
+    spans = _text_redaction_spans(
+        text, expanded_secrets, include_urls=True, truncated=truncated
+    )
+    if truncated and max_secret_len > 0:
+        spans.append(_Span(max(0, len(text) - max_secret_len), len(text), ""))
+    return strip_control_chars(_apply_redaction_spans(text, spans))[:limit]
+
+
+def scrub_bounded(text: str, *, secrets: tuple[str, ...] = (), limit: int) -> str:
+    """Bound, redact (with expanded *secrets*), strip control chars, and slice *text*."""
+    return _scrub_bounded_expanded(text, _expand_secrets(secrets), limit)
+
+
+def _sanitize_url_expanded(url: str, expanded_secrets: tuple[str, ...]) -> str:
+    spans = _url_redaction_spans(url)
+    spans.extend(_text_redaction_spans(url, expanded_secrets, include_urls=False))
+    return _apply_redaction_spans(url, spans)
+
+
+def _sanitize_url(url: str, *, secrets: tuple[str, ...] = ()) -> str:
+    """Strip credential-bearing query parameters, authority credentials, and *secrets*."""
+    return _sanitize_url_expanded(url, _expand_secrets(secrets))
+
+
+def _sanitize_text(text: str, *, secrets: tuple[str, ...] = ()) -> str:
+    """Redact credentials that may appear in error response bodies."""
+    expanded = _expand_secrets(secrets)
+    return _apply_redaction_spans(
+        text, _text_redaction_spans(text, expanded, include_urls=True)
+    )
 
 
 def _require_requests():
@@ -315,17 +533,42 @@ def _pace_memory(host: str, interval: float) -> None:
     _last_call[host] = time.monotonic()
 
 
-def _drain_limited(response, max_bytes=1024):
-    """Read up to *max_bytes* of a streamed response into ``response._content``."""
+def _drain_limited(response, max_bytes=1024) -> bool:
+    """Read up to *max_bytes* of a streamed response; return True if truncated."""
     chunks = []
     total = 0
+    truncated = False
     for chunk in response.iter_content(chunk_size=max_bytes):
         chunks.append(chunk)
         total += len(chunk)
         if total >= max_bytes:
+            truncated = True
             break
     response._content = b"".join(chunks)
     response.close()
+    return truncated
+
+
+_RETRY_AFTER_SENTINEL = 10**9
+
+
+def _parse_retry_after_seconds(header: Any) -> int | None:
+    """Parse a strict non-negative ASCII-digit ``Retry-After`` value in seconds."""
+    if not isinstance(header, str) or len(header) > 4096:
+        return None
+    stripped = header.strip()
+    if not (stripped.isascii() and stripped.isdigit()):
+        return None
+    digits = stripped.lstrip("0") or "0"
+    return _RETRY_AFTER_SENTINEL if len(digits) > 9 else int(digits)
+
+
+def _retry_after_delay(header: Any, default: float) -> float:
+    """Return a bounded intermediate sleep delay for ``Retry-After``."""
+    seconds = _parse_retry_after_seconds(header)
+    if seconds is None:
+        return default
+    return float(min(seconds, _MAX_RETRY_AFTER_SECONDS))
 
 
 def request(
@@ -339,6 +582,7 @@ def request(
     expect_status: int = 200,
     tolerate_status: frozenset[int] | set[int] | tuple[int, ...] = (),
     max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+    secrets: tuple[str, ...] = (),
     **kwargs: Any,
 ):
     """Perform an HTTP request with pacing and bounded retry.
@@ -354,9 +598,26 @@ def request(
     opt-in per call site so that no ordinary request can swallow one by
     accident.
     """
+    expanded_cache: tuple[str, ...] | None = None
+    safe_url_cache: str | None = None
+
+    def _expanded() -> tuple[str, ...]:
+        nonlocal expanded_cache
+        if expanded_cache is None:
+            expanded_cache = _expand_secrets(secrets)
+        return expanded_cache
+
+    def _safe_url() -> str:
+        nonlocal safe_url_cache
+        if safe_url_cache is None:
+            safe_url_cache = strip_control_chars(
+                _sanitize_url_expanded(url, _expanded())
+            )
+        return safe_url_cache
+
     if _network_forbidden:
         raise PhaseContractError(
-            f"a phase-2 command attempted {method} {_sanitize_url(url)}",
+            f"a phase-2 command attempted {method} {_safe_url()}",
             detail=_network_forbidden,
             remedy=(
                 "phase 2 reads what phase 1 wrote and applies thresholds to it. "
@@ -396,9 +657,9 @@ def request(
                     if cl > max_response_bytes:
                         response.close()
                         raise EndpointError(
-                            f"response from {_sanitize_url(url)} exceeds size limit "
+                            f"response from {_safe_url()} exceeds size limit "
                             f"({max_response_bytes} bytes)",
-                            detail=f"Content-Length: {content_length}",
+                            detail=f"Content-Length: {str(cl)[:64]}",
                             remedy="if this endpoint legitimately returns large "
                             "responses, pass a higher max_response_bytes",
                         )
@@ -411,7 +672,7 @@ def request(
                     if total > max_response_bytes:
                         response.close()
                         raise EndpointError(
-                            f"response from {_sanitize_url(url)} exceeds size limit "
+                            f"response from {_safe_url()} exceeds size limit "
                             f"({max_response_bytes} bytes)",
                             detail="size exceeded during streaming read",
                             remedy="if this endpoint legitimately returns large "
@@ -421,59 +682,83 @@ def request(
                 response._content = b"".join(chunks)
                 return response
 
-            # Read limited error body from streamed response.
-            _drain_limited(response)
-            body = _sanitize_text((response.text or "")[:500])
-            last_status = response.status_code
-            last_detail = _sanitize_text(f"HTTP {response.status_code}: {body}")
+            is_retryable = response.status_code in RETRY_STATUS
+            if is_retryable and attempt < max_attempts:
+                _drain_limited(response)
+                body = ""
+                last_status = response.status_code
+            else:
+                exp = _expanded()
+                max_secret_len = max((len(s) for s in exp), default=0)
+                # Up to 4 UTF-8 bytes per char plus one secret width so a secret
+                # straddling _ERROR_DETAIL_LIMIT (500) is scrubbed before slicing.
+                error_drain_bytes = min(
+                    4 * (_ERROR_DETAIL_LIMIT + 1 + max_secret_len),
+                    _MAX_ERROR_DRAIN_BYTES,
+                )
+                truncated = _drain_limited(response, max_bytes=error_drain_bytes)
+                body = _scrub_bounded_expanded(
+                    response.text or "",
+                    exp,
+                    _ERROR_DETAIL_LIMIT,
+                    truncated=truncated,
+                )
+                last_status = response.status_code
+                last_detail = f"HTTP {response.status_code}: {body}"
 
         except (EndpointError, EndpointUnavailable):
             raise
         except Exception as exc:  # transport-level (connect or stream)
             if response is not None:
                 response.close()
-            last_detail = _sanitize_url(f"{type(exc).__name__}: {exc}")
             last_status = None
             if attempt == max_attempts:
+                last_detail = _scrub_bounded_expanded(
+                    f"{type(exc).__name__}: {exc}", _expanded(), _ERROR_DETAIL_LIMIT
+                )
                 raise EndpointUnavailable(
-                    f"transport failure calling {_sanitize_url(url)}",
+                    f"transport failure calling {_safe_url()}",
                     detail=last_detail,
                     remedy="check network access and endpoint health, then retry",
-                ) from exc
+                ) from None
             time.sleep(backoff**attempt)
             continue
 
-        if response.status_code in _RETRY_STATUS:
+        if is_retryable:
             retry_after = response.headers.get("Retry-After")
             if attempt == max_attempts:
+                retry_seconds = _parse_retry_after_seconds(retry_after)
+                display_seconds = (
+                    retry_seconds
+                    if retry_seconds is not None
+                    and retry_seconds < _RETRY_AFTER_SENTINEL
+                    else None
+                )
                 raise EndpointUnavailable(
-                    f"{_sanitize_url(url)} still returning {response.status_code} after "
+                    f"{_safe_url()} still returning {response.status_code} after "
                     f"{max_attempts} attempts",
                     detail=last_detail,
                     remedy=(
                         f"endpoint is rate-limited or unhealthy; retry after "
-                        f"{retry_after}s"
-                        if retry_after
+                        f"{display_seconds}s"
+                        if display_seconds is not None
                         else "endpoint is rate-limited or unhealthy; retry later or "
                         "run `oase doctor`"
                     ),
+                    status_code=response.status_code,
                 )
-            delay = (
-                float(retry_after)
-                if retry_after and retry_after.isdigit()
-                else backoff**attempt
-            )
-            time.sleep(delay)
+            time.sleep(_retry_after_delay(retry_after, backoff**attempt))
             continue
 
         raise EndpointError(
-            f"{_sanitize_url(url)} returned HTTP {response.status_code}",
+            f"{_safe_url()} returned HTTP {response.status_code}",
             detail=body or None,
         )
 
     raise EndpointUnavailable(
-        f"exhausted attempts calling {_sanitize_url(url)}",
+        f"exhausted attempts calling {_safe_url()}",
         detail=last_detail or f"last status {last_status}",
+        status_code=last_status,
     )
 
 
