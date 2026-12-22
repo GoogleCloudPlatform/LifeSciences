@@ -39,6 +39,7 @@ import math
 import os
 import re
 import time
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import quote, urlparse
@@ -199,18 +200,45 @@ def strip_control_chars(text: str) -> str:
     return CONTROL_RE.sub(" ", text)
 
 
-def _expand_secrets(secrets: tuple[str, ...]) -> tuple[str, ...]:
+_SecretsInput = str | Iterable[str | None] | None
+
+
+def _normalize_secrets(raw_secrets: _SecretsInput) -> tuple[str, ...]:
+    """Validate and materialize *raw_secrets* into a reusable tuple of non-empty strings.
+
+    Wraps a bare ``str`` (preventing char-by-char redaction), rejects ``bytes``-like
+    and mapping containers fail-fast, ignores ``None``/``""``, and consumes iterators once.
+    """
+    if raw_secrets is None:
+        return ()
+    if isinstance(raw_secrets, str):
+        return (raw_secrets,) if raw_secrets else ()
+    if isinstance(raw_secrets, (bytes, bytearray, memoryview, Mapping)):
+        raise TypeError(
+            "secrets must be a str or iterable of str, "
+            f"not {type(raw_secrets).__name__}"
+        )
+    normalized: list[str] = []
+    for item in raw_secrets:
+        if item is None or item == "":
+            continue
+        if not isinstance(item, str):
+            raise TypeError(f"secrets entries must be str, got {type(item).__name__}")
+        normalized.append(item)
+    return tuple(normalized)
+
+
+def _expand_secrets(secrets: _SecretsInput) -> tuple[str, ...]:
     """Return deduplicated raw, percent-encoded, and JSON-escaped secret variants."""
-    if not secrets:
+    normalized = _normalize_secrets(secrets)
+    if not normalized:
         return ()
     variants: list[str] = []
-    for secret in secrets:
-        if not secret:
-            continue
+    for secret in normalized:
         variants.append(secret)
         variants.append(quote(secret, safe=""))
         variants.append(json.dumps(secret)[1:-1])
-    return tuple(dict.fromkeys(v for v in variants if v))
+    return tuple(dict.fromkeys(variants))
 
 
 def _kmp_lps(pattern: str) -> list[int]:
@@ -373,7 +401,7 @@ def _scrub_bounded_expanded(
     return strip_control_chars(_apply_redaction_spans(text, spans))[:limit]
 
 
-def scrub_bounded(text: str, *, secrets: tuple[str, ...] = (), limit: int) -> str:
+def scrub_bounded(text: str, *, secrets: _SecretsInput = (), limit: int) -> str:
     """Bound, redact (with expanded *secrets*), strip control chars, and slice *text*."""
     return _scrub_bounded_expanded(text, _expand_secrets(secrets), limit)
 
@@ -384,12 +412,12 @@ def _sanitize_url_expanded(url: str, expanded_secrets: tuple[str, ...]) -> str:
     return _apply_redaction_spans(url, spans)
 
 
-def _sanitize_url(url: str, *, secrets: tuple[str, ...] = ()) -> str:
+def _sanitize_url(url: str, *, secrets: _SecretsInput = ()) -> str:
     """Strip credential-bearing query parameters, authority credentials, and *secrets*."""
     return _sanitize_url_expanded(url, _expand_secrets(secrets))
 
 
-def _sanitize_text(text: str, *, secrets: tuple[str, ...] = ()) -> str:
+def _sanitize_text(text: str, *, secrets: _SecretsInput = ()) -> str:
     """Redact credentials that may appear in error response bodies."""
     expanded = _expand_secrets(secrets)
     return _apply_redaction_spans(
@@ -582,7 +610,7 @@ def request(
     expect_status: int = 200,
     tolerate_status: frozenset[int] | set[int] | tuple[int, ...] = (),
     max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
-    secrets: tuple[str, ...] = (),
+    secrets: _SecretsInput = (),
     **kwargs: Any,
 ):
     """Perform an HTTP request with pacing and bounded retry.
@@ -598,13 +626,14 @@ def request(
     opt-in per call site so that no ordinary request can swallow one by
     accident.
     """
+    normalized_secrets = _normalize_secrets(secrets)
     expanded_cache: tuple[str, ...] | None = None
     safe_url_cache: str | None = None
 
     def _expanded() -> tuple[str, ...]:
         nonlocal expanded_cache
         if expanded_cache is None:
-            expanded_cache = _expand_secrets(secrets)
+            expanded_cache = _expand_secrets(normalized_secrets)
         return expanded_cache
 
     def _safe_url() -> str:
@@ -762,14 +791,23 @@ def request(
     )
 
 
-def get_json(url: str, **kwargs: Any) -> Any:
+def get_json(url: str, *, secrets: _SecretsInput = (), **kwargs: Any) -> Any:
+    normalized = _normalize_secrets(secrets)
+    if normalized:
+        kwargs["secrets"] = normalized
     response = request("GET", url, **kwargs)
     try:
         return response.json()
     except ValueError as exc:
-        raise EndpointError(
-            f"{_sanitize_url(url)} did not return valid JSON", detail=str(exc)
-        ) from exc
+        # Capture only str(exc) and raise outside `except` so JSONDecodeError
+        # (whose `.doc` retains the unredacted body) is not pinned to __context__.
+        raw_detail = str(exc)
+    expanded = _expand_secrets(normalized)
+    safe_url = strip_control_chars(_sanitize_url_expanded(url, expanded))
+    detail = _scrub_bounded_expanded(raw_detail, expanded, _ERROR_DETAIL_LIMIT)
+    raise EndpointError(
+        f"{safe_url} did not return valid JSON", detail=detail
+    ) from None
 
 
 def get_bytes(url: str, **kwargs: Any) -> bytes:

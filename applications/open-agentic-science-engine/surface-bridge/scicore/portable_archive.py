@@ -63,7 +63,6 @@ EXIT_OK = 0
 EXIT_FAILED = 2
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 _SKIP_DIR_NAMES = frozenset(
     {".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
@@ -323,9 +322,15 @@ def validate_archive_member_path(member_name: str) -> str:
         raise ArchiveIntegrityError(
             f"Path traversal / backslash rejected in archive member: {member_name!r}"
         )
-    if member_name.startswith("/") or _WIN_DRIVE_RE.match(member_name):
+    if member_name.startswith("/"):
         raise ArchiveIntegrityError(
             f"Absolute archive member path rejected: {member_name!r}"
+        )
+    # Reject ':' anywhere to block Windows drive letters (including after './'
+    # stripping, e.g. './C:/...') and NTFS alternate data streams.
+    if ":" in member_name:
+        raise ArchiveIntegrityError(
+            f"Colon / Windows drive syntax rejected in archive member: {member_name!r}"
         )
 
     raw_parts = member_name.split("/")

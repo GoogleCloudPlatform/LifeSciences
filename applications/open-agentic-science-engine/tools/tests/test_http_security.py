@@ -759,6 +759,157 @@ class TestErrorBodySanitization(unittest.TestCase):
             "see https://example.com",
         )
 
+    def test_get_json_redacts_secrets_control_chars_and_detaches_raw_cause(self):
+        dummy_val = "demo/aaa+aaa"
+        raw_body = (
+            f"<html><body>Bearer {dummy_val} and api_key=demo_leak "
+            f"and {quote(dummy_val, safe='')}</body></html>"
+        )
+
+        # Real json.JSONDecodeError: secrets/control chars stripped from URL,
+        # and raw unredacted HTML body is NOT retained on __cause__ or __context__.
+        resp = _make_response(status_code=200, content=raw_body.encode("utf-8"))
+        resp.json.side_effect = lambda: json.loads(raw_body)
+        url = (
+            f"https://user:pw@example.com/api/{quote(dummy_val, safe='')}"
+            f"\r\nX-Injected: bad?custom={dummy_val}"
+        )
+        with patch.object(http, "requests") as mock_lib:
+            mock_lib.request.return_value = resp
+            with self.assertRaises(EndpointError) as ctx:
+                http.get_json(url, qps=0, secrets=(dummy_val,))
+
+        err = ctx.exception
+        self.assertIsNone(err.__cause__)
+        self.assertIsNone(err.__context__)
+        self.assertTrue(err.__suppress_context__)
+        combined = f"{err} {err.detail or ''}"
+        for leaked in (
+            dummy_val,
+            quote(dummy_val, safe=""),
+            "user:pw",
+            "demo_leak",
+            "\r",
+            "\n",
+        ):
+            self.assertNotIn(leaked, combined)
+        self.assertIn("<REDACTED>", str(err))
+
+        # Noisy ValueError: detail is scrubbed, control-char-free, and bounded.
+        noisy_detail = (
+            f"bad json: Bearer {dummy_val}\r\n\x1b[31m{dummy_val} "
+            f"https://admin:pw@internal.local/x " + ("A" * 2000)
+        )
+        resp_noisy = _make_response(status_code=200, content=b"not-json")
+        resp_noisy.json.side_effect = ValueError(noisy_detail)
+        with patch.object(http, "requests") as mock_lib:
+            mock_lib.request.return_value = resp_noisy
+            with self.assertRaises(EndpointError) as ctx_noisy:
+                http.get_json(
+                    f"https://example.com/v1/{dummy_val}", qps=0, secrets=(dummy_val,)
+                )
+
+        err_noisy = ctx_noisy.exception
+        self.assertIsNone(err_noisy.__cause__)
+        self.assertIsNone(err_noisy.__context__)
+        detail = err_noisy.detail or ""
+        self.assertEqual(len(detail), http._ERROR_DETAIL_LIMIT)
+        self.assertIn("bad json:", detail)
+        self.assertIn("<REDACTED>", detail)
+        self.assertIn("https://internal.local/x", detail)
+        for leaked in (dummy_val, "admin:pw", "\r", "\n", "\x1b"):
+            self.assertNotIn(leaked, detail)
+        self.assertNotIn(dummy_val, str(err_noisy))
+
+    def test_secrets_normalization_handles_bare_strings_and_iterators(self):
+        dummy_val = "demo/aaa+aaa"
+
+        # Bare-string secrets must not split character-by-character in get_json or request.
+        for label, call_fn, path_seg, body_prefix in (
+            (
+                "get_json",
+                lambda u: http.get_json(u, qps=0, secrets=dummy_val),
+                "status",
+                "denied for",
+            ),
+            (
+                "request",
+                lambda u: http.request("GET", u, qps=0, secrets=dummy_val),
+                "direct",
+                "direct denied",
+            ),
+        ):
+            with (
+                self.subTest(caller=label),
+                patch.object(http, "requests") as mock_lib,
+            ):
+                mock_lib.request.return_value = _ChunkedResp(
+                    403, f"{body_prefix} {dummy_val}".encode()
+                )
+                with self.assertRaises(EndpointError) as ctx:
+                    call_fn(f"https://example.com/{path_seg}/{dummy_val}")
+            err = ctx.exception
+            self.assertNotIn(dummy_val, str(err))
+            self.assertNotIn(dummy_val, err.detail or "")
+            self.assertIn(f"https://example.com/{path_seg}/<REDACTED>", str(err))
+            self.assertIn(f"{body_prefix} <REDACTED>", err.detail or "")
+
+        # Single-use generator secrets must be materialized once before JSON-parse error handling.
+        resp_gen = _make_response(status_code=200, content=b"not-json")
+        resp_gen.json.side_effect = ValueError(f"parse failed for {dummy_val}")
+        with patch.object(http, "requests") as mock_lib:
+            mock_lib.request.return_value = resp_gen
+            with self.assertRaises(EndpointError) as ctx_gen:
+                http.get_json(
+                    f"https://example.com/gen/{dummy_val}",
+                    qps=0,
+                    secrets=(s for s in (dummy_val,)),
+                )
+        err_gen = ctx_gen.exception
+        self.assertNotIn(dummy_val, str(err_gen))
+        self.assertNotIn(dummy_val, err_gen.detail or "")
+        self.assertIn("https://example.com/gen/<REDACTED>", str(err_gen))
+        self.assertIn("parse failed for <REDACTED>", err_gen.detail or "")
+
+        # None and empty entries inside valid iterables are ignored cleanly.
+        self.assertEqual(
+            http._sanitize_url(
+                f"https://example.com/{dummy_val}", secrets=(None, "", dummy_val)
+            ),
+            "https://example.com/<REDACTED>",
+        )
+
+    def test_invalid_secrets_types_fail_fast_before_http_call(self):
+        dummy_val = "demo/aaa+aaa"
+        for case_name, bad_secrets in (
+            ("empty_dict", {}),
+            ("non_empty_dict", {"api_key": dummy_val}),
+            ("empty_bytes", b""),
+            ("non_empty_bytes", b"dummy-bytes"),
+            ("bytearray", bytearray(b"buf")),
+            ("memoryview", memoryview(b"view")),
+            ("tuple_of_bytes", (b"nested-bytes",)),
+            ("tuple_of_int", (123,)),
+        ):
+            with (
+                self.subTest(case=case_name),
+                patch.object(http, "requests") as mock_lib,
+            ):
+                with self.assertRaises(TypeError):
+                    http.request(
+                        "GET",
+                        "https://example.com/api",
+                        qps=0,
+                        secrets=bad_secrets,  # type: ignore[arg-type]
+                    )
+                with self.assertRaises(TypeError):
+                    http.get_json(
+                        "https://example.com/api",
+                        qps=0,
+                        secrets=bad_secrets,  # type: ignore[arg-type]
+                    )
+                mock_lib.request.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

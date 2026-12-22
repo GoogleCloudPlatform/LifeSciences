@@ -1485,6 +1485,11 @@ class TestPortableArchiveSecretsAndPaths:
             "/etc/passwd",
             "C:foo.txt",
             "C:/windows/win.ini",
+            "./C:/windows/win.ini",
+            "././C:/windows/win.ini",
+            "./C:evil.txt",
+            "campaign/C:/evil.txt",
+            "campaign/file.txt:Zone.Identifier",
             "../escape.txt",
             "a/../../escape.txt",
             ".",
@@ -1961,6 +1966,28 @@ class TestPortableArchiveExportVerifyAndCLI:
             "INVALID_MANIFEST_JSON" in e
             for e in verify_portable_archive(dir_arc)["errors"]
         )
+
+    @pytest.mark.parametrize(
+        "evil_member",
+        [
+            "./C:/Windows/win.ini",
+            "./C:evil.txt",
+            "campaign/file.txt:Zone.Identifier",
+        ],
+    )
+    def test_verify_tar_rejects_drive_and_colon_members(
+        self, tmp_path: Path, evil_member: str
+    ) -> None:
+        evil_tar = tmp_path / "evil_member.tar.gz"
+        with tarfile.open(evil_tar, mode="w:gz") as tf:
+            payload = b"evil"
+            info = tarfile.TarInfo(name=evil_member)
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+        rep = verify_portable_archive(evil_tar)
+        assert rep["valid"] is False
+        assert rep["checks"]["path_safety"] == "FAIL"
+        assert any("PATH_SAFETY" in e for e in rep["errors"])
 
     def test_cli_main_verify_ok_failed_and_missing_arg(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
