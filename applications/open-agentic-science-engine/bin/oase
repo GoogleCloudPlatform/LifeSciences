@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Lightweight Scion Application PATH wrapper for `oase` (mounted RO at /scion-volumes/oase/bin/oase).
+# Resolves the pre-baked container science stack first (/opt/oase-science), then transitional
+# writable /scion-volumes/tools, failing closed with actionable remediation if neither exists.
+set -euo pipefail
+
+PREFIX="${OASE_SCIENCE_PREFIX:-/opt/oase-science}"
+for candidate in "${PREFIX}" "/scion-volumes/tools"; do
+  if [[ -x "${candidate}/.venv/bin/oase" ]]; then
+    if [[ -f "${candidate}/env.sh" ]]; then
+      # shellcheck disable=SC1090
+      source "${candidate}/env.sh"
+    fi
+    exec "${candidate}/.venv/bin/oase" "$@"
+  fi
+done
+
+echo "ERROR: oase science environment not found in '${PREFIX}' or '/scion-volumes/tools'." >&2
+echo "Remediation: use a pre-baked oase-science harness image (Dockerfile.oase-science) or run the bootstrapper template." >&2
+exit 127

@@ -1,0 +1,56 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+#
+# Pre-baked oase science stack container image for Scion Applications (project.applications / P8).
+# Bakes the heavy >1 GiB Python .venv + compiled binaries (fpocket, AutoDock Vina, hypex, elo,
+# KaTeX, OpenBabel) into /opt/oase-science so the Scion Application snapshot stays <20 MiB
+# (well inside Scion's 256 MiB read-only snapshot limit) and eliminates bootstrapper's
+# 10-20 minute per-project runtime build.
+#
+# Build from GoogleCloudPlatform/LifeSciences repo root:
+#   docker build -f applications/open-agentic-science-engine/Dockerfile.oase-science \
+#     --build-arg BASE_IMAGE=us-central1-docker.pkg.dev/<project>/scion/scion-antigravity:latest \
+#     -t us-central1-docker.pkg.dev/<project>/oase/oase-antigravity:1.0.0 .
+
+ARG BASE_IMAGE=debian:bookworm-slim
+FROM ${BASE_IMAGE}
+
+USER root
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    OASE_SCIENCE_PREFIX=/opt/oase-science \
+    PATH="/opt/oase-science/bin:/opt/oase-science/.venv/bin:${PATH}"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 python3-venv python3-dev \
+    build-essential libc6-dev libstdc++-12-dev libc-bin \
+    curl ca-certificates tar coreutils git openbabel \
+    nodejs npm \
+ && rm -rf /var/lib/apt/lists/*
+
+# Copy only the tools/ install sources to maximize Docker layer cache hits.
+COPY applications/open-agentic-science-engine/tools /tmp/oase-tools-src
+
+RUN set -eux; \
+    cd /tmp/oase-tools-src; \
+    ./bootstrap-preflight.sh --no-remediate || true; \
+    OASE_TOOLS_DIR="${OASE_SCIENCE_PREFIX}" ./install.sh --prefix "${OASE_SCIENCE_PREFIX}"; \
+    . "${OASE_SCIENCE_PREFIX}/env.sh"; \
+    oase doctor; \
+    rm -rf /tmp/oase-tools-src; \
+    chmod -R a+rX "${OASE_SCIENCE_PREFIX}"
+
+# Restore non-root user (required by Scion Helm chart PR #7332 runAsNonRoot enforcement).
+USER 1000:1000
