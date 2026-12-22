@@ -49,6 +49,7 @@ VALID_REVIEW_STANCES = ("COMMENT", "CONCUR", "REQUEST_CHANGES")
 VALID_COSIGN_ACTIONS = ("SIGN", "REQUEST_COSIGN", "DISSENT")
 VALID_HANDOFF_PRIORITIES = ("NORMAL", "URGENT")
 VALID_HANDOFF_STATUSES = ("OPEN", "ACKNOWLEDGED", "RESOLVED")
+VALID_HANDOFF_RESOLUTION_STATUSES = ("ACKNOWLEDGED", "RESOLVED")
 
 _MENTION_RE = re.compile(r"@([A-Za-z0-9._+-]+(?:@[A-Za-z0-9.-]+)?)")
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -86,19 +87,30 @@ def extract_mentions(text: str) -> list[str]:
     return seen
 
 
-def parse_ndjson_records(raw_text: str) -> list[dict[str, Any]]:
-    """Parses NDJSON lines deterministically, skipping blank lines and malformed lines."""
+def parse_ndjson_records(
+    raw_text: str, *, strict: bool = False
+) -> list[dict[str, Any]]:
+    """Parses NDJSON lines deterministically; raises on malformed lines when *strict* is True."""
     out: list[dict[str, Any]] = []
-    for ln in str(raw_text or "").splitlines():
+    for lineno, ln in enumerate(str(raw_text or "").splitlines(), start=1):
         s = ln.strip()
         if not s:
             continue
         try:
             obj = json.loads(s)
-            if isinstance(obj, dict):
-                out.append(obj)
-        except ValueError:
+        except ValueError as exc:
+            if strict:
+                raise ValueError(
+                    f"Malformed NDJSON record at line {lineno}: {exc}"
+                ) from exc
             continue
+        if isinstance(obj, dict):
+            out.append(obj)
+        elif strict:
+            raise ValueError(
+                f"Malformed NDJSON record at line {lineno}: expected JSON object, "
+                f"got {type(obj).__name__}"
+            )
     return out
 
 
@@ -178,7 +190,7 @@ def build_cosign_gate_record(
     principal = normalize_scientist_principal(actor)
     if not principal:
         raise ValueError("Authenticated scientist principal is required.")
-    role = str(actor_role or "Scientist").strip()
+    role = str(actor_role or "").strip() or UNASSIGNED_COSIGN_ROLE
     rat = str(rationale or "").strip()
     if act in ("SIGN", "DISSENT") and not rat:
         raise ValueError(f"`rationale` is required for co-sign action {act!r}.")
@@ -215,80 +227,111 @@ def build_cosign_gate_record(
     return rec
 
 
+UNASSIGNED_COSIGN_ROLE = "unassigned"
+
+
+def is_verified_cosign_role(role: Any) -> bool:
+    return str(role or "").strip().lower() not in ("", UNASSIGNED_COSIGN_ROLE)
+
+
 def aggregate_cosign_gates(
     records: Sequence[Mapping[str, Any]],
 ) -> dict[str, dict[str, Any]]:
     """Computes live multi-scientist quorum status per `stage_id`."""
     by_stage: dict[str, dict[str, Any]] = {}
+    stage_idx: dict[str, dict[str, Any]] = {}
     for r in records or []:
         if not isinstance(r, Mapping):
             continue
         sid = str(r.get("stage_id") or "").strip()
         if not sid:
             continue
-        entry = by_stage.setdefault(
-            sid,
-            {
+        entry = by_stage.get(sid)
+        if entry is None:
+            entry = {
                 "stage_id": sid,
                 "stage_name": str(r.get("stage_name") or sid),
-                "quorum_min": max(2, int(r.get("quorum_min") or 2)),
+                "quorum_min": 2,
                 "required_roles": [],
                 "signatures": [],
                 "dissents": [],
                 "pending_requests": [],
                 "quorum_met": False,
-            },
-        )
-        if r.get("quorum_min"):
-            entry["quorum_min"] = max(entry["quorum_min"], int(r["quorum_min"]))
-        for role in r.get("required_roles") or []:
-            rs = str(role).strip()
-            if rs and rs not in entry["required_roles"]:
-                entry["required_roles"].append(rs)
+            }
+            by_stage[sid] = entry
+            stage_idx[sid] = {
+                "sigs": {},
+                "dissents": {},
+                "verified_sigs": set(),
+                "verified_dissents": set(),
+                "pending_colleagues": set(),
+                "req_seen": set(),
+            }
+        idx = stage_idx[sid]
+        actor_role = str(r.get("actor_role") or "").strip() or UNASSIGNED_COSIGN_ROLE
+        is_verified = is_verified_cosign_role(actor_role)
+        if is_verified:
+            if r.get("quorum_min"):
+                entry["quorum_min"] = max(entry["quorum_min"], int(r["quorum_min"]))
+            for role in r.get("required_roles") or []:
+                rs = str(role).strip()
+                if rs and rs not in idx["req_seen"]:
+                    idx["req_seen"].add(rs)
+                    entry["required_roles"].append(rs)
         act = str(r.get("action") or "").upper()
         actor = str(r.get("actor") or "")
+        has_verified_vote = (
+            actor in idx["verified_sigs"] or actor in idx["verified_dissents"]
+        )
         if act == "SIGN":
-            # Deduplicate by actor (latest vote wins; clears any prior DISSENT by the same actor)
-            entry["signatures"] = [
-                s for s in entry["signatures"] if s.get("actor") != actor
-            ]
-            entry["dissents"] = [
-                d for d in entry["dissents"] if d.get("actor") != actor
-            ]
-            entry["signatures"].append(
-                {
-                    "actor": actor,
-                    "actor_role": str(r.get("actor_role") or "Scientist"),
-                    "rationale": str(r.get("rationale") or ""),
-                    "timestamp_utc": str(r.get("timestamp_utc") or ""),
-                    "sha256": str(r.get("sha256") or ""),
-                }
-            )
-            entry["pending_requests"] = [
-                p
-                for p in entry["pending_requests"]
-                if p.get("requested_colleague") != actor
-            ]
+            vote = {
+                "actor": actor,
+                "actor_role": actor_role,
+                "rationale": str(r.get("rationale") or ""),
+                "timestamp_utc": str(r.get("timestamp_utc") or ""),
+                "sha256": str(r.get("sha256") or ""),
+            }
+            if is_verified:
+                # Verified vote supersedes any prior SIGN/DISSENT and clears pending requests.
+                idx["sigs"].pop(actor, None)
+                idx["dissents"].pop(actor, None)
+                idx["verified_dissents"].discard(actor)
+                idx["sigs"][actor] = vote
+                idx["verified_sigs"].add(actor)
+                if actor in idx["pending_colleagues"]:
+                    entry["pending_requests"] = [
+                        p
+                        for p in entry["pending_requests"]
+                        if p.get("requested_colleague") != actor
+                    ]
+                    idx["pending_colleagues"].discard(actor)
+            elif not has_verified_vote:
+                # Unverified SIGN is recorded for visibility only; never clears verified votes or requests.
+                idx["sigs"].pop(actor, None)
+                idx["dissents"].pop(actor, None)
+                idx["sigs"][actor] = vote
         elif act == "DISSENT":
-            # Deduplicate by actor (latest vote wins; clears any prior SIGN by the same actor)
-            entry["signatures"] = [
-                s for s in entry["signatures"] if s.get("actor") != actor
-            ]
-            entry["dissents"] = [
-                d for d in entry["dissents"] if d.get("actor") != actor
-            ]
-            entry["dissents"].append(
-                {
-                    "actor": actor,
-                    "actor_role": str(r.get("actor_role") or "Scientist"),
-                    "rationale": str(r.get("rationale") or ""),
-                    "timestamp_utc": str(r.get("timestamp_utc") or ""),
-                    "sha256": str(r.get("sha256") or ""),
-                }
-            )
+            vote = {
+                "actor": actor,
+                "actor_role": actor_role,
+                "rationale": str(r.get("rationale") or ""),
+                "timestamp_utc": str(r.get("timestamp_utc") or ""),
+                "sha256": str(r.get("sha256") or ""),
+            }
+            if is_verified:
+                # Verified vote supersedes any prior SIGN/DISSENT by the same actor.
+                idx["sigs"].pop(actor, None)
+                idx["dissents"].pop(actor, None)
+                idx["verified_sigs"].discard(actor)
+                idx["dissents"][actor] = vote
+                idx["verified_dissents"].add(actor)
+            elif not has_verified_vote:
+                idx["sigs"].pop(actor, None)
+                idx["dissents"].pop(actor, None)
+                idx["dissents"][actor] = vote
         elif act == "REQUEST_COSIGN" and r.get("requested_colleague"):
             req_col = str(r.get("requested_colleague"))
-            if not any(s.get("actor") == req_col for s in entry["signatures"]):
+            if req_col not in idx["verified_sigs"]:
                 entry["pending_requests"].append(
                     {
                         "requested_by": actor,
@@ -297,14 +340,28 @@ def aggregate_cosign_gates(
                         "timestamp_utc": str(r.get("timestamp_utc") or ""),
                     }
                 )
+                idx["pending_colleagues"].add(req_col)
 
-    for entry in by_stage.values():
-        signed_roles = {s["actor_role"].lower() for s in entry["signatures"]}
+    for sid, entry in by_stage.items():
+        idx = stage_idx[sid]
+        entry["signatures"] = list(idx["sigs"].values())
+        entry["dissents"] = list(idx["dissents"].values())
+        verified_signatures = [
+            s
+            for s in entry["signatures"]
+            if is_verified_cosign_role(s.get("actor_role"))
+        ]
+        verified_dissents = [
+            d for d in entry["dissents"] if is_verified_cosign_role(d.get("actor_role"))
+        ]
+        signed_roles = {
+            str(s.get("actor_role") or "").strip().lower() for s in verified_signatures
+        }
         entry["pending_roles"] = [
             role for role in entry["required_roles"] if role.lower() not in signed_roles
         ]
-        entry["signed_count"] = len(entry["signatures"])
-        entry["dissent_count"] = len(entry["dissents"])
+        entry["signed_count"] = len(verified_signatures)
+        entry["dissent_count"] = len(verified_dissents)
         entry["quorum_met"] = (
             entry["signed_count"] >= entry["quorum_min"]
             and len(entry["pending_roles"]) == 0
@@ -369,10 +426,17 @@ def build_scientist_handoff_record(
     return rec
 
 
+HANDOFF_ALLOWED_TRANSITIONS: dict[str, tuple[str, ...]] = {
+    "OPEN": ("ACKNOWLEDGED", "RESOLVED"),
+    "ACKNOWLEDGED": ("RESOLVED",),
+    "RESOLVED": (),
+}
+
+
 def collapse_scientist_handoffs(
     records: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Folds append-only handoff updates by `handoff_id` into current state."""
+    """Folds append-only handoff updates by `handoff_id` into current state monotonically."""
     by_id: dict[str, dict[str, Any]] = {}
     order: list[str] = []
     for r in records or []:
@@ -384,18 +448,23 @@ def collapse_scientist_handoffs(
         if hid not in by_id:
             order.append(hid)
             by_id[hid] = dict(r)
-        else:
-            cur = by_id[hid]
-            if r.get("status"):
-                cur["status"] = str(r["status"]).upper()
-            if r.get("resolution_note"):
-                cur["resolution_note"] = r["resolution_note"]
-            if r.get("resolved_by"):
-                cur["resolved_by"] = r["resolved_by"]
-            if r.get("timestamp_utc"):
-                cur["updated_at_utc"] = r["timestamp_utc"]
-            if r.get("sha256"):
-                cur["latest_sha256"] = r["sha256"]
+            continue
+        cur = by_id[hid]
+        cur_status = str(cur.get("status") or "OPEN").strip().upper()
+        new_status = str(r.get("status") or "").strip().upper()
+        # Only accept monotonic forward transitions; never revert RESOLVED or
+        # apply status-less/unknown follow-up records.
+        if new_status not in HANDOFF_ALLOWED_TRANSITIONS.get(cur_status, ()):
+            continue
+        cur["status"] = new_status
+        if r.get("resolution_note"):
+            cur["resolution_note"] = r["resolution_note"]
+        if r.get("resolved_by"):
+            cur["resolved_by"] = r["resolved_by"]
+        if r.get("timestamp_utc"):
+            cur["updated_at_utc"] = r["timestamp_utc"]
+        if r.get("sha256"):
+            cur["latest_sha256"] = r["sha256"]
     # Open/urgent first, then newest
     items = [by_id[k] for k in order]
     items.sort(

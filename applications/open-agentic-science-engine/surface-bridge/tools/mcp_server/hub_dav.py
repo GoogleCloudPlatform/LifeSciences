@@ -28,6 +28,7 @@ import threading
 import time
 import urllib.parse
 from collections import OrderedDict
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -38,7 +39,6 @@ from tools.mcp_server.session_store import (
     _PROJECT_CTRL_FLAVOR_CACHE,
     _PROJECT_CTRL_FLAVOR_LOCK,
     _RUN_FILE_RE,
-    _SAFE_PROJECT_ID_RE,
     AUTH_TOKEN_S,
     SERVICE_CALL_S,
     _dav_staged_cache_dir,
@@ -47,6 +47,7 @@ from tools.mcp_server.session_store import (
     _ensure_project_scion_dir,
     _home_dir,
     _hub_url,
+    _is_safe_project_id,
     _oase_client_module,
     _populate_projects_cache,
     _resolve_session_id,
@@ -894,7 +895,7 @@ def _tool_get_messages(args: dict[str, Any]) -> str:
 
 def _dav_url(project_id: str, rel_path: str) -> str:
     clean_pid = (project_id or "").strip()
-    if not _SAFE_PROJECT_ID_RE.match(clean_pid) or ".." in clean_pid:
+    if not _is_safe_project_id(clean_pid):
         raise ValueError(f"Invalid project_id for WebDAV request: {project_id!r}")
     if "\\" in rel_path or "\x00" in rel_path:
         raise ValueError(
@@ -1122,15 +1123,7 @@ def _dav_mkcol_recursive(
         _dav_mkcol(_dav_url(project_id, accum), timeout=timeout)
 
 
-def _dav_append_ndjson(
-    project_id: str,
-    program_slug: str,
-    rel_path: str,
-    record: dict[str, Any],
-    *,
-    max_attempts: int = 5,
-) -> str:
-    """Appends one canonical JSON line to a campaign WebDAV NDJSON file with optimistic concurrency."""
+def _resolve_campaign_dav_rel(program_slug: str, rel_path: str) -> str:
     dde_mod = _dde_client_module()
     clean_slug = (
         dde_mod._validate_safe_slug(program_slug, what="program_slug")
@@ -1138,30 +1131,81 @@ def _dav_append_ndjson(
         else ""
     )
     clean_rel, _ = dde_mod._validate_safe_rel_path(str(rel_path or "").strip())
-    full_rel = f"{clean_slug}/{clean_rel}" if clean_slug else clean_rel
-    if "/" in full_rel:
-        parent_rel = full_rel.rsplit("/", 1)[0]
+    return f"{clean_slug}/{clean_rel}" if clean_slug else clean_rel
+
+
+def _dav_concurrency_headers(
+    hdrs: Mapping[str, str] | None,
+    *,
+    full_rel: str,
+    require_validator: bool,
+) -> dict[str, str]:
+    norm_hdrs = {
+        str(k).strip().lower(): str(v).strip() for k, v in (hdrs or {}).items()
+    }
+    etag = norm_hdrs.get("etag", "")
+    # RFC 9110 §13.1.1: If-Match requires strong comparison, so weak ETags
+    # (W/"...") cannot be used and must fall back to Last-Modified.
+    if etag and not etag.lower().startswith("w/"):
+        return {"If-Match": etag}
+    last_modified = norm_hdrs.get("last-modified", "")
+    if last_modified:
+        return {"If-Unmodified-Since": last_modified}
+    if require_validator:
+        raise RuntimeError(
+            f"WebDAV GET for {full_rel!r} returned neither a strong ETag nor "
+            "Last-Modified concurrency validator; refusing unguarded append."
+        )
+    return {}
+
+
+def _dav_append_ndjson_impl(
+    project_id: str,
+    program_slug: str,
+    rel_path: str,
+    *,
+    record: dict[str, Any] | None = None,
+    record_builder: Callable[[list[dict[str, Any]]], dict[str, Any]] | None = None,
+    max_attempts: int = 5,
+    require_validator: bool = False,
+    mkcol_before_get: bool = False,
+) -> tuple[str, dict[str, Any]]:
+    full_rel = _resolve_campaign_dav_rel(program_slug, rel_path)
+    parent_rel = full_rel.rsplit("/", 1)[0] if "/" in full_rel else ""
+    mkcol_done = False
+    if mkcol_before_get and parent_rel:
         _dav_mkcol_recursive(project_id, parent_rel)
+        mkcol_done = True
     target_url = _dav_url(project_id, full_rel)
-    new_line = json.dumps(record, sort_keys=True, ensure_ascii=True) + "\n"
     attempts = max(1, int(max_attempts))
     last_status = 0
     last_out = ""
     for _ in range(attempts):
         st_get, hdrs, body = _dav_get(target_url)
-        extra_headers: dict[str, str] = {}
         if st_get == 200:
+            existing_records = (
+                _parse_dav_ndjson_strict(body, full_rel=full_rel)
+                if record_builder is not None
+                else []
+            )
             existing = (body.rstrip("\n") + "\n") if body else ""
-            etag = (hdrs or {}).get("etag", "").strip()
-            if etag:
-                extra_headers["If-Match"] = etag
+            extra_headers = _dav_concurrency_headers(
+                hdrs, full_rel=full_rel, require_validator=require_validator
+            )
         elif st_get == 404:
+            existing_records = []
             existing = ""
-            extra_headers["If-None-Match"] = "*"
+            extra_headers = {"If-None-Match": "*"}
         else:
             raise RuntimeError(
                 f"WebDAV GET before append failed for {full_rel!r} (HTTP {st_get}): {(body or '')[:240]}"
             )
+        rec = record_builder(existing_records) if record_builder is not None else record
+        assert rec is not None
+        if st_get == 404 and not mkcol_done and parent_rel:
+            _dav_mkcol_recursive(project_id, parent_rel)
+            mkcol_done = True
+        new_line = json.dumps(rec, sort_keys=True, ensure_ascii=True) + "\n"
         payload = (existing + new_line).encode("utf-8")
         st_put, put_out = _dav_put(
             target_url,
@@ -1170,7 +1214,7 @@ def _dav_append_ndjson(
             extra_headers=extra_headers,
         )
         if st_put in (200, 201, 204):
-            return full_rel
+            return full_rel, rec
         last_status, last_out = st_put, put_out
         if st_put == 412:
             continue
@@ -1180,6 +1224,86 @@ def _dav_append_ndjson(
     raise RuntimeError(
         f"WebDAV PUT optimistic concurrency conflict for {full_rel!r} after {attempts} attempts "
         f"(HTTP {last_status}): {last_out[:300]}"
+    )
+
+
+def _dav_append_ndjson(
+    project_id: str,
+    program_slug: str,
+    rel_path: str,
+    record: dict[str, Any],
+    *,
+    max_attempts: int = 5,
+) -> str:
+    """Appends one canonical JSON line to a campaign WebDAV NDJSON file with optimistic concurrency."""
+    full_rel, _ = _dav_append_ndjson_impl(
+        project_id,
+        program_slug,
+        rel_path,
+        record=record,
+        max_attempts=max_attempts,
+        require_validator=False,
+        mkcol_before_get=True,
+    )
+    return full_rel
+
+
+def _parse_dav_ndjson_strict(body: str, *, full_rel: str) -> list[dict[str, Any]]:
+    """Strictly parses a WebDAV NDJSON body, rejecting HTML error pages and malformed lines."""
+    head = (body or "")[:500]
+    if (
+        "<title>Sign in" in head
+        or "<title>Signin" in head
+        or "<title>404 Not Found</title>" in head
+    ):
+        raise RuntimeError(
+            f"WebDAV GET for {full_rel!r} returned an unexpected HTML response."
+        )
+    collab_mod = _scicore_module("oase_collab")
+    try:
+        return collab_mod.parse_ndjson_records(body, strict=True)
+    except ValueError as exc:
+        raise RuntimeError(f"Malformed NDJSON in {full_rel!r}: {exc}") from exc
+
+
+def _dav_read_ndjson(
+    project_id: str,
+    program_slug: str,
+    rel_path: str,
+) -> list[dict[str, Any]]:
+    """Reads and strictly parses a campaign WebDAV NDJSON file fail-closed (404 -> [])."""
+    full_rel = _resolve_campaign_dav_rel(program_slug, rel_path)
+    st_get, _hdrs, body = _dav_get(_dav_url(project_id, full_rel))
+    if st_get == 404:
+        return []
+    if st_get != 200:
+        raise RuntimeError(
+            f"WebDAV GET failed for {full_rel!r} (HTTP {st_get}): {(body or '')[:240]}"
+        )
+    return _parse_dav_ndjson_strict(body, full_rel=full_rel)
+
+
+def _dav_compare_and_append_ndjson(
+    project_id: str,
+    program_slug: str,
+    rel_path: str,
+    record_builder: Callable[[list[dict[str, Any]]], dict[str, Any]],
+    *,
+    max_attempts: int = 5,
+) -> tuple[str, dict[str, Any]]:
+    """Reads, validates/builds a record, and appends to a WebDAV NDJSON file under one ETag loop.
+
+    On HTTP 412 conflicts, re-GETs the latest file body, strictly re-parses it,
+    and re-invokes ``record_builder(existing_records)`` before retrying PUT.
+    """
+    return _dav_append_ndjson_impl(
+        project_id,
+        program_slug,
+        rel_path,
+        record_builder=record_builder,
+        max_attempts=max_attempts,
+        require_validator=True,
+        mkcol_before_get=False,
     )
 
 

@@ -53,6 +53,7 @@ from tools.mcp_server.session_store import (
     _economics_ledger,
     _home_dir,
     _hub_url,
+    _is_safe_project_id,
     _populate_projects_cache,
     _resolve_project_id,
     _resolve_session_project_id,
@@ -501,6 +502,73 @@ def _fetch_auth_me_optional(hub_url: str) -> dict[str, Any] | None:
     return None
 
 
+_HUB_AUTH_REJECT_HTTP_RE = re.compile(r"\bHTTP\s+(?:401|403)\b")
+
+
+def _is_hub_auth_rejection_body(body: str) -> bool:
+    head_lower = (body or "")[:500].lower()
+    return (
+        "401 unauthorized" in head_lower
+        or "<title>signin" in head_lower
+        or "<title>sign in" in head_lower
+    )
+
+
+def _is_hub_app_auth_rejection(exc: BaseException) -> bool:
+    text = str(exc)
+    if "SCION_HUB_AUTH_ERROR" not in text:
+        return False
+    text_lower = text.lower()
+    return (
+        bool(_HUB_AUTH_REJECT_HTTP_RE.search(text))
+        or "hub authentication rejected" in text_lower
+        or "401 unauthorized" in text_lower
+        or "<title>signin" in text_lower
+        or "<title>sign in" in text_lower
+    )
+
+
+def _fetch_auth_me_for_verification(hub_url: str) -> dict[str, Any] | None:
+    """Fetches `GET /api/v1/auth/me`, failing closed on auth/transport rejections and sign-in pages.
+
+    Returns ``None`` only when the Hub is unreachable/offline or returns a
+    non-authentication error, never when credentials are rejected.
+    """
+    clean_hub = str(hub_url or "").rstrip("/")
+    if not clean_hub:
+        return None
+    try:
+        status, body = _sso_http_status(f"{clean_hub}/api/v1/auth/me", method="GET")
+    except Exception as exc:
+        if _scicore_module("iap_transport").is_transport_error(exc):
+            raise PermissionError(
+                "HUB_AUTH_REJECTED: Scion Hub transport authentication was rejected."
+            ) from exc
+        if _is_hub_app_auth_rejection(exc):
+            raise PermissionError(
+                "HUB_AUTH_REJECTED: Scion Hub rejected app-layer authentication."
+            ) from exc
+        print(
+            f"[scion_mcp_server] auth/me verification skipped: {exc}", file=sys.stderr
+        )
+        return None
+    if status in (401, 403):
+        raise PermissionError(
+            f"HUB_AUTH_REJECTED: Scion Hub rejected authentication for `/api/v1/auth/me` (HTTP {status})."
+        )
+    if _is_hub_auth_rejection_body(body):
+        raise PermissionError(
+            "HUB_AUTH_REJECTED: Scion Hub returned an authentication rejection page for `/api/v1/auth/me`."
+        )
+    if status != 200 or not (body and body.strip()):
+        return None
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 def _fetch_project_members_optional(
     hub_url: str,
     project_id: str,
@@ -508,7 +576,7 @@ def _fetch_project_members_optional(
     """Fetches `GET /api/v1/projects/{projectId}/members`; fails soft to `None`."""
     clean_hub = str(hub_url or "").rstrip("/")
     clean_pid = str(project_id or "").strip()
-    if not clean_hub or not clean_pid:
+    if not clean_hub or not clean_pid or not _is_safe_project_id(clean_pid):
         return None
     encoded_pid = urllib.parse.quote(clean_pid, safe="")
     try:
@@ -646,6 +714,138 @@ def _require_member_management_access(
         "http_status": 403,
         "message": f"Only oase admin-level users can perform {action_name} (current role: {role}).",
     }
+
+
+_PROJECT_ROLE_RANK: dict[str, int] = {
+    "project-owner": 3,
+    "project-admin": 2,
+    "project-member": 1,
+}
+
+
+def _extract_verified_project_roles(
+    hub_url: str,
+    project_id: str,
+    caller_ids: set[str],
+) -> list[str]:
+    members_raw = _fetch_project_members_optional(hub_url, project_id)
+    if not isinstance(members_raw, dict) or not isinstance(
+        members_raw.get("items"), list
+    ):
+        return []
+    matched: list[tuple[int, str]] = []
+    for item in members_raw["items"]:
+        if not isinstance(item, dict):
+            continue
+        ptype = (
+            str(item.get("principalType") or item.get("principal_type") or "user")
+            .strip()
+            .lower()
+        )
+        if ptype != "user":
+            continue
+        pid_l = (
+            str(item.get("principalId") or item.get("principal_id") or "")
+            .strip()
+            .lower()
+        )
+        if not pid_l or pid_l not in caller_ids:
+            continue
+        rname = str(item.get("roleName") or item.get("role_name") or "").strip()
+        if rname:
+            matched.append((_PROJECT_ROLE_RANK.get(rname.lower(), 0), rname))
+    matched.sort(key=lambda pair: pair[0], reverse=True)
+    return [rname for _rank, rname in matched]
+
+
+def _resolve_verified_caller_roles(
+    user_email: str,
+    *,
+    project_id: str | None = None,
+    require_live_hub_auth: bool = False,
+    hub_role_allowlist: frozenset[str] | None = None,
+) -> tuple[str, ...]:
+    """Resolves verified roles for the authenticated principal from config.toml and Scion Hub RBAC.
+
+    Sources (highest priority first):
+      1. Operator-configured ``[signoff_roles]`` table in ``~/.config/oase/config.toml``.
+      2. Live Scion Hub project membership roles (``GET /api/v1/projects/{project_id}/members``)
+         and global Hub role (``GET /api/v1/auth/me``) when Hub verifies the same principal
+         (optionally filtered by lowercase ``hub_role_allowlist`` while leaving ``[signoff_roles]``
+         unfiltered).
+
+    Never reads client-supplied MCP tool arguments. Raises ``PermissionError`` when a
+    live Hub explicitly rejects credentials (HTTP 401/403 or transport-auth rejection),
+    when ``/api/v1/auth/me`` omits or contradicts ``user_email``, or when
+    ``require_live_hub_auth=True`` and live ``/api/v1/auth/me`` cannot be confirmed.
+    """
+    clean_pid: str | None = None
+    if project_id is not None:
+        clean_pid = str(project_id).strip()
+        if clean_pid and not _is_safe_project_id(clean_pid):
+            raise ValueError(
+                f"Invalid project_id for role verification: {project_id!r}"
+            )
+        clean_pid = clean_pid or None
+
+    cfg_mod = _scicore_module("platform_config")
+    norm_email = cfg_mod.normalize_role_principal(user_email)
+    if not norm_email:
+        if require_live_hub_auth:
+            raise PermissionError(
+                "HUB_AUTH_UNVERIFIED: authenticated caller principal is empty."
+            )
+        return ()
+
+    roles: list[str] = []
+    seen_lower: set[str] = set()
+
+    def _add(role_val: Any) -> None:
+        r = str(role_val or "").strip()
+        if r and r.lower() not in seen_lower:
+            seen_lower.add(r.lower())
+            roles.append(r)
+
+    for cfg_role in cfg_mod.signoff_roles_for_principal(user_email):
+        _add(cfg_role)
+
+    hub_url = (_safe_hub_url() or "").rstrip("/")
+    auth_me = _fetch_auth_me_for_verification(hub_url) if hub_url else None
+    if not isinstance(auth_me, dict):
+        if require_live_hub_auth:
+            raise PermissionError(
+                "HUB_AUTH_UNVERIFIED: live Scion Hub `/api/v1/auth/me` verification is required."
+            )
+        return tuple(roles)
+
+    hub_role, flat_me = _extract_auth_me_role(auth_me)
+    me_email = cfg_mod.normalize_role_principal(flat_me.get("email") or "")
+    if not me_email or me_email != norm_email:
+        # Live Hub either omitted email or authenticated a different principal
+        # than user_email: fail closed (never echo email PII, never fall through).
+        raise PermissionError(
+            "HUB_PRINCIPAL_MISMATCH: live Scion Hub `/api/v1/auth/me` principal "
+            "could not be verified against the authenticated caller."
+        )
+
+    caller_ids = {
+        str(flat_me.get(k) or "").strip().lower()
+        for k in ("id", "userId", "user_id", "email")
+        if str(flat_me.get(k) or "").strip()
+    }
+    hub_roles: list[str] = []
+    if clean_pid and caller_ids:
+        hub_roles.extend(
+            _extract_verified_project_roles(hub_url, clean_pid, caller_ids)
+        )
+    if hub_role and hub_role != "unknown":
+        hub_roles.append(hub_role)
+
+    for rname in hub_roles:
+        if hub_role_allowlist is None or rname.lower() in hub_role_allowlist:
+            _add(rname)
+
+    return tuple(roles)
 
 
 def _resolve_project_role_uuid(

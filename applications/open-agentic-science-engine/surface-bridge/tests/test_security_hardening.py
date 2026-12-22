@@ -28,10 +28,19 @@ from typing import Any
 
 import pytest
 
-from scicore import a2ui, surface_envelope
+from scicore import (
+    a2ui,
+    oase_collab,
+    platform_config,
+    state_io,
+    state_layout,
+    surface_envelope,
+)
 from tools.mcp_server import (
     hub_dav,
     inbound_relay,
+    mission_actions,
+    mission_snapshot,
     project_bootstrap,
     session_store,
     tool_schemas,
@@ -41,17 +50,34 @@ PROJ_A = "11111111-1111-1111-1111-111111111111"
 
 
 @pytest.fixture(autouse=True)
-def _isolate_ambient_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def _isolate_ambient_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     """Isolate host config, session dirs, proxy vars, and template allowlist env vars."""
+    tmp_path.chmod(0o700)
     home = tmp_path / "home"
     home.mkdir()
+    home.chmod(0o700)
+    xdg = home / ".config"
+    xdg.mkdir()
+    xdg.chmod(0o700)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
     monkeypatch.setenv("SCION_SESSION_STATE_DIR", str(tmp_path / "sessions"))
     for var in (
         "OASE_CONFIG",
         "SCION_HUB_URL",
+        "SCION_USER_EMAIL",
+        "SCION_SESSION_ID",
+        "OASE_SESSION_ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "GEMINI_AGENT_SESSION_ID",
+        "OASE_SESSION_DB_PATH",
+        "SCION_RAW_IO_DB",
+        "SCICORE_AGENT_SCOPE",
+        "SCICORE_CAMPAIGN_ID",
+        "OASE_CAMPAIGN_ID",
+        "SCICORE_TASK_SCRATCH",
+        "OASE_ALLOWED_LOCAL_ROOT",
         "SCION_SERVICE_ACCOUNT_EMAIL",
         "OASE_SERVICE_ACCOUNT_EMAIL",
         "SCION_GCP_PROJECT_ID",
@@ -71,6 +97,9 @@ def _isolate_ambient_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         "no_proxy",
     ):
         monkeypatch.delenv(var, raising=False)
+    session_store.reset_session_bindings()
+    yield
+    session_store.reset_session_bindings()
 
 
 class TestA2UIShellQuoting:
@@ -459,3 +488,1729 @@ class TestTemplateSourceUrlValidation:
             props = by_name[tool_name]["inputSchema"]["properties"]
             assert "template_source_url" in props
             assert props["template_source_url"]["type"] == "string"
+
+
+class TestAccessControlAndAttributionHardening:
+    """Regression tests for stage-scope write isolation, verified gate roles, and audit attribution."""
+
+    def test_stage_scope_blocks_cross_campaign_writes_and_promotions(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        own = tmp_path / "program-state" / "campaigns" / "camp-alpha" / "session.json"
+        other = tmp_path / "program-state" / "campaigns" / "camp-beta" / "session.json"
+        scratch_doc = tmp_path / "scratch" / "t1" / "finding.json"
+        state_io.write_state(
+            scratch_doc,
+            {"ok": True},
+            schema_version=1,
+            written_by="test.task",
+        )
+
+        # Declared via SCICORE_CAMPAIGN_ID
+        monkeypatch.setenv("SCICORE_AGENT_SCOPE", "stage")
+        monkeypatch.setenv("SCICORE_CAMPAIGN_ID", "camp-alpha")
+        state_io.check_write_scope(own)
+        with pytest.raises(state_io.WriteScopeViolation, match="stage-scope"):
+            state_io.check_write_scope(other)
+        with pytest.raises(state_io.WriteScopeViolation, match="camp-beta"):
+            state_layout.promote(
+                scratch_doc, other, promoted_by="stage-mgr", schema_version=1
+            )
+
+        # OASE_CAMPAIGN_ID also governs stage scope
+        monkeypatch.delenv("SCICORE_CAMPAIGN_ID", raising=False)
+        monkeypatch.setenv("OASE_CAMPAIGN_ID", "camp-alpha")
+        state_io.check_write_scope(own)
+        with pytest.raises(state_io.WriteScopeViolation, match="camp-beta"):
+            state_io.check_write_scope(other)
+
+        # Undeclared campaign ID fails closed for stage scope on any campaign namespace
+        monkeypatch.delenv("OASE_CAMPAIGN_ID", raising=False)
+        with pytest.raises(state_io.WriteScopeViolation, match=r"\(undeclared\)"):
+            state_io.check_write_scope(own)
+
+    @staticmethod
+    def _write_signoff_config(
+        tmp_path: Path, body: str, name: str = "config.toml"
+    ) -> Path:
+        cfg_dir = tmp_path / "private_cfg"
+        cfg_dir.mkdir(mode=0o700, exist_ok=True)
+        cfg_dir.chmod(0o700)
+        cfg_path = cfg_dir / name
+        cfg_path.write_text(body, encoding="utf-8")
+        cfg_path.chmod(0o600)
+        return cfg_path
+
+    @staticmethod
+    def _write_plan(tmp_path: Path, name: str, payload: dict[str, Any]) -> Path:
+        plan_file = tmp_path / name
+        plan_file.write_text(json.dumps(payload), encoding="utf-8")
+        return plan_file
+
+    @staticmethod
+    def _stub_hub_rbac(
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        auth_me: dict[str, Any] | tuple[int, str] | Exception | None,
+        members_by_pid: dict[str, list[dict[str, Any]]] | None = None,
+    ) -> list[str]:
+        """Stubs `mission_snapshot._sso_http_status` for `/auth/me` and `/members`."""
+        seen_urls: list[str] = []
+
+        def _fake_http(url: str, method: str = "GET") -> tuple[int, str]:
+            _ = method
+            seen_urls.append(url)
+            if url.endswith("/api/v1/auth/me"):
+                if isinstance(auth_me, Exception):
+                    raise auth_me
+                if auth_me is None:
+                    return 503, "unreachable"
+                if isinstance(auth_me, tuple):
+                    return auth_me
+                return 200, json.dumps(auth_me)
+            if "/api/v1/projects/" in url and url.endswith("/members"):
+                pid = url.split("/api/v1/projects/", 1)[1].rsplit("/members", 1)[0]
+                items = (members_by_pid or {}).get(pid, [])
+                return 200, json.dumps({"items": items})
+            return 404, "{}"
+
+        monkeypatch.setattr(mission_snapshot, "_sso_http_status", _fake_http)
+        return seen_urls
+
+    @staticmethod
+    def _raise(exc: Exception) -> Any:
+        def _boom(*_args: Any, **_kwargs: Any) -> Any:
+            raise exc
+
+        return _boom
+
+    def test_plan_gate_signoff_requires_auth_and_hides_required_roles(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("OASE_ALLOWED_LOCAL_ROOT", str(tmp_path))
+        monkeypatch.setenv("SCION_HUB_URL", "https://hub.example.org")
+        self._stub_hub_rbac(monkeypatch, auth_me=None)
+
+        plan_file = self._write_plan(
+            tmp_path,
+            "operating_plan.json",
+            {
+                "stages": [
+                    {
+                        "stage_id": "G1",
+                        "status": "PENDING",
+                        "required_signoff_roles": ["VP Chemistry", "Sponsor"],
+                    },
+                    {
+                        "stage_id": "G2",
+                        "status": "PENDING",
+                        "required_signoff_roles": [],
+                    },
+                ]
+            },
+        )
+
+        # Unauthenticated caller fails closed BEFORE probing nonexistent plan_path.
+        monkeypatch.setattr(
+            mission_actions,
+            "_resolve_authenticated_user_email",
+            self._raise(RuntimeError("GATE_DECISION_AUTH_UNVERIFIED")),
+        )
+        with pytest.raises(RuntimeError, match="GATE_DECISION_AUTH_UNVERIFIED"):
+            mission_actions._tool_oase_mission_action(
+                {
+                    "action": "approve_advance_gate",
+                    "plan_path": str(tmp_path / "does_not_exist.json"),
+                    "stage_id": "G999",
+                    "rationale": "Attempt unauthenticated probe",
+                    "role": "Sponsor",
+                }
+            )
+
+        # Self-asserted role without verified config/Hub mapping is rejected without leaking req_roles or email PII.
+        monkeypatch.setattr(
+            mission_actions,
+            "_resolve_authenticated_user_email",
+            lambda: "intern@example.org",
+        )
+        with pytest.raises(PermissionError, match="UNAUTHORIZED_SIGNOFF_ROLE") as exc:
+            mission_actions._tool_oase_mission_action(
+                {
+                    "action": "approve_advance_gate",
+                    "plan_path": str(plan_file),
+                    "stage_id": "G1",
+                    "rationale": "Spoofed role claim",
+                    "role": "Sponsor",
+                }
+            )
+        assert "VP Chemistry" not in str(exc.value)
+        assert "Sponsor" not in str(exc.value)
+        assert "intern@example.org" not in str(exc.value)
+
+        # Unverified role and omitted role are rejected on stages with empty required_signoff_roles.
+        for g2_extra in ({"role": "VP Chemistry"}, {}):
+            with pytest.raises(PermissionError, match="UNAUTHORIZED_SIGNOFF_ROLE"):
+                mission_actions._tool_oase_mission_action(
+                    {
+                        "action": "approve_advance_gate",
+                        "plan_path": str(plan_file),
+                        "stage_id": "G2",
+                        "rationale": "Attempt unauthorized sign-off on empty required_signoff_roles",
+                        **g2_extra,
+                    }
+                )
+
+        # Even a Hub member without an elevated gate role cannot approve an empty-roles stage.
+        self._stub_hub_rbac(
+            monkeypatch,
+            auth_me={
+                "user": {
+                    "id": "u-intern",
+                    "email": "intern@example.org",
+                    "role": "member",
+                }
+            },
+        )
+        with pytest.raises(PermissionError, match="UNAUTHORIZED_SIGNOFF_ROLE"):
+            mission_actions._tool_oase_mission_action(
+                {
+                    "action": "approve_advance_gate",
+                    "plan_path": str(plan_file),
+                    "stage_id": "G2",
+                    "rationale": "Low-privilege Hub member cannot sign empty-roles gate",
+                }
+            )
+
+    def test_plan_gate_signoff_hub_auth_mismatch_and_rejection_fail_closed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("OASE_ALLOWED_LOCAL_ROOT", str(tmp_path))
+        monkeypatch.setenv("SCION_HUB_URL", "https://hub.example.org")
+        cfg_path = self._write_signoff_config(
+            tmp_path, '[signoff_roles]\n"vp@example.org" = ["VP Chemistry"]\n'
+        )
+        monkeypatch.setenv("OASE_CONFIG", str(cfg_path))
+        plan_file = self._write_plan(
+            tmp_path,
+            "operating_plan.json",
+            {
+                "stages": [
+                    {
+                        "stage_id": "G1",
+                        "status": "PENDING",
+                        "required_signoff_roles": ["VP Chemistry", "Sponsor"],
+                    },
+                    {
+                        "stage_id": "G2",
+                        "status": "PENDING",
+                        "required_signoff_roles": [],
+                    },
+                ]
+            },
+        )
+        monkeypatch.setattr(
+            mission_actions,
+            "_resolve_authenticated_user_email",
+            lambda: "vp@example.org",
+        )
+
+        # Empty user_email never receives Hub roles directly.
+        assert (
+            mission_snapshot._resolve_verified_caller_roles("", project_id=PROJ_A) == ()
+        )
+
+        # Mismatched, missing, or blank-email /auth/me fails closed without PII leakage
+        # and NEVER falls back to local [signoff_roles].
+        for bad_me in (
+            {
+                "user": {
+                    "id": "u-other",
+                    "email": "different-person@example.org",
+                    "role": "admin",
+                }
+            },
+            {"user": {"id": "bot-1", "role": "Sponsor"}},
+            {"user": {"id": "bot-2", "email": "   ", "role": "Sponsor"}},
+        ):
+            self._stub_hub_rbac(monkeypatch, auth_me=bad_me)
+            with pytest.raises(
+                PermissionError, match="HUB_PRINCIPAL_MISMATCH"
+            ) as exc_mm:
+                mission_actions._tool_oase_mission_action(
+                    {
+                        "action": "approve_advance_gate",
+                        "plan_path": str(plan_file),
+                        "stage_id": "G2",
+                        "rationale": "Unverified Hub identity must not use local config roles",
+                        "role": "VP Chemistry",
+                    }
+                )
+            assert "different-person@example.org" not in str(exc_mm.value)
+            assert "vp@example.org" not in str(exc_mm.value)
+
+        # HTTP 401/403, app-layer SCION_HUB_AUTH_ERROR rejections, HTTP 200 Sign-in/401
+        # pages, and transport-auth rejections all fail closed without using [signoff_roles].
+        for rejected in (
+            (401, "denied"),
+            (403, "denied"),
+            (200, "<html><head><title>Sign in - Hub</title></head></html>"),
+            (200, "<html><head><title>Signin</title></head></html>"),
+            (200, "401 Unauthorized: login required"),
+            RuntimeError("SCION_HUB_IAP_ERROR: Identity-Aware Proxy rejected token"),
+            RuntimeError("SCION_IAP_OAUTH_REFRESH_FAILED: refresh token revoked"),
+            ValueError("SCION_TRANSPORT_INVALID_TOKEN: malformed bearer token"),
+            RuntimeError(
+                "SCION_HUB_AUTH_ERROR: HTTPS POST https://hub.example.org/api/v1/auth/login "
+                "failed with HTTP 401 after 1 attempt(s): invalid token"
+            ),
+            RuntimeError(
+                "SCION_HUB_AUTH_ERROR: HTTPS POST https://hub.example.org/api/v1/auth/login "
+                "failed with HTTP 403 after 1 attempt(s): forbidden"
+            ),
+            RuntimeError(
+                "SCION_HUB_AUTH_ERROR: Hub authentication rejected request for "
+                "https://hub.example.org/api/v1/auth/login."
+            ),
+        ):
+            self._stub_hub_rbac(monkeypatch, auth_me=rejected)
+            with pytest.raises(PermissionError, match="HUB_AUTH_REJECTED"):
+                mission_actions._tool_oase_mission_action(
+                    {
+                        "action": "approve_advance_gate",
+                        "plan_path": str(plan_file),
+                        "stage_id": "G2",
+                        "rationale": "Rejected Hub auth must not fall back to local config roles",
+                        "role": "VP Chemistry",
+                    }
+                )
+
+        # Offline/network or missing-gcloud SCION_HUB_AUTH_ERROR still fails soft to None
+        # so local [signoff_roles] continues working offline.
+        for offline_err in (
+            (503, "service unavailable"),
+            RuntimeError(
+                "SCION_HUB_AUTH_ERROR: <urlopen error [Errno 111] Connection refused>"
+            ),
+            RuntimeError("SCION_HUB_AUTH_ERROR: Could not invoke gcloud: not found"),
+        ):
+            self._stub_hub_rbac(monkeypatch, auth_me=offline_err)
+            assert (
+                mission_snapshot._fetch_auth_me_for_verification(
+                    "https://hub.example.org"
+                )
+                is None
+            )
+
+    def test_plan_gate_signoff_offline_config_and_single_config_read(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("OASE_ALLOWED_LOCAL_ROOT", str(tmp_path))
+        cfg_path = self._write_signoff_config(
+            tmp_path, '[signoff_roles]\n"vp@example.org" = ["VP Chemistry"]\n'
+        )
+        monkeypatch.setenv("OASE_CONFIG", str(cfg_path))
+        monkeypatch.setattr(
+            mission_actions,
+            "_resolve_authenticated_user_email",
+            lambda: "vp@example.org",
+        )
+        plan_file = self._write_plan(
+            tmp_path,
+            "operating_plan.json",
+            {
+                "stages": [
+                    {
+                        "stage_id": "G1",
+                        "status": "PENDING",
+                        "required_signoff_roles": ["VP Chemistry", "Sponsor"],
+                    }
+                ]
+            },
+        )
+        orig_signoff_roles = platform_config.signoff_roles_for_principal
+        read_count = 0
+
+        def _counting_signoff_roles(principal: str, env: Any = None) -> tuple[str, ...]:
+            nonlocal read_count
+            read_count += 1
+            return orig_signoff_roles(principal, env)
+
+        monkeypatch.setattr(
+            platform_config, "signoff_roles_for_principal", _counting_signoff_roles
+        )
+        res = mission_actions._tool_oase_mission_action(
+            {
+                "action": "approve_advance_gate",
+                "plan_path": str(plan_file),
+                "project_name": "local-offline-campaign",
+                "stage_id": "G1",
+                "rationale": "Verified chemistry sign-off.",
+            }
+        )
+        assert res["structuredContent"]["sign_off"]["role"] == "VP Chemistry"
+        assert res["structuredContent"]["attributed_to"] == "user:vp@example.org"
+        assert read_count == 1
+
+    def test_plan_gate_signoff_rejects_traversal_and_cross_project_escalation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("OASE_ALLOWED_LOCAL_ROOT", str(tmp_path))
+        monkeypatch.setenv("SCION_HUB_URL", "https://hub.example.org")
+        monkeypatch.setattr(
+            mission_actions,
+            "_resolve_authenticated_user_email",
+            lambda: "owner@example.org",
+        )
+
+        # Malicious path-traversal project_id in plan JSON fails closed BEFORE any Hub call.
+        traversal_urls = self._stub_hub_rbac(monkeypatch, auth_me={"user": {}})
+        for idx, bad_pid in enumerate(("..", "../members", "proj/../../x", 12345)):
+            bad_plan = self._write_plan(
+                tmp_path,
+                f"bad_pid_{idx}.json",
+                {
+                    "project_id": bad_pid,
+                    "stages": [{"stage_id": "G1", "status": "PENDING"}],
+                },
+            )
+            with pytest.raises(ValueError, match="Invalid `project_id`"):
+                mission_actions._tool_oase_mission_action(
+                    {
+                        "action": "approve_advance_gate",
+                        "plan_path": str(bad_plan),
+                        "stage_id": "G1",
+                        "rationale": "Traversal attempt",
+                    }
+                )
+        with pytest.raises(ValueError, match="Invalid project_id"):
+            mission_snapshot._resolve_verified_caller_roles(
+                "owner@example.org", project_id=".."
+            )
+        assert (
+            mission_snapshot._fetch_project_members_optional(
+                "https://hub.example.org", ".."
+            )
+            is None
+        )
+        assert traversal_urls == []
+
+        # Cross-project Hub RBAC privilege escalation is blocked on unbound and bound plans.
+        proj_b = "22222222-2222-2222-2222-222222222222"
+        plan_unbound = self._write_plan(
+            tmp_path,
+            "unbound_hub_plan.json",
+            {
+                "stages": [
+                    {
+                        "stage_id": "G-HUB",
+                        "status": "PENDING",
+                        "required_signoff_roles": ["project-owner"],
+                    }
+                ]
+            },
+        )
+        plan_hub = self._write_plan(
+            tmp_path,
+            "hub_plan.json",
+            {
+                "project_id": PROJ_A,
+                "stages": [
+                    {
+                        "stage_id": "G-HUB",
+                        "status": "PENDING",
+                        "required_signoff_roles": ["project-owner"],
+                    }
+                ],
+            },
+        )
+        owner_me = {
+            "user": {
+                "id": "u-owner",
+                "email": "owner@example.org",
+                "role": "member",
+            }
+        }
+        self._stub_hub_rbac(
+            monkeypatch,
+            auth_me=owner_me,
+            members_by_pid={
+                proj_b: [
+                    {
+                        "principalId": "u-owner",
+                        "principalType": "user",
+                        "roleName": "project-owner",
+                    }
+                ],
+                PROJ_A: [
+                    {
+                        "principalId": "u-owner",
+                        "principalType": "user",
+                        "roleName": "project-member",
+                    }
+                ],
+            },
+        )
+
+        # Unbound plan cannot borrow project-owner from caller-supplied proj_b or bound session on proj_b.
+        session_store.bind_session_project("borrow-b", proj_b, project_name="proj-b")
+        for extra in ({"project_id": proj_b}, {"session_id": "borrow-b"}):
+            with pytest.raises(PermissionError, match="UNAUTHORIZED_SIGNOFF_ROLE"):
+                mission_actions._tool_oase_mission_action(
+                    {
+                        "action": "approve_advance_gate",
+                        "plan_path": str(plan_unbound),
+                        "stage_id": "G-HUB",
+                        "rationale": "Attempt cross-project borrow",
+                        **extra,
+                    }
+                )
+
+        # Non-user principalType entries (agent/group sharing the same ID) never grant roles.
+        self._stub_hub_rbac(
+            monkeypatch,
+            auth_me=owner_me,
+            members_by_pid={
+                PROJ_A: [
+                    {
+                        "principalId": "u-owner",
+                        "principalType": "agent",
+                        "roleName": "project-owner",
+                    },
+                    {
+                        "principalId": "u-owner",
+                        "principalType": "group",
+                        "roleName": "project-admin",
+                    },
+                ]
+            },
+        )
+        with pytest.raises(PermissionError, match="UNAUTHORIZED_SIGNOFF_ROLE"):
+            mission_actions._tool_oase_mission_action(
+                {
+                    "action": "approve_advance_gate",
+                    "plan_path": str(plan_hub),
+                    "stage_id": "G-HUB",
+                    "rationale": "Agent/group principalType must not authorize user",
+                }
+            )
+
+        # Plan bound to PROJ_A rejects conflicting caller proj_b (SESSION_PROJECT_LOCKED)
+        # and denies a caller who is only project-member on PROJ_A.
+        self._stub_hub_rbac(
+            monkeypatch,
+            auth_me=owner_me,
+            members_by_pid={
+                PROJ_A: [
+                    {
+                        "principalId": "u-owner",
+                        "principalType": "user",
+                        "roleName": "project-member",
+                    }
+                ]
+            },
+        )
+        with pytest.raises(ValueError, match="SESSION_PROJECT_LOCKED"):
+            mission_actions._tool_oase_mission_action(
+                {
+                    "action": "approve_advance_gate",
+                    "plan_path": str(plan_hub),
+                    "project_id": proj_b,
+                    "stage_id": "G-HUB",
+                    "rationale": "Attempt cross-project override",
+                }
+            )
+        with pytest.raises(PermissionError, match="UNAUTHORIZED_SIGNOFF_ROLE"):
+            mission_actions._tool_oase_mission_action(
+                {
+                    "action": "approve_advance_gate",
+                    "plan_path": str(plan_hub),
+                    "stage_id": "G-HUB",
+                    "rationale": "Member cannot sign owner gate",
+                }
+            )
+
+        # Plan bound to PROJ_A succeeds for project-owner on PROJ_A with matching bound session.
+        self._stub_hub_rbac(
+            monkeypatch,
+            auth_me=owner_me,
+            members_by_pid={
+                PROJ_A: [
+                    {
+                        "principalId": "u-owner",
+                        "principalType": "user",
+                        "roleName": "project-owner",
+                    }
+                ]
+            },
+        )
+        session_store.bind_session_project("bound-a", PROJ_A, project_name="proj-a")
+        res_hub = mission_actions._tool_oase_mission_action(
+            {
+                "action": "approve_advance_gate",
+                "plan_path": str(plan_hub),
+                "session_id": "bound-a",
+                "project_name": "proj-a",
+                "stage_id": "G-HUB",
+                "rationale": "Owner sign-off via Hub RBAC.",
+            }
+        )
+        assert res_hub["structuredContent"]["sign_off"]["role"] == "project-owner"
+
+    def test_hub_gate_advance_enforces_elevated_roles_and_live_hub_auth(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SCION_HUB_URL", "https://hub.example.org")
+        monkeypatch.setenv("SCION_USER_EMAIL", "member@example.org")
+        dispatched: list[dict[str, Any]] = []
+
+        def _capture_send(payload: dict[str, Any]) -> str:
+            dispatched.append(payload)
+            return json.dumps({"ok": True})
+
+        monkeypatch.setattr(mission_actions, "_tool_send_message", _capture_send)
+        member_me = {
+            "user": {
+                "id": "u-mem",
+                "email": "member@example.org",
+                "role": "member",
+            }
+        }
+        self._stub_hub_rbac(
+            monkeypatch,
+            auth_me=member_me,
+            members_by_pid={
+                PROJ_A: [{"principalId": "u-mem", "roleName": "project-member"}]
+            },
+        )
+
+        # Self-asserted role, project-member, and omitted role are rejected without PII or dispatch.
+        for bad_args in ({"role": "Sponsor"}, {"role": "project-member"}, {}):
+            with pytest.raises(
+                PermissionError, match="UNAUTHORIZED_SIGNOFF_ROLE"
+            ) as exc:
+                mission_actions._tool_oase_mission_action(
+                    {
+                        "action": "approve_advance_gate",
+                        "project_id": PROJ_A,
+                        "program_slug": "prog-a",
+                        "stage_id": "G1",
+                        "rationale": "Unauthorized gate advance",
+                        **bad_args,
+                    }
+                )
+            assert "member@example.org" not in str(exc.value)
+        assert dispatched == []
+
+        # project-owner succeeds and emits verified Role in wire_msg and structuredContent.
+        self._stub_hub_rbac(
+            monkeypatch,
+            auth_me=member_me,
+            members_by_pid={
+                PROJ_A: [{"principalId": "u-mem", "roleName": "project-owner"}]
+            },
+        )
+        res_adv = mission_actions._tool_oase_mission_action(
+            {
+                "action": "approve_advance_gate",
+                "project_id": PROJ_A,
+                "program_slug": "prog-a",
+                "stage_id": "G1",
+                "rationale": "Owner approved advance.",
+            }
+        )
+        assert res_adv["structuredContent"]["role"] == "project-owner"
+        assert "Role: project-owner\n" in dispatched[-1]["message"]
+
+        # Unverified or contradicted live /auth/me fails closed.
+        for bad_hub_me, expected_code in (
+            (None, "HUB_AUTH_UNVERIFIED"),
+            (
+                {
+                    "user": {
+                        "id": "u-other",
+                        "email": "different@example.org",
+                        "role": "admin",
+                    }
+                },
+                "HUB_PRINCIPAL_MISMATCH",
+            ),
+            ({"user": {"id": "bot-1", "role": "admin"}}, "HUB_PRINCIPAL_MISMATCH"),
+        ):
+            self._stub_hub_rbac(monkeypatch, auth_me=bad_hub_me)
+            with pytest.raises(PermissionError, match=expected_code):
+                mission_actions._tool_oase_mission_action(
+                    {
+                        "action": "approve_advance_gate",
+                        "project_id": PROJ_A,
+                        "program_slug": "prog-a",
+                        "stage_id": "G1",
+                        "rationale": "Must require live Hub verification",
+                    }
+                )
+
+    def test_cosign_stage_gate_rejects_self_asserted_unverified_and_unassigned_abuse(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SCION_HUB_URL", "https://hub.example.org")
+        monkeypatch.setenv("SCION_USER_EMAIL", "member@example.org")
+        appended: list[dict[str, Any]] = []
+        dispatched: list[dict[str, Any]] = []
+        dav_reads: list[str] = []
+
+        def _fake_append(_p: str, _s: str, rel: str, rec: dict[str, Any]) -> str:
+            appended.append(rec)
+            return rel
+
+        def _fake_read(_p: str, _s: str, rel: str) -> list[dict[str, Any]]:
+            dav_reads.append(rel)
+            return list(appended)
+
+        def _fake_send(payload: dict[str, Any]) -> str:
+            dispatched.append(payload)
+            return json.dumps({"ok": True})
+
+        monkeypatch.setattr(mission_actions, "_dav_append_ndjson", _fake_append)
+        monkeypatch.setattr(mission_actions, "_dav_read_ndjson", _fake_read)
+        monkeypatch.setattr(
+            mission_actions,
+            "_fetch_collaboration_bundle_optional",
+            lambda _p, _s, **_k: {
+                "cosign_gates": oase_collab.aggregate_cosign_gates(appended)
+            },
+        )
+        monkeypatch.setattr(mission_actions, "_tool_send_message", _fake_send)
+        self._stub_hub_rbac(
+            monkeypatch,
+            auth_me={"user": {"id": "u-mem", "email": "member@example.org"}},
+            members_by_pid={
+                PROJ_A: [{"principalId": "u-mem", "roleName": "project-member"}]
+            },
+        )
+
+        # Self-asserted actor_role is refused with zero writes/dispatches or email PII.
+        with pytest.raises(PermissionError, match="UNAUTHORIZED_ACTOR_ROLE") as exc:
+            mission_actions._tool_oase_mission_action(
+                {
+                    "action": "cosign_stage_gate",
+                    "project_id": PROJ_A,
+                    "program_slug": "prog-a",
+                    "stage_id": "G1",
+                    "actor_role": "Toxicology Lead",
+                    "required_roles": ["Toxicology Lead", "MedChem Lead"],
+                    "rationale": "Spoofing tox lead",
+                }
+            )
+        assert "member@example.org" not in str(exc.value)
+        assert appended == []
+        assert dispatched == []
+
+        # Omitting actor_role uses verified Hub role ('project-member'), NEVER 'Program Lead',
+        # and single-role callers avoid an unnecessary _dav_read_ndjson round-trip.
+        res_mem = mission_actions._tool_oase_mission_action(
+            {
+                "action": "cosign_stage_gate",
+                "project_id": PROJ_A,
+                "program_slug": "prog-a",
+                "stage_id": "G1",
+                "required_roles": ["Program Lead"],
+                "rationale": "Member review comment.",
+            }
+        )
+        assert res_mem["structuredContent"]["record"]["actor_role"] == "project-member"
+        assert res_mem["structuredContent"]["stage_quorum"]["quorum_met"] is False
+        assert res_mem["structuredContent"]["stage_quorum"]["pending_roles"] == [
+            "Program Lead"
+        ]
+        assert dav_reads == []
+
+        # Contradicted or unverified /auth/me fails closed for both SIGN and DISSENT with zero writes.
+        appended_before = len(appended)
+        for bad_hub_me, expected_code in (
+            (None, "HUB_AUTH_UNVERIFIED"),
+            (
+                {
+                    "user": {
+                        "id": "u-other",
+                        "email": "different@example.org",
+                        "role": "admin",
+                    }
+                },
+                "HUB_PRINCIPAL_MISMATCH",
+            ),
+            ({"user": {"id": "bot-1", "role": "admin"}}, "HUB_PRINCIPAL_MISMATCH"),
+        ):
+            self._stub_hub_rbac(monkeypatch, auth_me=bad_hub_me)
+            for cosign_act in ("SIGN", "DISSENT"):
+                with pytest.raises(PermissionError, match=expected_code) as exc_cs:
+                    mission_actions._tool_oase_mission_action(
+                        {
+                            "action": "cosign_stage_gate",
+                            "project_id": PROJ_A,
+                            "program_slug": "prog-a",
+                            "stage_id": "G1",
+                            "cosign_action": cosign_act,
+                            "rationale": "Must not forge unassigned vote under contradicted principal",
+                        }
+                    )
+                assert "different@example.org" not in str(exc_cs.value)
+                assert "member@example.org" not in str(exc_cs.value)
+        assert len(appended) == appended_before
+        assert dispatched == []
+
+        # Zero-role ('unassigned') caller cannot DISSENT, mutate required_roles/quorum_min,
+        # or count toward quorum_min/required_roles (even if config holds mixed-case 'Unassigned').
+        self._stub_hub_rbac(
+            monkeypatch,
+            auth_me={
+                "user": {
+                    "id": "u-norole",
+                    "email": "member@example.org",
+                    "role": "",
+                }
+            },
+            members_by_pid={PROJ_A: []},
+        )
+        for extra_cfg in (
+            None,
+            '[signoff_roles]\n"member@example.org" = ["Unassigned"]\n',
+        ):
+            if extra_cfg:
+                cfg_path = self._write_signoff_config(
+                    tmp_path, extra_cfg, name="unassigned.toml"
+                )
+                monkeypatch.setenv("OASE_CONFIG", str(cfg_path))
+            with pytest.raises(PermissionError, match="UNAUTHORIZED_ACTOR_ROLE"):
+                mission_actions._tool_oase_mission_action(
+                    {
+                        "action": "cosign_stage_gate",
+                        "project_id": PROJ_A,
+                        "program_slug": "prog-a",
+                        "stage_id": "G2",
+                        "cosign_action": "DISSENT",
+                        "rationale": "Unverified caller veto attempt",
+                    }
+                )
+            for bad_mut in (
+                {"required_roles": ["Unreachable Role"]},
+                {"quorum_min": 99},
+            ):
+                with pytest.raises(PermissionError, match="UNAUTHORIZED_ACTOR_ROLE"):
+                    mission_actions._tool_oase_mission_action(
+                        {
+                            "action": "cosign_stage_gate",
+                            "project_id": PROJ_A,
+                            "program_slug": "prog-a",
+                            "stage_id": "G2",
+                            "rationale": "Unverified quorum tampering",
+                            **bad_mut,
+                        }
+                    )
+        monkeypatch.delenv("OASE_CONFIG", raising=False)
+        assert dispatched == []
+
+        appended.append(
+            oase_collab.build_cosign_gate_record(
+                stage_id="G2",
+                stage_name="Gate 2",
+                actor="lead@example.org",
+                actor_role="Program Lead",
+                action="REQUEST_COSIGN",
+                requested_colleague="reviewer@example.org",
+                required_roles=["unassigned", "Program Lead"],
+                quorum_min=2,
+            )
+        )
+        res_unassigned = mission_actions._tool_oase_mission_action(
+            {
+                "action": "cosign_stage_gate",
+                "project_id": PROJ_A,
+                "program_slug": "prog-a",
+                "stage_id": "G2",
+                "rationale": "Zero-role co-sign check.",
+            }
+        )
+        assert (
+            res_unassigned["structuredContent"]["record"]["actor_role"] == "unassigned"
+        )
+        assert res_unassigned["structuredContent"]["stage_quorum"]["pending_roles"] == [
+            "unassigned",
+            "Program Lead",
+        ]
+        assert res_unassigned["structuredContent"]["stage_quorum"]["signed_count"] == 0
+        assert (
+            res_unassigned["structuredContent"]["stage_quorum"]["quorum_met"] is False
+        )
+
+        # Unassigned SIGN on an already quorum-met stage must not trigger science-program-lead dispatch.
+        appended.extend(
+            [
+                oase_collab.build_cosign_gate_record(
+                    stage_id="G-DONE",
+                    stage_name="Already Met",
+                    actor="v1@example.org",
+                    actor_role="MedChem Lead",
+                    action="SIGN",
+                    rationale="Verified 1",
+                    quorum_min=2,
+                ),
+                oase_collab.build_cosign_gate_record(
+                    stage_id="G-DONE",
+                    stage_name="Already Met",
+                    actor="v2@example.org",
+                    actor_role="DMPK Lead",
+                    action="SIGN",
+                    rationale="Verified 2",
+                    quorum_min=2,
+                ),
+            ]
+        )
+        res_unassigned_done = mission_actions._tool_oase_mission_action(
+            {
+                "action": "cosign_stage_gate",
+                "project_id": PROJ_A,
+                "program_slug": "prog-a",
+                "stage_id": "G-DONE",
+                "rationale": "Unassigned comment after quorum already met.",
+            }
+        )
+        assert res_unassigned_done["structuredContent"]["dispatch"] is None
+        assert dispatched == []
+
+    def test_aggregate_cosign_gates_excludes_unassigned_and_blank_roles(self) -> None:
+        # Unassigned DISSENT cannot veto quorum or inflate quorum_min/required_roles.
+        agg_veto = oase_collab.aggregate_cosign_gates(
+            [
+                oase_collab.build_cosign_gate_record(
+                    stage_id="G-VERIFIED",
+                    stage_name="Verified Gate",
+                    actor="v1@example.org",
+                    actor_role="MedChem Lead",
+                    action="SIGN",
+                    rationale="Verified 1",
+                    required_roles=["MedChem Lead", "DMPK Lead"],
+                    quorum_min=2,
+                ),
+                oase_collab.build_cosign_gate_record(
+                    stage_id="G-VERIFIED",
+                    stage_name="Verified Gate",
+                    actor="v2@example.org",
+                    actor_role="DMPK Lead",
+                    action="SIGN",
+                    rationale="Verified 2",
+                    quorum_min=2,
+                ),
+                oase_collab.build_cosign_gate_record(
+                    stage_id="G-VERIFIED",
+                    stage_name="Verified Gate",
+                    actor="anon@example.org",
+                    actor_role="unassigned",
+                    action="DISSENT",
+                    rationale="Unassigned veto & quorum tamper",
+                    required_roles=["Unreachable Role"],
+                    quorum_min=99,
+                ),
+            ]
+        )
+        assert agg_veto["G-VERIFIED"]["signed_count"] == 2
+        assert agg_veto["G-VERIFIED"]["dissent_count"] == 0
+        assert agg_veto["G-VERIFIED"]["quorum_min"] == 2
+        assert agg_veto["G-VERIFIED"]["required_roles"] == [
+            "MedChem Lead",
+            "DMPK Lead",
+        ]
+        assert agg_veto["G-VERIFIED"]["quorum_met"] is True
+
+        # Unassigned signers never meet quorum alone or with one verified signer.
+        agg_unassigned = oase_collab.aggregate_cosign_gates(
+            [
+                oase_collab.build_cosign_gate_record(
+                    stage_id="G-NO-ROLES",
+                    stage_name="No Roles Gate",
+                    actor="u1@example.org",
+                    actor_role="unassigned",
+                    action="SIGN",
+                    rationale="First unassigned",
+                    quorum_min=2,
+                ),
+                oase_collab.build_cosign_gate_record(
+                    stage_id="G-NO-ROLES",
+                    stage_name="No Roles Gate",
+                    actor="u2@example.org",
+                    actor_role="unassigned",
+                    action="SIGN",
+                    rationale="Second unassigned",
+                    quorum_min=2,
+                ),
+                oase_collab.build_cosign_gate_record(
+                    stage_id="G-MIXED",
+                    stage_name="Mixed Gate",
+                    actor="v1@example.org",
+                    actor_role="MedChem Lead",
+                    action="SIGN",
+                    rationale="Verified",
+                    quorum_min=2,
+                ),
+                oase_collab.build_cosign_gate_record(
+                    stage_id="G-MIXED",
+                    stage_name="Mixed Gate",
+                    actor="u3@example.org",
+                    actor_role="unassigned",
+                    action="SIGN",
+                    rationale="Unassigned second",
+                    quorum_min=2,
+                ),
+            ]
+        )
+        assert agg_unassigned["G-NO-ROLES"]["signed_count"] == 0
+        assert agg_unassigned["G-NO-ROLES"]["quorum_met"] is False
+        assert agg_unassigned["G-MIXED"]["signed_count"] == 1
+        assert agg_unassigned["G-MIXED"]["quorum_met"] is False
+
+        # Missing/None/blank actor_role normalizes to 'unassigned' and never meets quorum.
+        blank_rec = oase_collab.build_cosign_gate_record(
+            stage_id="G-BLANK",
+            stage_name="Blank Role Gate",
+            actor="u4@example.org",
+            actor_role="   ",
+            action="SIGN",
+            rationale="Blank role",
+            quorum_min=1,
+        )
+        assert blank_rec["actor_role"] == "unassigned"
+        agg_blank = oase_collab.aggregate_cosign_gates(
+            [
+                blank_rec,
+                {
+                    "stage_id": "G-MISSING",
+                    "stage_name": "Missing Role Gate",
+                    "actor": "u5@example.org",
+                    "action": "SIGN",
+                    "rationale": "Omitted actor_role",
+                    "quorum_min": 1,
+                    "timestamp_utc": "2026-05-01T12:00:00Z",
+                },
+                {
+                    "stage_id": "G-MISSING",
+                    "stage_name": "Missing Role Gate",
+                    "actor": "u6@example.org",
+                    "actor_role": None,
+                    "action": "SIGN",
+                    "rationale": "None actor_role",
+                    "quorum_min": 1,
+                    "timestamp_utc": "2026-05-01T12:01:00Z",
+                },
+            ]
+        )
+        assert agg_blank["G-BLANK"]["signed_count"] == 0
+        assert agg_blank["G-BLANK"]["quorum_met"] is False
+        assert agg_blank["G-MISSING"]["signed_count"] == 0
+        assert agg_blank["G-MISSING"]["quorum_met"] is False
+        assert all(
+            s["actor_role"] == "unassigned"
+            for s in agg_blank["G-MISSING"]["signatures"]
+        )
+
+        # Unverified (unassigned) votes must NEVER clear prior verified votes or
+        # clear/suppress pending_requests.
+        agg_protected = oase_collab.aggregate_cosign_gates(
+            [
+                # Stage 1: verified DISSENT cannot be cleared by a later unassigned SIGN.
+                oase_collab.build_cosign_gate_record(
+                    stage_id="G-PROTECT-DISSENT",
+                    stage_name="Protect Dissent",
+                    actor="v1@example.org",
+                    actor_role="MedChem Lead",
+                    action="SIGN",
+                    rationale="Verified 1",
+                    quorum_min=2,
+                ),
+                oase_collab.build_cosign_gate_record(
+                    stage_id="G-PROTECT-DISSENT",
+                    stage_name="Protect Dissent",
+                    actor="v2@example.org",
+                    actor_role="DMPK Lead",
+                    action="SIGN",
+                    rationale="Verified 2",
+                    quorum_min=2,
+                ),
+                oase_collab.build_cosign_gate_record(
+                    stage_id="G-PROTECT-DISSENT",
+                    stage_name="Protect Dissent",
+                    actor="v3@example.org",
+                    actor_role="Tox Lead",
+                    action="DISSENT",
+                    rationale="Verified safety block",
+                    quorum_min=2,
+                ),
+                oase_collab.build_cosign_gate_record(
+                    stage_id="G-PROTECT-DISSENT",
+                    stage_name="Protect Dissent",
+                    actor="v3@example.org",
+                    actor_role="unassigned",
+                    action="SIGN",
+                    rationale="Later unassigned SIGN after losing role",
+                    quorum_min=2,
+                ),
+                # Stage 2: verified SIGN cannot be cleared by a later unassigned DISSENT or SIGN.
+                oase_collab.build_cosign_gate_record(
+                    stage_id="G-PROTECT-SIGN",
+                    stage_name="Protect Sign",
+                    actor="v1@example.org",
+                    actor_role="MedChem Lead",
+                    action="SIGN",
+                    rationale="Verified 1",
+                    quorum_min=2,
+                ),
+                oase_collab.build_cosign_gate_record(
+                    stage_id="G-PROTECT-SIGN",
+                    stage_name="Protect Sign",
+                    actor="v2@example.org",
+                    actor_role="DMPK Lead",
+                    action="SIGN",
+                    rationale="Verified 2",
+                    quorum_min=2,
+                ),
+                oase_collab.build_cosign_gate_record(
+                    stage_id="G-PROTECT-SIGN",
+                    stage_name="Protect Sign",
+                    actor="v2@example.org",
+                    actor_role="unassigned",
+                    action="DISSENT",
+                    rationale="Unassigned dissent must not clear verified SIGN",
+                    quorum_min=2,
+                ),
+                oase_collab.build_cosign_gate_record(
+                    stage_id="G-PROTECT-SIGN",
+                    stage_name="Protect Sign",
+                    actor="v1@example.org",
+                    actor_role="unassigned",
+                    action="SIGN",
+                    rationale="Unassigned SIGN must not downgrade verified SIGN",
+                    quorum_min=2,
+                ),
+                # Stage 3: unassigned SIGN neither clears existing pending_requests nor suppresses new ones.
+                oase_collab.build_cosign_gate_record(
+                    stage_id="G-PROTECT-REQ",
+                    stage_name="Protect Requests",
+                    actor="lead@example.org",
+                    actor_role="Program Lead",
+                    action="REQUEST_COSIGN",
+                    requested_colleague="colleague-a@example.org",
+                    rationale="Please review A",
+                ),
+                oase_collab.build_cosign_gate_record(
+                    stage_id="G-PROTECT-REQ",
+                    stage_name="Protect Requests",
+                    actor="colleague-a@example.org",
+                    actor_role="unassigned",
+                    action="SIGN",
+                    rationale="Unassigned sign must not clear request",
+                ),
+                oase_collab.build_cosign_gate_record(
+                    stage_id="G-PROTECT-REQ",
+                    stage_name="Protect Requests",
+                    actor="colleague-b@example.org",
+                    actor_role="unassigned",
+                    action="SIGN",
+                    rationale="Unassigned sign must not suppress future request",
+                ),
+                oase_collab.build_cosign_gate_record(
+                    stage_id="G-PROTECT-REQ",
+                    stage_name="Protect Requests",
+                    actor="lead@example.org",
+                    actor_role="Program Lead",
+                    action="REQUEST_COSIGN",
+                    requested_colleague="colleague-b@example.org",
+                    rationale="Please review B",
+                ),
+            ]
+        )
+        assert agg_protected["G-PROTECT-DISSENT"]["dissent_count"] == 1
+        assert agg_protected["G-PROTECT-DISSENT"]["quorum_met"] is False
+        assert agg_protected["G-PROTECT-SIGN"]["signed_count"] == 2
+        assert agg_protected["G-PROTECT-SIGN"]["dissent_count"] == 0
+        assert agg_protected["G-PROTECT-SIGN"]["quorum_met"] is True
+        pending_cols = [
+            p["requested_colleague"]
+            for p in agg_protected["G-PROTECT-REQ"]["pending_requests"]
+        ]
+        assert pending_cols == [
+            "user:colleague-a@example.org",
+            "user:colleague-b@example.org",
+        ]
+
+    def test_cosign_stage_gate_multi_role_picks_pending_role_across_config_and_hub(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SCION_HUB_URL", "https://hub.example.org")
+        cfg_path = self._write_signoff_config(
+            tmp_path,
+            '[signoff_roles]\n"lead@example.org" = ["MedChem Lead", "DMPK Lead"]\n'
+            '"hybrid@example.org" = ["MedChem Lead"]\n',
+            name="roles.toml",
+        )
+        monkeypatch.setenv("OASE_CONFIG", str(cfg_path))
+        appended: list[dict[str, Any]] = [
+            oase_collab.build_cosign_gate_record(
+                stage_id="G3",
+                stage_name="Gate 3",
+                actor="chem@example.org",
+                actor_role="MedChem Lead",
+                action="SIGN",
+                rationale="Chem done.",
+                required_roles=["MedChem Lead", "DMPK Lead"],
+            ),
+            oase_collab.build_cosign_gate_record(
+                stage_id="G4",
+                stage_name="Gate 4",
+                actor="req@example.org",
+                actor_role="MedChem Lead",
+                action="SIGN",
+                rationale="Waiting on project-owner.",
+                required_roles=["MedChem Lead", "project-owner"],
+            ),
+        ]
+
+        def _fake_append(_p: str, _s: str, rel: str, rec: dict[str, Any]) -> str:
+            appended.append(rec)
+            return rel
+
+        monkeypatch.setattr(mission_actions, "_dav_append_ndjson", _fake_append)
+        monkeypatch.setattr(
+            mission_actions, "_dav_read_ndjson", lambda _p, _s, _r: list(appended)
+        )
+        monkeypatch.setattr(
+            mission_actions,
+            "_fetch_collaboration_bundle_optional",
+            lambda _p, _s, **_k: {
+                "cosign_gates": oase_collab.aggregate_cosign_gates(appended)
+            },
+        )
+        monkeypatch.setattr(
+            mission_actions,
+            "_tool_send_message",
+            lambda _payload: json.dumps({"ok": True}),
+        )
+
+        # Multi-role config caller picks remaining pending role even when required_roles is passed.
+        monkeypatch.setenv("SCION_USER_EMAIL", "lead@example.org")
+        self._stub_hub_rbac(
+            monkeypatch,
+            auth_me={
+                "user": {
+                    "id": "u-lead",
+                    "email": "lead@example.org",
+                    "role": "member",
+                }
+            },
+            members_by_pid={PROJ_A: []},
+        )
+        res_auto = mission_actions._tool_oase_mission_action(
+            {
+                "action": "cosign_stage_gate",
+                "project_id": PROJ_A,
+                "program_slug": "prog-a",
+                "stage_id": "G3",
+                "required_roles": ["MedChem Lead", "DMPK Lead"],
+                "rationale": "Signing in remaining pending DMPK Lead capacity.",
+            }
+        )
+        assert res_auto["structuredContent"]["record"]["actor_role"] == "DMPK Lead"
+
+        # Hybrid config+Hub caller picks pending Hub 'project-owner' when config role is already signed.
+        monkeypatch.setenv("SCION_USER_EMAIL", "hybrid@example.org")
+        self._stub_hub_rbac(
+            monkeypatch,
+            auth_me={
+                "user": {
+                    "id": "u-hyb",
+                    "email": "hybrid@example.org",
+                    "role": "member",
+                }
+            },
+            members_by_pid={
+                PROJ_A: [{"principalId": "u-hyb", "roleName": "project-owner"}]
+            },
+        )
+        res_hybrid = mission_actions._tool_oase_mission_action(
+            {
+                "action": "cosign_stage_gate",
+                "project_id": PROJ_A,
+                "program_slug": "prog-a",
+                "stage_id": "G4",
+                "rationale": "Hybrid owner sign-off.",
+            }
+        )
+        assert (
+            res_hybrid["structuredContent"]["record"]["actor_role"] == "project-owner"
+        )
+
+    def test_sync_to_eln_draft_requires_auth_and_ignores_client_actor(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("OASE_ALLOWED_LOCAL_ROOT", str(tmp_path))
+        staging = tmp_path / "staged"
+
+        # Unauthenticated sync_to_eln_draft fails closed BEFORE probing input_path or writing SOP inputs.
+        monkeypatch.setattr(
+            mission_actions,
+            "_resolve_authenticated_user_email",
+            self._raise(RuntimeError("GATE_DECISION_AUTH_UNVERIFIED")),
+        )
+        with pytest.raises(RuntimeError, match="GATE_DECISION_AUTH_UNVERIFIED"):
+            mission_actions._tool_oase_mission_action(
+                {
+                    "action": "sync_to_eln_draft",
+                    "input_path": str(tmp_path / "nonexistent_probe.md"),
+                    "staging_dir": str(staging),
+                    "actor": "spoofed@evil.example",
+                }
+            )
+        with pytest.raises(RuntimeError, match="GATE_DECISION_AUTH_UNVERIFIED"):
+            mission_actions._tool_oase_mission_action(
+                {
+                    "action": "sync_to_eln_draft",
+                    "sop_markdown": "# SOP\nStep 1.\n",
+                    "staging_dir": str(staging),
+                    "actor": "spoofed@evil.example",
+                }
+            )
+        assert not (staging / "_eln_sop_inputs").exists()
+
+        # Authenticated sync_to_eln_draft ignores client-supplied actor override.
+        monkeypatch.setattr(
+            mission_actions,
+            "_resolve_authenticated_user_email",
+            lambda: "alice@example.org",
+        )
+        staged_res = mission_actions._tool_oase_mission_action(
+            {
+                "action": "sync_to_eln_draft",
+                "sop_markdown": "# SOP\nStep 1.\n",
+                "staging_dir": str(staging),
+                "actor": "spoofed@evil.example",
+            }
+        )
+        assert (
+            staged_res["structuredContent"]["attributed_to"] == "user:alice@example.org"
+        )
+        assert (
+            staged_res["structuredContent"]["receipt"]["audit_trail"][0]["actor"]
+            == "user:alice@example.org"
+        )
+
+    def test_resolve_scientist_handoff_enforces_transitions_and_immutability(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SCION_HUB_URL", "https://hub.example.org")
+        monkeypatch.setattr(
+            mission_actions,
+            "_resolve_authenticated_user_email",
+            lambda: "alice@example.org",
+        )
+        handoff_log: list[dict[str, Any]] = []
+
+        def _fake_append(_p: str, _s: str, rel: str, rec: dict[str, Any]) -> str:
+            handoff_log.append(rec)
+            return rel
+
+        def _fake_compare_append(
+            _p: str, _s: str, rel: str, builder: Any
+        ) -> tuple[str, dict[str, Any]]:
+            rec = builder(list(handoff_log))
+            handoff_log.append(rec)
+            return rel, rec
+
+        monkeypatch.setattr(mission_actions, "_dav_append_ndjson", _fake_append)
+        monkeypatch.setattr(
+            mission_actions,
+            "_dav_compare_and_append_ndjson",
+            _fake_compare_append,
+        )
+
+        # Unknown handoff_id rejected.
+        with pytest.raises(ValueError, match="not found"):
+            mission_actions._tool_oase_mission_action(
+                {
+                    "action": "resolve_scientist_handoff",
+                    "project_id": PROJ_A,
+                    "program_slug": "prog-a",
+                    "handoff_id": "HND-DOESNOTEXIST",
+                    "from_scientist": "victim@example.org",
+                    "status": "RESOLVED",
+                }
+            )
+
+        # Assign authentic handoff from alice -> bob.
+        created = mission_actions._tool_oase_mission_action(
+            {
+                "action": "assign_scientist_handoff",
+                "project_id": PROJ_A,
+                "program_slug": "prog-a",
+                "to_scientist": "bob@example.org",
+                "question": "Check IC50 curve?",
+                "target_ref": "WO-007",
+                "priority": "URGENT",
+            }
+        )
+        hid = created["structuredContent"]["record"]["handoff_id"]
+
+        # status="OPEN" rejected.
+        with pytest.raises(ValueError, match="Invalid `status`"):
+            mission_actions._tool_oase_mission_action(
+                {
+                    "action": "resolve_scientist_handoff",
+                    "project_id": PROJ_A,
+                    "program_slug": "prog-a",
+                    "handoff_id": hid,
+                    "status": "OPEN",
+                }
+            )
+
+        # WebDAV read failure fails closed.
+        monkeypatch.setattr(
+            mission_actions,
+            "_dav_compare_and_append_ndjson",
+            self._raise(RuntimeError("HTTP 500")),
+        )
+        with pytest.raises(RuntimeError, match="HTTP 500"):
+            mission_actions._tool_oase_mission_action(
+                {
+                    "action": "resolve_scientist_handoff",
+                    "project_id": PROJ_A,
+                    "program_slug": "prog-a",
+                    "handoff_id": hid,
+                    "status": "RESOLVED",
+                }
+            )
+        monkeypatch.setattr(
+            mission_actions,
+            "_dav_compare_and_append_ndjson",
+            _fake_compare_append,
+        )
+
+        # Bob acknowledges: spoofed client fields ignored, authoritative fields preserved.
+        monkeypatch.setattr(
+            mission_actions,
+            "_resolve_authenticated_user_email",
+            lambda: "bob@example.org",
+        )
+        ack = mission_actions._tool_oase_mission_action(
+            {
+                "action": "resolve_scientist_handoff",
+                "project_id": PROJ_A,
+                "program_slug": "prog-a",
+                "handoff_id": hid,
+                "status": "ACKNOWLEDGED",
+                "from_scientist": "spoofed@evil.example",
+                "to_scientist": "nobody@evil.example",
+                "question": "Rewritten question",
+                "priority": "NORMAL",
+                "target_ref": "WO-999",
+                "resolution_note": "Looking now.",
+            }
+        )
+        ack_rec = ack["structuredContent"]["record"]
+        assert ack_rec["status"] == "ACKNOWLEDGED"
+        assert ack_rec["from_scientist"] == "user:alice@example.org"
+        assert ack_rec["to_scientist"] == "user:bob@example.org"
+        assert ack_rec["question"] == "Check IC50 curve?"
+        assert ack_rec["priority"] == "URGENT"
+        assert ack_rec["target_ref"] == "WO-007"
+        assert ack_rec["resolved_by"] == "user:bob@example.org"
+
+        # Repeated ACKNOWLEDGED -> ACKNOWLEDGED rejected.
+        with pytest.raises(ValueError, match="Cannot transition"):
+            mission_actions._tool_oase_mission_action(
+                {
+                    "action": "resolve_scientist_handoff",
+                    "project_id": PROJ_A,
+                    "program_slug": "prog-a",
+                    "handoff_id": hid,
+                    "status": "ACKNOWLEDGED",
+                }
+            )
+
+        # ACKNOWLEDGED -> RESOLVED succeeds, and terminal RESOLVED rejects further transitions.
+        resolved = mission_actions._tool_oase_mission_action(
+            {
+                "action": "resolve_scientist_handoff",
+                "project_id": PROJ_A,
+                "program_slug": "prog-a",
+                "handoff_id": hid,
+                "status": "RESOLVED",
+                "resolution_note": "IC50 confirmed at 14 nM.",
+            }
+        )
+        assert resolved["structuredContent"]["record"]["status"] == "RESOLVED"
+        for next_st in ("RESOLVED", "ACKNOWLEDGED"):
+            with pytest.raises(ValueError, match="Cannot transition"):
+                mission_actions._tool_oase_mission_action(
+                    {
+                        "action": "resolve_scientist_handoff",
+                        "project_id": PROJ_A,
+                        "program_slug": "prog-a",
+                        "handoff_id": hid,
+                        "status": next_st,
+                    }
+                )
+
+        # Defense in depth: collapse_scientist_handoffs ignores out-of-order reversion and status-less follow-ups.
+        reverted_log = [
+            *handoff_log,
+            oase_collab.build_scientist_handoff_record(
+                from_scientist="user:alice@example.org",
+                to_scientist="user:bob@example.org",
+                question="Check IC50 curve?",
+                status="ACKNOWLEDGED",
+                handoff_id=hid,
+                resolution_note="Stale out-of-order ack",
+                resolved_by="user:carol@example.org",
+            ),
+            {
+                "handoff_id": hid,
+                "resolution_note": "Status-less spoofed note",
+                "resolved_by": "user:mallory@example.org",
+            },
+        ]
+        collapsed_after = oase_collab.collapse_scientist_handoffs(reverted_log)
+        assert collapsed_after[0]["status"] == "RESOLVED"
+        assert collapsed_after[0]["resolution_note"] == "IC50 confirmed at 14 nM."
+        assert collapsed_after[0]["resolved_by"] == "user:bob@example.org"
+
+        open_only = [
+            oase_collab.build_scientist_handoff_record(
+                from_scientist="user:alice@example.org",
+                to_scientist="user:bob@example.org",
+                question="Keep open?",
+                status="OPEN",
+                handoff_id="HND-STATUSLESS",
+            ),
+            {
+                "handoff_id": "HND-STATUSLESS",
+                "question": "Tampered without status",
+            },
+        ]
+        collapsed_open = oase_collab.collapse_scientist_handoffs(open_only)
+        assert collapsed_open[0]["question"] == "Keep open?"
+        assert collapsed_open[0]["status"] == "OPEN"
+
+        # Schema drops untrusted from_scientist and forbids OPEN status.
+        by_name = {t["name"]: t for t in tool_schemas.get_tool_definitions()}
+        action_props = by_name["oase_mission_action"]["inputSchema"]["properties"]
+        assert "from_scientist" not in action_props
+        assert action_props["status"]["enum"] == ["ACKNOWLEDGED", "RESOLVED"]
+
+    def test_dav_read_ndjson_strict_parsing_and_error_handling(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SCION_HUB_URL", "https://hub.example.org")
+
+        monkeypatch.setattr(hub_dav, "_dav_get", lambda _url: (404, {}, ""))
+        assert (
+            hub_dav._dav_read_ndjson(
+                PROJ_A, "prog-a", "program-state/scientist-handoffs.ndjson"
+            )
+            == []
+        )
+
+        body = '{"handoff_id":"HND-1","status":"OPEN"}\n{"handoff_id":"HND-2","status":"RESOLVED"}\n'
+        monkeypatch.setattr(hub_dav, "_dav_get", lambda _url: (200, {}, body))
+        recs = hub_dav._dav_read_ndjson(
+            PROJ_A, "prog-a", "program-state/scientist-handoffs.ndjson"
+        )
+        assert [r["handoff_id"] for r in recs] == ["HND-1", "HND-2"]
+
+        monkeypatch.setattr(hub_dav, "_dav_get", lambda _url: (500, {}, "boom"))
+        with pytest.raises(RuntimeError, match="HTTP 500"):
+            hub_dav._dav_read_ndjson(
+                PROJ_A, "prog-a", "program-state/scientist-handoffs.ndjson"
+            )
+
+        for bad_body in (
+            "<html><head><title>Sign in - Hub</title></head></html>",
+            "<html><head><title>404 Not Found</title></head></html>",
+            '{"handoff_id":"HND-1"}\n{torn json',
+            '{"handoff_id":"HND-1"}\n["not-an-object"]\n',
+        ):
+            monkeypatch.setattr(
+                hub_dav, "_dav_get", lambda _url, b=bad_body: (200, {}, b)
+            )
+            with pytest.raises(RuntimeError):
+                hub_dav._dav_read_ndjson(
+                    PROJ_A, "prog-a", "program-state/scientist-handoffs.ndjson"
+                )
+
+    def test_dav_compare_and_append_ndjson_412_race_and_mkcol_gating(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SCION_HUB_URL", "https://hub.example.org")
+        open_rec = oase_collab.build_scientist_handoff_record(
+            from_scientist="alice@example.org",
+            to_scientist="bob@example.org",
+            question="Verify?",
+            handoff_id="HND-RACE",
+            status="OPEN",
+        )
+        res_rec = oase_collab.build_scientist_handoff_record(
+            from_scientist="alice@example.org",
+            to_scientist="bob@example.org",
+            question="Verify?",
+            handoff_id="HND-RACE",
+            status="RESOLVED",
+            resolution_note="Done first",
+            resolved_by="bob@example.org",
+        )
+        dav_state = {
+            "etag": '"v1"',
+            "body": json.dumps(open_rec) + "\n",
+            "puts": 0,
+        }
+        mkcols: list[str] = []
+
+        def _racy_get(_url: str) -> tuple[int, dict[str, str], str]:
+            return 200, {"etag": dav_state["etag"]}, dav_state["body"]
+
+        def _racy_put(_url: str, _raw: bytes, **_kw: Any) -> tuple[int, str]:
+            dav_state["puts"] += 1
+            dav_state["etag"] = '"v2"'
+            dav_state["body"] += json.dumps(res_rec) + "\n"
+            return 412, "Precondition Failed"
+
+        monkeypatch.setattr(hub_dav, "_dav_get", _racy_get)
+        monkeypatch.setattr(hub_dav, "_dav_put", _racy_put)
+        monkeypatch.setattr(
+            hub_dav, "_dav_mkcol_recursive", lambda _pid, rel: mkcols.append(rel)
+        )
+        monkeypatch.setattr(
+            mission_actions,
+            "_resolve_authenticated_user_email",
+            lambda: "carol@example.org",
+        )
+        with pytest.raises(
+            ValueError, match=r"Cannot transition.*'RESOLVED' to 'ACKNOWLEDGED'"
+        ):
+            mission_actions._tool_oase_mission_action(
+                {
+                    "action": "resolve_scientist_handoff",
+                    "project_id": PROJ_A,
+                    "program_slug": "prog-a",
+                    "handoff_id": "HND-RACE",
+                    "status": "ACKNOWLEDGED",
+                }
+            )
+        assert dav_state["puts"] == 1
+        assert mkcols == []
+
+        # On 404 (first write to new collection), MKCOL runs and If-None-Match: * is sent.
+        put_headers_404: list[dict[str, str]] = []
+
+        def _capture_put(_url: str, _raw: bytes, **kw: Any) -> tuple[int, str]:
+            put_headers_404.append(dict(kw.get("extra_headers") or {}))
+            return 201, ""
+
+        monkeypatch.setattr(hub_dav, "_dav_get", lambda _u: (404, {}, ""))
+        monkeypatch.setattr(hub_dav, "_dav_put", _capture_put)
+        hub_dav._dav_compare_and_append_ndjson(
+            PROJ_A,
+            "prog-a",
+            "program-state/scientist-handoffs.ndjson",
+            lambda _recs: open_rec,
+        )
+        assert mkcols == ["prog-a/program-state"]
+        assert put_headers_404 == [{"If-None-Match": "*"}]
+
+    @pytest.mark.parametrize(
+        ("get_headers", "expected_put_headers"),
+        [
+            ({"ETag": '"v-mixed"'}, {"If-Match": '"v-mixed"'}),
+            (
+                {"Last-Modified": "Wed, 21 Oct 2026 07:28:00 GMT"},
+                {"If-Unmodified-Since": "Wed, 21 Oct 2026 07:28:00 GMT"},
+            ),
+            (
+                {
+                    "ETag": 'W/"weak-v1"',
+                    "Last-Modified": "Wed, 21 Oct 2026 07:28:00 GMT",
+                },
+                {"If-Unmodified-Since": "Wed, 21 Oct 2026 07:28:00 GMT"},
+            ),
+        ],
+    )
+    def test_dav_compare_and_append_ndjson_concurrency_validators(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        get_headers: dict[str, str],
+        expected_put_headers: dict[str, str],
+    ) -> None:
+        monkeypatch.setenv("SCION_HUB_URL", "https://hub.example.org")
+        open_rec = oase_collab.build_scientist_handoff_record(
+            from_scientist="alice@example.org",
+            to_scientist="bob@example.org",
+            question="Verify?",
+            handoff_id="HND-VAL",
+            status="OPEN",
+        )
+        res_rec = oase_collab.build_scientist_handoff_record(
+            from_scientist="alice@example.org",
+            to_scientist="bob@example.org",
+            question="Verify?",
+            handoff_id="HND-VAL",
+            status="RESOLVED",
+            resolution_note="Done",
+            resolved_by="bob@example.org",
+        )
+        put_headers_seen: list[dict[str, str]] = []
+
+        def _capture_put(_url: str, _raw: bytes, **kw: Any) -> tuple[int, str]:
+            put_headers_seen.append(dict(kw.get("extra_headers") or {}))
+            return 204, ""
+
+        monkeypatch.setattr(
+            hub_dav,
+            "_dav_get",
+            lambda _u: (200, get_headers, json.dumps(open_rec) + "\n"),
+        )
+        monkeypatch.setattr(hub_dav, "_dav_put", _capture_put)
+        hub_dav._dav_compare_and_append_ndjson(
+            PROJ_A,
+            "prog-a",
+            "program-state/scientist-handoffs.ndjson",
+            lambda _recs: res_rec,
+        )
+        assert put_headers_seen == [expected_put_headers]
+
+    @pytest.mark.parametrize("bad_headers", [{}, {"ETag": 'W/"weak-only"'}])
+    def test_dav_compare_and_append_ndjson_rejects_missing_or_weak_only_validators(
+        self, monkeypatch: pytest.MonkeyPatch, bad_headers: dict[str, str]
+    ) -> None:
+        monkeypatch.setenv("SCION_HUB_URL", "https://hub.example.org")
+        open_rec = oase_collab.build_scientist_handoff_record(
+            from_scientist="alice@example.org",
+            to_scientist="bob@example.org",
+            question="Verify?",
+            handoff_id="HND-BADVAL",
+            status="OPEN",
+        )
+        put_calls: list[Any] = []
+        monkeypatch.setattr(
+            hub_dav,
+            "_dav_get",
+            lambda _u: (200, bad_headers, json.dumps(open_rec) + "\n"),
+        )
+
+        def _record_put(*a: Any, **kw: Any) -> tuple[int, str]:
+            put_calls.append((a, kw))
+            return 204, ""
+
+        monkeypatch.setattr(hub_dav, "_dav_put", _record_put)
+        with pytest.raises(
+            RuntimeError, match="neither a strong ETag nor Last-Modified"
+        ):
+            hub_dav._dav_compare_and_append_ndjson(
+                PROJ_A,
+                "prog-a",
+                "program-state/scientist-handoffs.ndjson",
+                lambda _recs: open_rec,
+            )
+        assert put_calls == []

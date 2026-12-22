@@ -1038,6 +1038,7 @@ class TestSections3And4Hardening:
                     "stage_id": "stage_1",
                     "action": "DISSENT",
                     "actor": "user:bob@example.org",
+                    "actor_role": "DMPK Lead",
                     "rationale": "Need assay",
                     "timestamp_utc": "2026-05-01T11:00:00Z",
                 },
@@ -1045,6 +1046,7 @@ class TestSections3And4Hardening:
                     "stage_id": "stage_1",
                     "action": "SIGN",
                     "actor": "user:bob@example.org",
+                    "actor_role": "DMPK Lead",
                     "rationale": "Assay verified",
                     "timestamp_utc": "2026-05-01T12:00:00Z",
                 },
@@ -1052,6 +1054,7 @@ class TestSections3And4Hardening:
                     "stage_id": "stage_1",
                     "action": "SIGN",
                     "actor": "user:alice@example.org",
+                    "actor_role": "MedChem Lead",
                     "rationale": "Confirmed",
                     "timestamp_utc": "2026-05-01T12:05:00Z",
                 },
@@ -1497,7 +1500,7 @@ class TestPatchset10Hardening:
             "seed_file",
         ):
             assert real_param in mission_props
-        for phantom_param in ("verdict", "section_ref", "format"):
+        for phantom_param in ("verdict", "section_ref", "format", "from_scientist"):
             assert phantom_param not in mission_props
         assert set(mission_props["stance"]["enum"]) == set(
             oase_collab.VALID_REVIEW_STANCES
@@ -1509,7 +1512,7 @@ class TestPatchset10Hardening:
             oase_collab.VALID_HANDOFF_PRIORITIES
         )
         assert set(mission_props["status"]["enum"]) == set(
-            oase_collab.VALID_HANDOFF_STATUSES
+            oase_collab.VALID_HANDOFF_RESOLUTION_STATUSES
         )
 
     def test_surface_envelope_blocks_sign_flip_and_multitoken_substring_bypass(

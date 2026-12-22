@@ -63,7 +63,7 @@ from tools import oase_inbound_relay, scion_mcp_server  # noqa: E402
 
 def _write_private_file(path: Path, content: str) -> None:
     """Atomically write `content` to `path` with mode `0600` (`O_EXCL` temp + `os.replace`)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    platform_config.ensure_private_dir(path.parent)
     tmp_path = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
     fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:

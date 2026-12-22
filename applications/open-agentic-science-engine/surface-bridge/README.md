@@ -139,6 +139,42 @@ Run the preflight doctor check to verify configuration, harness wiring, transpor
 oase-bridge doctor --live
 ```
 
+### Gate Sign-Off & Co-Sign Role Mapping
+
+Mission Control gate sign-off (`approve_advance_gate`) and stage-gate co-signing
+(`cosign_stage_gate`) never trust self-asserted `role` or `actor_role` arguments
+from MCP callers. Instead, the caller's verified roles are resolved from:
+
+1.  **Operator-configured `[signoff_roles]` in `~/.config/oase/config.toml`**
+    (overrideable via `$OASE_CONFIG`, preserved across `oase-bridge configure`
+    runs), for scientific discipline roles or local single-operator workflows
+    where no Hub scientific role directory exists. Whenever `config.toml`
+    exists, the file must be regular, user-owned, and free of symlinks or
+    group/world write bits (`0600` recommended; e.g., `0644` also permitted);
+    when `[signoff_roles]` is present, its parent and ancestor directory chain
+    is also checked for user-owned symlinks and group/world write bits (`0700`
+    recommended / `0755` permitted, with root-owned or sticky system ancestors
+    such as `/` and `/tmp` allowed):
+
+    ```toml
+    [signoff_roles]
+    "alice@example.org" = ["Sponsor", "MedChem Lead"]
+    "bob@example.org" = ["DMPK Lead"]
+    ```
+2.  **Live Scion Hub RBAC** (`GET /api/v1/projects/{projectId}/members` project
+    role such as `project-owner`, `project-admin`, or `project-member`, plus
+    `GET /api/v1/auth/me` global role such as `admin` or `member`). Hub-mode
+    `approve_advance_gate` (without `plan_path`) and operating-plan stages
+    without `required_signoff_roles` require a `[signoff_roles]` entry or an
+    elevated Hub role (`project-owner`, `project-admin`, or global `admin`);
+    `project-member` and `member` apply to `cosign_stage_gate` or plan stages
+    that explicitly list them in `required_signoff_roles`.
+
+Passing a `role` or `actor_role` not verified for the authenticated principal
+fails closed with `PermissionError`. When omitted in `cosign_stage_gate`, the
+verified role is selected automatically (or `"unassigned"`, which does not count
+toward quorum, if none is configured or returned by the Hub).
+
 ---
 
 ## 4. Harness-Specific Setup

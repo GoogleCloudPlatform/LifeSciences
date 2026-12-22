@@ -886,7 +886,7 @@ button:disabled{opacity:.55;cursor:not-allowed}
       hnds.slice(0,6).forEach((h)=>{
         const r=mk("div","roster-row");
         r.append(mk("span","meta-sm","["+V(h.status)+"] "+V(h.from_scientist)+"->"+V(h.to_scientist)+": "+V(h.question)));
-        if(h.status!=="RESOLVED"){const rb=btn("btn-success","Resolve");rb.addEventListener("click",()=>runAct(rb,{action:"resolve_scientist_handoff",project_id:curPid(),program_slug:curSlug(),handoff_id:h.handoff_id,from_scientist:h.from_scientist,to_scientist:h.to_scientist,question:h.question,status:"RESOLVED",resolution_note:"Resolved"},"Resolved."));r.appendChild(rb);}
+        if(h.status!=="RESOLVED"){const rb=btn("btn-success","Resolve");rb.addEventListener("click",()=>runAct(rb,{action:"resolve_scientist_handoff",project_id:curPid(),program_slug:curSlug(),handoff_id:h.handoff_id,status:"RESOLVED",resolution_note:"Resolved"},"Resolved."));r.appendChild(rb);}
         wr.appendChild(r);
       });
       if(nts.length||revs.length||wls.length){

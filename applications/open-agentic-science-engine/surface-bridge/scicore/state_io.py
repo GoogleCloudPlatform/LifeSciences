@@ -88,9 +88,9 @@ Every write also passes :func:`check_write_scope`. An agent declares its scope
 in ``SCICORE_AGENT_SCOPE`` (``franchise``, ``campaign``, ``stage`` or
 ``task``). A task-scope agent may write only inside its scratch directory
 (``SCICORE_TASK_SCRATCH``); getting anything out of scratch is a promotion,
-done by a wider scope (``scicore.state_layout.promote``). A campaign-scope
-agent may not write into another campaign's namespace. No declared scope
-means a human or a CLI, and is unrestricted. An unknown scope raises.
+done by a wider scope (``scicore.state_layout.promote``). A campaign-scope or stage-scope agent may not write into another campaign's
+namespace. No declared scope means a human or a CLI, and is unrestricted. An
+unknown scope raises.
 
 Note on the word "version"
 --------------------------
@@ -217,7 +217,7 @@ def check_write_scope(path: str | os.PathLike[str]) -> None:
                 "manager (scicore.state_layout.promote)."
             )
         return
-    if scope == "campaign":
+    if scope in ("campaign", "stage"):
         mine = (
             os.environ.get("OASE_CAMPAIGN_ID", "").strip()
             or os.environ.get(CAMPAIGN_ENV, "").strip()
@@ -228,7 +228,7 @@ def check_write_scope(path: str | os.PathLike[str]) -> None:
                 other = parts[i + 1]
                 if other != mine:
                     raise WriteScopeViolation(
-                        f"campaign-scope agent for {mine or '(undeclared)'} may "
+                        f"{scope}-scope agent for {mine or '(undeclared)'} may "
                         f"not write into campaign {other!r}'s namespace ({p})"
                     )
 

@@ -158,25 +158,26 @@ class TestStateIO:
         with pytest.raises(state_io.WriteScopeViolation, match="only inside"):
             state_io.check_write_scope(target)
 
-        # Campaign scope blocks writes into another campaign's namespace.
-        monkeypatch.setenv(state_io.SCOPE_ENV, "campaign")
-        monkeypatch.setenv(state_io.CAMPAIGN_ENV, "camp-a")
-        own_path = tmp_path / "program-state" / "campaigns" / "camp-a" / "x.json"
-        other_path = tmp_path / "program-state" / "campaigns" / "camp-b" / "x.json"
-        state_io.check_write_scope(own_path)
-        state_io.check_write_scope(target)
-        with pytest.raises(state_io.WriteScopeViolation, match="camp-b"):
-            state_io.check_write_scope(other_path)
+        # Campaign and stage scopes both block writes into another campaign's namespace.
+        for scoped in ("campaign", "stage"):
+            monkeypatch.setenv(state_io.SCOPE_ENV, scoped)
+            monkeypatch.setenv(state_io.CAMPAIGN_ENV, "camp-a")
+            monkeypatch.delenv("OASE_CAMPAIGN_ID", raising=False)
+            own_path = tmp_path / "program-state" / "campaigns" / "camp-a" / "x.json"
+            other_path = tmp_path / "program-state" / "campaigns" / "camp-b" / "x.json"
+            state_io.check_write_scope(own_path)
+            state_io.check_write_scope(target)
+            with pytest.raises(state_io.WriteScopeViolation, match="camp-b"):
+                state_io.check_write_scope(other_path)
 
-        # Undeclared campaign ID in campaign scope still blocks campaign namespace writes.
-        monkeypatch.delenv(state_io.CAMPAIGN_ENV, raising=False)
-        with pytest.raises(state_io.WriteScopeViolation, match=r"\(undeclared\)"):
-            state_io.check_write_scope(other_path)
+            # Undeclared campaign ID still blocks campaign namespace writes.
+            monkeypatch.delenv(state_io.CAMPAIGN_ENV, raising=False)
+            with pytest.raises(state_io.WriteScopeViolation, match=r"\(undeclared\)"):
+                state_io.check_write_scope(other_path)
 
-        # Stage and franchise scopes allow writing.
-        for wide in ("stage", "franchise"):
-            monkeypatch.setenv(state_io.SCOPE_ENV, wide)
-            state_io.check_write_scope(other_path)
+        # Franchise scope spans all campaigns and allows cross-campaign writes.
+        monkeypatch.setenv(state_io.SCOPE_ENV, "franchise")
+        state_io.check_write_scope(other_path)
 
     def test_exclusive_lock_reentrant_and_cross_thread(self, tmp_path: Path) -> None:
         store = tmp_path / "dir" / "store.json"
@@ -2450,6 +2451,239 @@ class TestPlatformConfig:
         )
         with pytest.raises(OSError, match="io-err"):
             platform_config._atomic_write_private_text(tmp_path / "err.toml", "x = 1\n")
+
+    @staticmethod
+    def _private_cfg_dir(tmp_path: Path, name: str = "private_cfg") -> Path:
+        tmp_path.chmod(0o700)
+        cfg_dir = tmp_path / name
+        cfg_dir.mkdir(mode=0o700)
+        cfg_dir.chmod(0o700)
+        return cfg_dir
+
+    def test_signoff_roles_for_principal_valid_and_hub_only_legacy_dir(
+        self, tmp_path: Path
+    ) -> None:
+        cfg_dir = self._private_cfg_dir(tmp_path)
+        missing_env = {"OASE_CONFIG": str(cfg_dir / "missing.toml")}
+        assert (
+            platform_config.signoff_roles_for_principal(
+                "alice@example.org", missing_env
+            )
+            == ()
+        )
+        assert platform_config.signoff_roles_for_principal("   ", missing_env) == ()
+
+        # Config without [signoff_roles] returns empty tuple — even inside a legacy 0775 parent dir.
+        legacy_dir = tmp_path / "legacy_oase"
+        legacy_dir.mkdir(mode=0o775)
+        legacy_dir.chmod(0o775)
+        hub_only_cfg = legacy_dir / "config.toml"
+        hub_only_cfg.write_text(
+            '[oase]\nhub_url = "https://hub.example.org"\n', encoding="utf-8"
+        )
+        hub_only_cfg.chmod(0o600)
+        assert (
+            platform_config.signoff_roles_for_principal(
+                "alice@example.org", {"OASE_CONFIG": str(hub_only_cfg)}
+            )
+            == ()
+        )
+
+        # Valid single-string and list entries, case-insensitive keys, user: prefix, dedup.
+        cfg = cfg_dir / "config.toml"
+        cfg.write_text(
+            "[signoff_roles]\n"
+            '"Alice@Example.org" = ["MedChem Lead", "Sponsor", "sponsor"]\n'
+            '"user:alice@example.org" = ["VP Chemistry"]\n'
+            '"bob@example.org" = "DMPK Lead"\n',
+            encoding="utf-8",
+        )
+        cfg.chmod(0o600)
+        env = {"OASE_CONFIG": str(cfg)}
+        assert platform_config.signoff_roles_for_principal(
+            "alice@example.org", env
+        ) == (
+            "MedChem Lead",
+            "Sponsor",
+            "VP Chemistry",
+        )
+        assert platform_config.signoff_roles_for_principal(
+            "user:BOB@example.org", env
+        ) == ("DMPK Lead",)
+        assert (
+            platform_config.signoff_roles_for_principal("carol@example.org", env) == ()
+        )
+
+    def test_signoff_roles_for_principal_rejects_malformed_and_bad_utf8(
+        self, tmp_path: Path
+    ) -> None:
+        cfg_dir = self._private_cfg_dir(tmp_path)
+        cfg = cfg_dir / "config.toml"
+        env = {"OASE_CONFIG": str(cfg)}
+
+        # Malformed [signoff_roles] table and non-string entries fail closed without leaking PII keys.
+        for bad_toml in (
+            'signoff_roles = "Sponsor"\n',
+            '[signoff_roles]\n"other-secret-user@example.org" = 123\n',
+            '[signoff_roles]\n"other-secret-user@example.org" = ["Sponsor", true]\n',
+        ):
+            cfg.write_text(bad_toml, encoding="utf-8")
+            cfg.chmod(0o600)
+            with pytest.raises(platform_config.PlatformConfigInvalid) as exc_info:
+                platform_config.signoff_roles_for_principal("alice@example.org", env)
+            err_text = str(exc_info.value)
+            assert "other-secret-user@example.org" not in err_text
+            assert "OASE_COST_GATES" not in err_text
+            assert "signoff_roles" in err_text
+            assert "chmod 700" in exc_info.value.recommended_remedy
+
+        bad_utf8_cfg = cfg_dir / "bad_utf8.toml"
+        bad_utf8_cfg.write_bytes(b"\xff\xfe[signoff_roles]\n")
+        bad_utf8_cfg.chmod(0o600)
+        with pytest.raises(platform_config.PlatformConfigInvalid) as exc_utf8:
+            platform_config.signoff_roles_for_principal(
+                "alice@example.org", {"OASE_CONFIG": str(bad_utf8_cfg)}
+            )
+        assert "malformed TOML" in exc_utf8.value.blocked_by
+
+    def test_signoff_roles_for_principal_rejects_symlinks_permissions_and_oversized(
+        self, tmp_path: Path
+    ) -> None:
+        cfg_dir = self._private_cfg_dir(tmp_path)
+        real_cfg = cfg_dir / "real_roles.toml"
+        real_cfg.write_text(
+            '[signoff_roles]\n"alice@example.org" = ["Sponsor"]\n', encoding="utf-8"
+        )
+        real_cfg.chmod(0o600)
+
+        sym_cfg = cfg_dir / "sym_roles.toml"
+        sym_cfg.symlink_to(real_cfg)
+        with pytest.raises(platform_config.PlatformConfigInvalid) as exc_sym:
+            platform_config.signoff_roles_for_principal(
+                "alice@example.org", {"OASE_CONFIG": str(sym_cfg)}
+            )
+        assert "must not be a symlink" in exc_sym.value.blocked_by
+
+        dangling_cfg = cfg_dir / "dangling_roles.toml"
+        dangling_cfg.symlink_to(cfg_dir / "nonexistent_target.toml")
+        with pytest.raises(platform_config.PlatformConfigInvalid) as exc_dangling:
+            platform_config.signoff_roles_for_principal(
+                "alice@example.org", {"OASE_CONFIG": str(dangling_cfg)}
+            )
+        assert "must not be a symlink" in exc_dangling.value.blocked_by
+
+        real_cfg.chmod(0o664)
+        with pytest.raises(platform_config.PlatformConfigInvalid) as exc_mode:
+            platform_config.signoff_roles_for_principal(
+                "alice@example.org", {"OASE_CONFIG": str(real_cfg)}
+            )
+        assert (
+            "config file" in exc_mode.value.blocked_by
+            and "must not be group- or world-writable" in exc_mode.value.blocked_by
+        )
+        real_cfg.chmod(0o600)
+
+        sym_parent = tmp_path / "sym_parent"
+        sym_parent.symlink_to(cfg_dir)
+        with pytest.raises(platform_config.PlatformConfigInvalid) as exc_sym_parent:
+            platform_config.signoff_roles_for_principal(
+                "alice@example.org",
+                {"OASE_CONFIG": str(sym_parent / "real_roles.toml")},
+            )
+        assert (
+            "must be a real directory (not a symlink)"
+            in exc_sym_parent.value.blocked_by
+        )
+
+        writable_parent = tmp_path / "writable_parent"
+        writable_parent.mkdir(mode=0o775)
+        writable_parent.chmod(0o775)
+        wp_cfg = writable_parent / "roles.toml"
+        wp_cfg.write_text(
+            '[signoff_roles]\n"alice@example.org" = ["Sponsor"]\n', encoding="utf-8"
+        )
+        wp_cfg.chmod(0o600)
+        with pytest.raises(platform_config.PlatformConfigInvalid) as exc_wp:
+            platform_config.signoff_roles_for_principal(
+                "alice@example.org", {"OASE_CONFIG": str(wp_cfg)}
+            )
+        assert (
+            "config directory" in exc_wp.value.blocked_by
+            and "must not be group- or world-writable" in exc_wp.value.blocked_by
+        )
+
+        # Group-writable ancestor directory above a 0700 parent directory also fails closed.
+        writable_anc = tmp_path / "writable_ancestor"
+        writable_anc.mkdir(mode=0o775)
+        writable_anc.chmod(0o775)
+        nested_dir = writable_anc / "oase"
+        nested_dir.mkdir(mode=0o700)
+        nested_dir.chmod(0o700)
+        nested_cfg = nested_dir / "config.toml"
+        nested_cfg.write_text(
+            '[signoff_roles]\n"alice@example.org" = ["Sponsor"]\n', encoding="utf-8"
+        )
+        nested_cfg.chmod(0o600)
+        with pytest.raises(platform_config.PlatformConfigInvalid) as exc_anc:
+            platform_config.signoff_roles_for_principal(
+                "alice@example.org", {"OASE_CONFIG": str(nested_cfg)}
+            )
+        assert (
+            "ancestor directory" in exc_anc.value.blocked_by
+            and "must not be group- or world-writable" in exc_anc.value.blocked_by
+        )
+
+        oversized_cfg = cfg_dir / "oversized.toml"
+        oversized_cfg.write_text(
+            "# " + ("x" * (platform_config._MAX_SIGNOFF_CONFIG_BYTES + 32)) + "\n",
+            encoding="utf-8",
+        )
+        oversized_cfg.chmod(0o600)
+        with pytest.raises(platform_config.PlatformConfigInvalid) as exc_size:
+            platform_config.signoff_roles_for_principal(
+                "alice@example.org", {"OASE_CONFIG": str(oversized_cfg)}
+            )
+        assert "exceeds maximum size" in exc_size.value.blocked_by
+
+        assert platform_config.signoff_roles_for_principal(
+            "alice@example.org", {"OASE_CONFIG": str(real_cfg)}
+        ) == ("Sponsor",)
+
+    def test_ensure_private_dir_tightens_missing_ancestors_under_umask_0002(
+        self, tmp_path: Path
+    ) -> None:
+        tmp_path.chmod(0o700)
+        fresh_home = tmp_path / "fresh_home"
+        fresh_home.mkdir(mode=0o700)
+        fresh_home.chmod(0o700)
+
+        prev_umask = os.umask(0o002)
+        try:
+            oase_dir = fresh_home / ".config" / "oase"
+            platform_config.ensure_private_dir(oase_dir)
+            assert stat.S_IMODE(oase_dir.parent.stat().st_mode) == 0o700
+            assert stat.S_IMODE(oase_dir.stat().st_mode) == 0o700
+
+            cfg = oase_dir / "config.toml"
+            cfg.write_text(
+                '[signoff_roles]\n"alice@example.org" = ["Sponsor"]\n',
+                encoding="utf-8",
+            )
+            cfg.chmod(0o600)
+            assert platform_config.signoff_roles_for_principal(
+                "alice@example.org", {"OASE_CONFIG": str(cfg)}
+            ) == ("Sponsor",)
+
+            # Existing non-oase ancestor keeps its permissions when only a child dir is created.
+            existing_anc = tmp_path / "existing_anc"
+            existing_anc.mkdir(mode=0o755)
+            existing_anc.chmod(0o755)
+            child_dir = existing_anc / "oase"
+            platform_config.ensure_private_dir(child_dir)
+            assert stat.S_IMODE(existing_anc.stat().st_mode) == 0o755
+            assert stat.S_IMODE(child_dir.stat().st_mode) == 0o700
+        finally:
+            os.umask(prev_umask)
 
 
 class TestTimeouts:

@@ -68,6 +68,10 @@ _SAFE_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _RUN_FILE_RE = re.compile(r"-r(\d+)-run(\d+)\.json$")
 
 
+def _is_safe_project_id(project_id: str) -> bool:
+    return bool(_SAFE_PROJECT_ID_RE.match(project_id) and ".." not in project_id)
+
+
 def _sanitize_local_token(raw: str, *, what: str) -> str:
     cleaned = (raw or "").strip()
     if (
@@ -374,7 +378,7 @@ def _ensure_project_scion_dir(home: str, project_id: str) -> str:
     `resolveHubProjectRef` double-RPC timeout when `-g <uuid>` is passed directly.
     """
     clean_pid = (project_id or "").strip()
-    if not _SAFE_PROJECT_ID_RE.match(clean_pid) or ".." in clean_pid:
+    if not _is_safe_project_id(clean_pid):
         raise ValueError(f"Invalid Scion project_id: {project_id!r}")
     root_dir = Path(home, ".scion", "mcp-projects").resolve()
     proj_path = (root_dir / clean_pid).resolve()
@@ -541,7 +545,13 @@ def _session_state_file(session_id: str, *, create_dir: bool = False) -> str | N
     if not state_dir:
         return None
     if create_dir:
-        os.makedirs(state_dir, mode=0o700, exist_ok=True)
+        state_path = Path(state_dir)
+        ensure_dir = _scicore_module("platform_config").ensure_private_dir
+        if state_path.parent.name == "oase":
+            # Python's makedirs(..., mode=0o700) only applies mode to the leaf,
+            # leaving a newly created intermediate `oase/` dir 0775 under umask 0002.
+            ensure_dir(state_path.parent)
+        ensure_dir(state_path)
     elif not os.path.isdir(state_dir):
         return None
     safe_sid = _sanitize_local_token(session_id, what="session_id")

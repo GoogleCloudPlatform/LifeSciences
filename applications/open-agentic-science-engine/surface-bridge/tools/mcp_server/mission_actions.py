@@ -22,15 +22,17 @@ import os
 import secrets
 import urllib.parse
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from tools.mcp_server.hub_dav import (
     _dav_append_ndjson,
+    _dav_compare_and_append_ndjson,
     _dav_mkcol_recursive,
     _dav_put,
+    _dav_read_ndjson,
     _dav_url,
     _fetch_collaboration_bundle_optional,
     _sso_http_status,
@@ -49,6 +51,7 @@ from tools.mcp_server.mission_snapshot import (
     _require_oase_admin,
     _resolve_authenticated_user_email,
     _resolve_project_role_uuid,
+    _resolve_verified_caller_roles,
 )
 from tools.mcp_server.project_bootstrap import (
     _slugify_project_ref,
@@ -57,10 +60,12 @@ from tools.mcp_server.project_bootstrap import (
 )
 from tools.mcp_server.session_store import (
     _SHA256_HEX_RE,
+    _UUID_RE,
     VALID_GATE_DECISIONS,
     _dde_client_module,
     _home_dir,
     _hub_url,
+    _is_safe_project_id,
     _resolve_allowed_local_path,
     _resolve_project_id,
     _resolve_session_project_id,
@@ -73,6 +78,96 @@ _ACTION_ALIASES: dict[str, str] = {
     "request_revision_item": "request_revision",
     "sync_to_lab_notebook": "sync_to_eln_draft",
 }
+
+_HUB_GATE_SIGNOFF_ROLES: frozenset[str] = frozenset(
+    {"admin", "project-owner", "project-admin"}
+)
+
+
+def _select_gate_signoff_role(
+    eligible_roles: Sequence[str],
+    *,
+    requested_role: str,
+    stage_id: str,
+) -> str:
+    if requested_role:
+        by_lower = {r.lower(): r for r in eligible_roles}
+        matched = by_lower.get(requested_role.lower())
+    else:
+        matched = eligible_roles[0] if eligible_roles else None
+    if matched is None:
+        raise PermissionError(
+            f"UNAUTHORIZED_SIGNOFF_ROLE: authenticated principal is not "
+            f"authorized to sign off stage {stage_id!r}."
+        )
+    return matched
+
+
+def _validate_plan_project_id(
+    plan_data: dict[str, Any],
+    plan_p: Path,
+    args: dict[str, Any],
+) -> str | None:
+    """Validates `plan_data['project_id']` against session/caller bindings.
+
+    Only a `project_id` embedded inside `plan_data` itself is authoritative for
+    project-scoped Hub RBAC roles; never fall back to a caller-selectable chat
+    session binding on an unbound local operating plan.
+    """
+    raw_plan_pid = plan_data.get("project_id")
+    if raw_plan_pid is None or (
+        isinstance(raw_plan_pid, str) and not raw_plan_pid.strip()
+    ):
+        plan_pid = None
+    elif isinstance(raw_plan_pid, str):
+        plan_pid = raw_plan_pid.strip()
+        if not _is_safe_project_id(plan_pid):
+            raise ValueError(
+                f"Invalid `project_id` in operating plan {plan_p}: {plan_pid!r}"
+            )
+    else:
+        raise ValueError(
+            f"Invalid `project_id` in operating plan {plan_p}: expected string."
+        )
+
+    raw_pid = str(args.get("project_id") or args.get("project_name") or "").strip()
+    if not plan_pid and not raw_pid:
+        return None
+
+    explicit_sid = str(args.get("session_id") or args.get("_session_id") or "").strip()
+    bound = get_session_binding(explicit_sid or None, args=args)
+    bound_pid = (
+        str(bound.get("project_id") or "").strip()
+        if isinstance(bound, dict) and bound.get("project_id")
+        else None
+    )
+    if plan_pid and bound_pid and plan_pid != bound_pid:
+        raise ValueError(
+            f"SESSION_PROJECT_LOCKED: operating plan project {plan_pid!r} conflicts "
+            f"with bound session project {bound_pid!r}."
+        )
+    resolved_bound_pid: str | None = None
+    if raw_pid and bound_pid:
+        resolved_bound_pid = _resolve_session_project_id(args, bind=False)
+    if raw_pid and plan_pid and raw_pid != plan_pid and resolved_bound_pid != plan_pid:
+        if _UUID_RE.match(raw_pid):
+            raise ValueError(
+                f"SESSION_PROJECT_LOCKED: caller project_id {raw_pid!r} conflicts "
+                f"with operating plan project_id {plan_pid!r}."
+            )
+        try:
+            resolved_raw_pid = _resolve_project_id(raw_pid)
+        except Exception as exc:
+            raise ValueError(
+                f"SESSION_PROJECT_LOCKED: caller project reference {raw_pid!r} "
+                f"could not be verified against operating plan project_id {plan_pid!r}."
+            ) from exc
+        if resolved_raw_pid != plan_pid:
+            raise ValueError(
+                f"SESSION_PROJECT_LOCKED: caller project {raw_pid!r} ({resolved_raw_pid!r}) "
+                f"conflicts with operating plan project_id {plan_pid!r}."
+            )
+    return plan_pid
 
 
 def _resolve_action_project_context(args: dict[str, Any]) -> tuple[str, str]:
@@ -496,6 +591,8 @@ def _action_export_bench_package(args: dict[str, Any], action: str) -> dict[str,
 
 
 def _action_sync_to_eln_draft(args: dict[str, Any], action: str) -> dict[str, Any]:
+    user_email = _resolve_authenticated_user_email()
+    attributed_principal = f"user:{user_email}"
     ds_mod = _scicore_module("draft_staging")
     raw_input = str(args.get("input_path") or "").strip()
     sop_md = str(args.get("sop_markdown") or "")
@@ -579,12 +676,6 @@ def _action_sync_to_eln_draft(args: dict[str, Any], action: str) -> dict[str, An
                 "`input_path` or non-empty `sop_markdown` is required for `action='sync_to_eln_draft'`."
             )
 
-    actor_str = str(
-        args.get("actor")
-        or os.environ.get("SCION_USER_EMAIL")
-        or os.environ.get("USER")
-        or "oase-eln-sync"
-    )
     receipt, receipt_path = ds_mod.stage_draft(
         stage_src,
         target_system=target_sys,
@@ -593,7 +684,7 @@ def _action_sync_to_eln_draft(args: dict[str, Any], action: str) -> dict[str, An
         evidence_lock_path=ev_lock,
         staging_dir=raw_sdir or None,
         campaign_dir=raw_cdir or None,
-        actor=actor_str,
+        actor=attributed_principal,
     )
     result_struct = {
         "status": "ELN_DRAFT_STAGED",
@@ -604,6 +695,7 @@ def _action_sync_to_eln_draft(args: dict[str, Any], action: str) -> dict[str, An
         "target_system": receipt.target_system,
         "draft_format": receipt.draft_format,
         "payload_sha256": receipt.payload_sha256,
+        "attributed_to": attributed_principal,
         "receipt": receipt.to_dict(),
     }
     return {
@@ -615,6 +707,8 @@ def _action_sync_to_eln_draft(args: dict[str, Any], action: str) -> dict[str, An
 def _action_approve_advance_gate_plan(
     args: dict[str, Any], action: str
 ) -> dict[str, Any]:
+    user_email = _resolve_authenticated_user_email()
+    attributed_principal = f"user:{user_email}"
     plan_p = _resolve_allowed_local_path(
         str(args["plan_path"]).strip(), what="plan_path", must_exist=True
     )
@@ -644,23 +738,34 @@ def _action_approve_advance_gate_plan(
     )
     if target_stage is None:
         raise ValueError(f"Stage {stage_id!r} not found in operating plan {plan_p}.")
+
+    plan_pid = _validate_plan_project_id(plan_data, plan_p, args)
     req_roles = [
         str(r).strip()
         for r in (target_stage.get("required_signoff_roles") or [])
         if str(r).strip()
     ]
-    caller_role = str(args.get("role") or "").strip()
-    if req_roles and caller_role not in req_roles:
-        raise PermissionError(
-            f"UNAUTHORIZED_SIGNOFF_ROLE: role {caller_role!r} is not authorized to sign off stage "
-            f"{stage_id!r}; required one of {req_roles}."
+    req_by_lower = {r.lower(): r for r in req_roles}
+    requested_role = str(args.get("role") or "").strip()
+    verified_roles = _resolve_verified_caller_roles(
+        user_email,
+        project_id=plan_pid,
+        hub_role_allowlist=None if req_by_lower else _HUB_GATE_SIGNOFF_ROLES,
+    )
+    eligible_roles = (
+        tuple(
+            req_by_lower[r.lower()] for r in verified_roles if r.lower() in req_by_lower
         )
-    user_email = _resolve_authenticated_user_email()
-    attributed_principal = f"user:{user_email}"
+        if req_by_lower
+        else verified_roles
+    )
+    effective_role = _select_gate_signoff_role(
+        eligible_roles, requested_role=requested_role, stage_id=stage_id
+    )
     signed_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     sign_off_rec = {
         "decision": "APPROVE",
-        "role": caller_role or (req_roles[0] if req_roles else "Sponsor"),
+        "role": effective_role,
         "reviewer": attributed_principal,
         "rationale": rationale,
         "signed_at_utc": signed_at,
@@ -1119,7 +1224,16 @@ def _action_approve_advance_gate(args: dict[str, Any], action: str) -> dict[str,
     user_email = _resolve_authenticated_user_email()
     attributed_principal = f"user:{user_email}"
     program_slug = str(args.get("program_slug") or "").strip().strip("/") or None
-    caller_role = str(args.get("role") or "").strip() or None
+    requested_role = str(args.get("role") or "").strip()
+    eligible_roles = _resolve_verified_caller_roles(
+        user_email,
+        project_id=resolved_pid,
+        require_live_hub_auth=True,
+        hub_role_allowlist=_HUB_GATE_SIGNOFF_ROLES,
+    )
+    caller_role = _select_gate_signoff_role(
+        eligible_roles, requested_role=requested_role, stage_id=stage_id
+    )
     decided_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     adv_payload: dict[str, Any] = {
         "schema": "oase.gate-advance.v1",
@@ -1128,17 +1242,17 @@ def _action_approve_advance_gate(args: dict[str, Any], action: str) -> dict[str,
         "stage_id": stage_id,
         "agent": raw_agent,
         "decision": "APPROVE",
+        "role": caller_role,
         "attributed_to": attributed_principal,
         "decided_at_utc": decided_at,
         "rationale": rationale,
     }
     if program_slug:
         adv_payload["program_slug"] = program_slug
-    if caller_role:
-        adv_payload["role"] = caller_role
     wire_msg = (
         f"[OASE APPROVE_ADVANCE_GATE]\n"
         f"Attributed Principal: {attributed_principal}\n"
+        f"Role: {caller_role}\n"
         f"Project ID: {resolved_pid}\n"
         + (f"Program Slug: {program_slug}\n" if program_slug else "")
         + f"Stage / Work Order: {stage_id}\n"
@@ -1161,6 +1275,7 @@ def _action_approve_advance_gate(args: dict[str, Any], action: str) -> dict[str,
         "program_slug": program_slug,
         "stage_id": stage_id,
         "agent": raw_agent,
+        "role": caller_role,
         "attributed_to": attributed_principal,
         "decided_at_utc": decided_at,
         "rationale": rationale,
@@ -1534,21 +1649,118 @@ def _action_post_peer_review(args: dict[str, Any], action: str) -> dict[str, Any
     }
 
 
+def _select_cosign_actor_role(
+    verified_roles: Sequence[str],
+    *,
+    requested_role: str,
+    stage_id: str,
+    norm_req_roles: Sequence[str],
+    project_id: str,
+    program_slug: str,
+    collab_mod: Any,
+) -> str:
+    if requested_role:
+        by_lower = {r.lower(): r for r in verified_roles}
+        matched = by_lower.get(requested_role.lower())
+        if matched is None:
+            raise PermissionError(
+                f"UNAUTHORIZED_ACTOR_ROLE: authenticated principal is not "
+                f"authorized to use the requested role for stage {stage_id!r}."
+            )
+        return matched
+    if not verified_roles:
+        return collab_mod.UNASSIGNED_COSIGN_ROLE
+    if len(verified_roles) == 1:
+        return verified_roles[0]
+
+    signed_lower: set[str] = set()
+    existing_pending: list[str] = []
+    existing_req: list[str] = []
+    if stage_id:
+        try:
+            existing_cosigns = _dav_read_ndjson(
+                project_id,
+                program_slug,
+                collab_mod.COLLAB_DAV_PATHS["cosign_gates"],
+            )
+            existing_stage = collab_mod.aggregate_cosign_gates(existing_cosigns).get(
+                stage_id
+            )
+            if isinstance(existing_stage, dict):
+                signed_lower = {
+                    str(s.get("actor_role") or "").strip().lower()
+                    for s in (existing_stage.get("signatures") or [])
+                    if collab_mod.is_verified_cosign_role(s.get("actor_role"))
+                }
+                existing_pending = list(existing_stage.get("pending_roles") or ())
+                existing_req = list(existing_stage.get("required_roles") or ())
+        except Exception:
+            pass
+
+    pending_lower = {r.lower() for r in existing_pending} | (
+        {r.lower() for r in norm_req_roles} - signed_lower
+    )
+    all_lower = pending_lower | {r.lower() for r in (*norm_req_roles, *existing_req)}
+    for role in verified_roles:
+        if role.lower() in pending_lower:
+            return role
+    for role in verified_roles:
+        if role.lower() in all_lower:
+            return role
+    return verified_roles[0]
+
+
 def _action_cosign_stage_gate(args: dict[str, Any], action: str) -> dict[str, Any]:
     resolved_pid, effective_sid, collab_mod, attributed_principal, program_slug = (
         _resolve_collab_context(args)
     )
+    stage_id = str(args.get("stage_id") or args.get("stage_name") or "").strip()
     req_roles = args.get("required_roles")
     if isinstance(req_roles, str):
         req_roles = [x.strip() for x in req_roles.split(",") if x.strip()]
+    norm_req_roles = (
+        [str(x).strip() for x in req_roles if str(x or "").strip()]
+        if isinstance(req_roles, list)
+        else []
+    )
+    user_email = attributed_principal.removeprefix("user:")
+    requested_role = str(args.get("actor_role") or args.get("role") or "").strip()
+    cosign_action = (
+        str(args.get("cosign_action") or args.get("decision") or "SIGN").strip().upper()
+    )
+    verified_roles = _resolve_verified_caller_roles(
+        user_email,
+        project_id=resolved_pid,
+        require_live_hub_auth=True,
+    )
+    effective_actor_role = _select_cosign_actor_role(
+        verified_roles,
+        requested_role=requested_role,
+        stage_id=stage_id,
+        norm_req_roles=norm_req_roles,
+        project_id=resolved_pid,
+        program_slug=program_slug,
+        collab_mod=collab_mod,
+    )
+    if not collab_mod.is_verified_cosign_role(effective_actor_role):
+        if cosign_action == "DISSENT":
+            raise PermissionError(
+                f"UNAUTHORIZED_ACTOR_ROLE: a verified role is required to dissent "
+                f"on stage {stage_id!r}."
+            )
+        if norm_req_roles or args.get("quorum_min") is not None:
+            raise PermissionError(
+                f"UNAUTHORIZED_ACTOR_ROLE: a verified role is required to configure "
+                f"quorum requirements for stage {stage_id!r}."
+            )
     rec = collab_mod.build_cosign_gate_record(
-        stage_id=str(args.get("stage_id") or args.get("stage_name") or ""),
+        stage_id=stage_id,
         stage_name=str(args.get("stage_name") or args.get("stage_id") or ""),
         actor=attributed_principal,
-        actor_role=str(args.get("actor_role") or args.get("role") or "Program Lead"),
-        action=str(args.get("cosign_action") or args.get("decision") or "SIGN"),
+        actor_role=effective_actor_role,
+        action=cosign_action,
         rationale=str(args.get("rationale") or args.get("note") or ""),
-        required_roles=req_roles if isinstance(req_roles, list) else None,
+        required_roles=norm_req_roles or None,
         quorum_min=int(args.get("quorum_min") or 2),
         requested_colleague=str(args.get("requested_colleague") or "").strip() or None,
         project_id=resolved_pid,
@@ -1563,7 +1775,9 @@ def _action_cosign_stage_gate(args: dict[str, Any], action: str) -> dict[str, An
     bundle = _fetch_collaboration_bundle_optional(resolved_pid, program_slug)
     stage_quorum = (bundle.get("cosign_gates") or {}).get(rec["stage_id"]) or {}
     dispatch_res = None
-    if stage_quorum.get("quorum_met") or rec["action"] == "DISSENT":
+    if collab_mod.is_verified_cosign_role(effective_actor_role) and (
+        stage_quorum.get("quorum_met") or rec["action"] == "DISSENT"
+    ):
         wire = (
             f"[OASE COSIGN_GATE_{rec['action']}]\n"
             f"Co-Sign ID: {rec['cosign_id']}\n"
@@ -1654,23 +1868,56 @@ def _action_resolve_scientist_handoff(
             "`handoff_id` is required for `action='resolve_scientist_handoff'`."
         )
     new_status = str(args.get("status") or "RESOLVED").strip().upper()
-    rec = collab_mod.build_scientist_handoff_record(
-        from_scientist=str(args.get("from_scientist") or attributed_principal),
-        to_scientist=str(args.get("to_scientist") or attributed_principal),
-        question=str(args.get("question") or ""),
-        target_ref=str(args.get("target_ref") or "").strip() or None,
-        priority=str(args.get("priority") or "NORMAL"),
-        status=new_status,
-        handoff_id=hid,
-        resolution_note=str(
-            args.get("resolution_note") or args.get("note") or "Resolved by scientist."
-        ),
-        resolved_by=attributed_principal,
-        project_id=resolved_pid,
-        program_slug=program_slug or None,
+    if new_status not in collab_mod.VALID_HANDOFF_RESOLUTION_STATUSES:
+        raise ValueError(
+            f"Invalid `status` {new_status!r} for `action='resolve_scientist_handoff'`; "
+            "expected 'ACKNOWLEDGED' or 'RESOLVED'."
+        )
+    default_note = (
+        "Acknowledged by scientist."
+        if new_status == "ACKNOWLEDGED"
+        else "Resolved by scientist."
     )
-    dav_path = _dav_append_ndjson(
-        resolved_pid, program_slug, collab_mod.COLLAB_DAV_PATHS["handoffs"], rec
+    note_str = str(args.get("resolution_note") or args.get("note") or default_note)
+
+    def _build_transition_record(
+        existing_records: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        matching = [
+            r
+            for r in existing_records
+            if isinstance(r, Mapping) and str(r.get("handoff_id") or "").strip() == hid
+        ]
+        collapsed = collab_mod.collapse_scientist_handoffs(matching)
+        existing = collapsed[0] if collapsed else None
+        if existing is None:
+            raise ValueError(f"Scientist handoff {hid!r} not found.")
+        current_status = str(existing.get("status") or "OPEN").strip().upper()
+        allowed_next = collab_mod.HANDOFF_ALLOWED_TRANSITIONS.get(current_status, ())
+        if new_status not in allowed_next:
+            raise ValueError(
+                f"Cannot transition scientist handoff {hid!r} from "
+                f"{current_status!r} to {new_status!r}."
+            )
+        return collab_mod.build_scientist_handoff_record(
+            from_scientist=str(existing.get("from_scientist") or ""),
+            to_scientist=str(existing.get("to_scientist") or ""),
+            question=str(existing.get("question") or ""),
+            target_ref=str(existing.get("target_ref") or "").strip() or None,
+            priority=str(existing.get("priority") or "NORMAL").strip().upper(),
+            status=new_status,
+            handoff_id=hid,
+            resolution_note=note_str,
+            resolved_by=attributed_principal,
+            project_id=resolved_pid,
+            program_slug=program_slug or None,
+        )
+
+    dav_path, rec = _dav_compare_and_append_ndjson(
+        resolved_pid,
+        program_slug,
+        collab_mod.COLLAB_DAV_PATHS["handoffs"],
+        _build_transition_record,
     )
     result_struct = {
         "status": "SCIENTIST_HANDOFF_UPDATED",

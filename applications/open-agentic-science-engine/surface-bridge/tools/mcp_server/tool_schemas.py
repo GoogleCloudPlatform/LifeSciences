@@ -876,7 +876,11 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                     },
                     "role": {
                         "type": "string",
-                        "description": "Caller gate-signing role (validated against `required_signoff_roles` when `plan_path` is provided).",
+                        "description": (
+                            "Optional caller gate-signing role selector. Must match a role verified "
+                            "for the authenticated principal via `[signoff_roles]` in config.toml or "
+                            "Scion Hub RBAC; unverified roles are rejected fail-closed."
+                        ),
                     },
                     "plan_path": {
                         "type": "string",
@@ -1100,7 +1104,11 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                     },
                     "actor_role": {
                         "type": "string",
-                        "description": "Scientist role label (for `cosign_stage_gate`).",
+                        "description": (
+                            "Optional scientist role selector (for `cosign_stage_gate`). Must match "
+                            "a role verified for the authenticated principal via `[signoff_roles]` in "
+                            "config.toml or Scion Hub RBAC; unverified roles are rejected fail-closed."
+                        ),
                     },
                     "required_roles": {
                         "type": "array",
@@ -1119,10 +1127,6 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                         "type": "string",
                         "description": "Assignee scientist email or @handle (for `assign_scientist_handoff`).",
                     },
-                    "from_scientist": {
-                        "type": "string",
-                        "description": "Originating scientist principal (for `resolve_scientist_handoff`).",
-                    },
                     "handoff_id": {
                         "type": "string",
                         "description": "Scientist handoff ID (for `resolve_scientist_handoff`).",
@@ -1134,8 +1138,8 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                     },
                     "status": {
                         "type": "string",
-                        "enum": ["OPEN", "ACKNOWLEDGED", "RESOLVED"],
-                        "description": "Handoff status (for `resolve_scientist_handoff`).",
+                        "enum": ["ACKNOWLEDGED", "RESOLVED"],
+                        "description": "Target handoff transition status (for `resolve_scientist_handoff`; `OPEN` is not permitted).",
                     },
                     "resolution_note": {
                         "type": "string",

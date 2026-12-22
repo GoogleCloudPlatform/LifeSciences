@@ -34,16 +34,31 @@ ALT_PROJECT_UUID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 VALID_SHA256 = "a" * 64
 
 
+def _write_test_signoff_config(tmp_path: Path, body: str) -> Path:
+    cfg_file = tmp_path / "home" / ".config" / "oase" / "config.toml"
+    cfg_file.parent.mkdir(parents=True, exist_ok=True)
+    cfg_file.parent.chmod(0o700)
+    cfg_file.write_text(body, encoding="utf-8")
+    cfg_file.chmod(0o600)
+    return cfg_file
+
+
 @pytest.fixture(autouse=True)
 def _isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Isolate HOME, Hub URL, session bindings, and caches for every test."""
+    tmp_path.chmod(0o700)
     home = tmp_path / "home"
     home.mkdir(parents=True, exist_ok=True)
+    home.chmod(0o700)
+    xdg = home / ".config"
+    xdg.mkdir(parents=True, exist_ok=True)
+    xdg.chmod(0o700)
     monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
     monkeypatch.setenv("SCION_HUB_URL", HUB_URL)
     monkeypatch.setenv("SCION_SESSION_STATE_DIR", str(tmp_path / "sessions"))
     for var in (
+        "OASE_CONFIG",
         "SCION_USER_EMAIL",
         "DDE_HUB_PROJECT_ID",
         "OASE_PROJECT",
@@ -1963,11 +1978,14 @@ class TestMissionActionsLocalWorkflows:
                 "staging_dir": str(staging_dir),
                 "evidence_lock_path": str(ev_lock),
                 "target_system": "benchling-eln",
+                "actor": "spoofed@evil.example",
             }
         )
         sc = res["structuredContent"]
         assert sc["status"] == "ELN_DRAFT_STAGED"
         assert sc["human_signoff_required"] is True
+        assert sc["attributed_to"] == "user:reviewer@example.org"
+        assert sc["receipt"]["audit_trail"][0]["actor"] == "user:reviewer@example.org"
         receipt_path = sc["receipt_path"]
         payload_sha = sc["payload_sha256"]
 
@@ -2069,6 +2087,12 @@ class TestMissionActionsLocalWorkflows:
     ) -> None:
         monkeypatch.setenv("OASE_ALLOWED_LOCAL_ROOT", str(tmp_path))
         monkeypatch.setenv("SCION_USER_EMAIL", "sponsor@example.org")
+        monkeypatch.setattr(
+            mission_snapshot, "_fetch_auth_me_for_verification", lambda _h: None
+        )
+        _write_test_signoff_config(
+            tmp_path, '[signoff_roles]\n"sponsor@example.org" = ["Sponsor"]\n'
+        )
 
         # Directory as plan_path -> FileNotFoundError
         with pytest.raises(FileNotFoundError, match="does not exist"):
@@ -2130,8 +2154,10 @@ class TestMissionActionsLocalWorkflows:
                 }
             )
 
-        # Unauthorized role -> PermissionError
-        with pytest.raises(PermissionError, match="UNAUTHORIZED_SIGNOFF_ROLE"):
+        # Unauthorized role -> PermissionError without leaking required_signoff_roles
+        with pytest.raises(
+            PermissionError, match="UNAUTHORIZED_SIGNOFF_ROLE"
+        ) as exc_info:
             mission_actions._tool_oase_mission_action(
                 {
                     "action": "approve_advance_gate",
@@ -2141,6 +2167,8 @@ class TestMissionActionsLocalWorkflows:
                     "role": "Intern",
                 }
             )
+        assert "VP Chemistry" not in str(exc_info.value)
+        assert "Sponsor" not in str(exc_info.value)
 
         # Atomic write failure cleans up temp file and re-raises
         with monkeypatch.context() as mp:
@@ -2555,9 +2583,26 @@ class TestMissionActionsMessagingLogsAndArtifacts:
         assert steer["structuredContent"]["agent"] == "chem-worker"
 
     def test_approve_advance_gate_hub_revision_ask_waiting_alert(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("SCION_USER_EMAIL", "lead@example.org")
+        monkeypatch.setattr(
+            mission_snapshot,
+            "_fetch_auth_me_for_verification",
+            lambda _h: {
+                "user": {
+                    "id": "u-lead",
+                    "email": "lead@example.org",
+                    "role": "member",
+                }
+            },
+        )
+        monkeypatch.setattr(
+            mission_snapshot, "_fetch_project_members_optional", lambda _h, _p: None
+        )
+        _write_test_signoff_config(
+            tmp_path, '[signoff_roles]\n"lead@example.org" = ["Sponsor"]\n'
+        )
         sent: list[dict[str, Any]] = []
         monkeypatch.setattr(
             mission_actions,
@@ -2803,9 +2848,27 @@ class TestMissionActionsMessagingLogsAndArtifacts:
 
 class TestMissionActionsCollaboration:
     def test_peer_review_cosign_handoff_note_wetlab_and_audit_trail(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("SCION_USER_EMAIL", "alice@example.org")
+        monkeypatch.setattr(
+            mission_snapshot,
+            "_fetch_auth_me_for_verification",
+            lambda _h: {
+                "user": {
+                    "id": "u-alice",
+                    "email": "alice@example.org",
+                    "role": "member",
+                }
+            },
+        )
+        monkeypatch.setattr(
+            mission_snapshot, "_fetch_project_members_optional", lambda _h, _p: None
+        )
+        _write_test_signoff_config(
+            tmp_path,
+            '[signoff_roles]\n"alice@example.org" = ["MedChem Lead", "DMPK Lead"]\n',
+        )
         appended: list[tuple[str, str, str, dict[str, Any]]] = []
         sent: list[dict[str, Any]] = []
         puts: list[tuple[str, bytes]] = []
@@ -2815,11 +2878,31 @@ class TestMissionActionsCollaboration:
             appended.append((pid, slug, rel, rec))
             return f"{slug}/{rel}" if slug else rel
 
+        def fake_read_ndjson(pid: str, slug: str, rel: str) -> list[dict[str, Any]]:
+            return [
+                rec
+                for a_pid, a_slug, a_rel, rec in appended
+                if a_pid == pid and a_slug == slug and a_rel == rel
+            ]
+
+        def fake_compare_and_append(
+            pid: str, slug: str, rel: str, record_builder: Any
+        ) -> tuple[str, dict[str, Any]]:
+            existing = fake_read_ndjson(pid, slug, rel)
+            rec = record_builder(existing)
+            return fake_append(pid, slug, rel, rec), rec
+
         def fake_send(payload: dict[str, Any]) -> str:
             sent.append(payload)
             return json.dumps({"ok": True, "recipient": payload["recipient"]})
 
         monkeypatch.setattr(mission_actions, "_dav_append_ndjson", fake_append)
+        monkeypatch.setattr(mission_actions, "_dav_read_ndjson", fake_read_ndjson)
+        monkeypatch.setattr(
+            mission_actions,
+            "_dav_compare_and_append_ndjson",
+            fake_compare_and_append,
+        )
         monkeypatch.setattr(mission_actions, "_tool_send_message", fake_send)
         monkeypatch.setattr(
             mission_actions,
