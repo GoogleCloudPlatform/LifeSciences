@@ -83,8 +83,10 @@ RUN set -eux; \
     if [ -x ./bootstrap-preflight.sh ]; then ./bootstrap-preflight.sh --no-remediate || true; fi; \
     OASE_TOOLS_HOME="${OASE_SCIENCE_PREFIX}" ./install.sh; \
     source "${OASE_SCIENCE_PREFIX}/env.sh"; \
-    oase doctor; \
+    python -m pip install --no-deps --no-index --no-build-isolation --force-reinstall /tmp/oase-tools-src; \
+    cd /; \
     rm -rf /tmp/oase-tools-src; \
+    oase doctor; \
     chmod -R a+rX "${OASE_SCIENCE_PREFIX}"
 
 # Restore non-root user (required by Scion Helm chart PR #7332 runAsNonRoot enforcement).

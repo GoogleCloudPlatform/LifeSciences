@@ -83,6 +83,11 @@ def test_dockerfile_oase_science_non_root_and_prefix() -> None:
     assert "OASE_TOOLS_HOME=/opt/oase-science" in df
     assert 'OASE_TOOLS_HOME="${OASE_SCIENCE_PREFIX}" ./install.sh;' in df
     assert 'source "${OASE_SCIENCE_PREFIX}/env.sh"' in df
+    assert (
+        "python -m pip install --no-deps --no-index --no-build-isolation"
+        " --force-reinstall /tmp/oase-tools-src;"
+    ) in df
+    assert df.index("rm -rf /tmp/oase-tools-src") < df.index("oase doctor")
     assert "ARG GO_VERSION=1.26.1" in df
     assert "--prefix" not in df
     assert "OASE_TOOLS_DIR" not in df
