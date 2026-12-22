@@ -15,9 +15,9 @@
 #
 # Pre-baked oase science stack container image for Scion Applications (project.applications / P8).
 # Bakes the heavy >1 GiB Python .venv + compiled binaries (fpocket, AutoDock Vina, hypex, elo,
-# KaTeX, OpenBabel) into /opt/oase-science so the Scion Application snapshot stays <20 MiB
-# (well inside Scion's 256 MiB read-only snapshot limit) and eliminates bootstrapper's
-# 10-20 minute per-project runtime build.
+# prox, rate4site, muscle, KaTeX, OpenBabel) into /opt/oase-science so the Scion Application
+# snapshot stays <20 MiB (well inside Scion's 256 MiB read-only snapshot limit) and eliminates
+# bootstrapper's 10-20 minute per-project runtime build.
 #
 # Build from GoogleCloudPlatform/LifeSciences repo root:
 #   docker build -f applications/open-agentic-science-engine/Dockerfile.oase-science \
@@ -27,11 +27,17 @@
 ARG BASE_IMAGE=debian:bookworm-slim
 FROM ${BASE_IMAGE}
 
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
 USER root
+
+ARG GO_VERSION=1.26.1
+ARG GO_SHA256=""
 
 ENV DEBIAN_FRONTEND=noninteractive \
     OASE_SCIENCE_PREFIX=/opt/oase-science \
-    PATH="/opt/oase-science/bin:/opt/oase-science/.venv/bin:${PATH}"
+    OASE_TOOLS_HOME=/opt/oase-science \
+    PATH="/opt/oase-science/bin:/opt/oase-science/.venv/bin:/usr/local/go/bin:${PATH}"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 python3-venv python3-dev \
@@ -40,14 +46,43 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     nodejs npm \
  && rm -rf /var/lib/apt/lists/*
 
-# Copy only the tools/ install sources to maximize Docker layer cache hits.
+# Ensure Go >= 1.26.1 is on PATH for building vendored Hypex Go tools (hypex, elo)
+# on both debian:bookworm-slim default BASE_IMAGE and scion-antigravity core-base.
+RUN set -eux; \
+    go_ok=false; \
+    if command -v go >/dev/null 2>&1; then \
+        actual_go="$(GOTOOLCHAIN=local go env GOVERSION 2>/dev/null || true)"; \
+        actual_ver="${actual_go#go}"; \
+        if [ -n "${actual_ver}" ] && [ "${GO_VERSION}" = "$(printf '%s\n' "${GO_VERSION}" "${actual_ver}" | sort -V | head -n 1)" ]; then \
+            go_ok=true; \
+        fi; \
+    fi; \
+    if [ "${go_ok}" = false ]; then \
+        arch="$(uname -m)"; \
+        case "${arch}" in \
+            x86_64) goarch="amd64" ;; \
+            aarch64|arm64) goarch="arm64" ;; \
+            *) echo "Unsupported architecture: ${arch}" >&2; exit 1 ;; \
+        esac; \
+        tgz="/tmp/go${GO_VERSION}.linux-${goarch}.tar.gz"; \
+        url="https://go.dev/dl/go${GO_VERSION}.linux-${goarch}.tar.gz"; \
+        curl -fsSL -o "${tgz}" "${url}"; \
+        expected_sha="${GO_SHA256:-$(curl -fsSL "${url}.sha256" | awk '{print $1}')}"; \
+        echo "${expected_sha}  ${tgz}" | sha256sum -c -; \
+        rm -rf /usr/local/go; \
+        tar -C /usr/local -xzf "${tgz}"; \
+        rm -f "${tgz}"; \
+    fi; \
+    GOTOOLCHAIN=local go version
+
+# Copy only the tools/ install sources from the LifeSciences repo root to maximize layer cache hits.
 COPY applications/open-agentic-science-engine/tools /tmp/oase-tools-src
 
 RUN set -eux; \
     cd /tmp/oase-tools-src; \
-    ./bootstrap-preflight.sh --no-remediate || true; \
-    OASE_TOOLS_DIR="${OASE_SCIENCE_PREFIX}" ./install.sh --prefix "${OASE_SCIENCE_PREFIX}"; \
-    . "${OASE_SCIENCE_PREFIX}/env.sh"; \
+    if [ -x ./bootstrap-preflight.sh ]; then ./bootstrap-preflight.sh --no-remediate || true; fi; \
+    OASE_TOOLS_HOME="${OASE_SCIENCE_PREFIX}" ./install.sh; \
+    source "${OASE_SCIENCE_PREFIX}/env.sh"; \
     oase doctor; \
     rm -rf /tmp/oase-tools-src; \
     chmod -R a+rX "${OASE_SCIENCE_PREFIX}"

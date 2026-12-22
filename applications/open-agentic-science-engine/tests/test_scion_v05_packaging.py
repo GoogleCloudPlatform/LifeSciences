@@ -78,7 +78,14 @@ def test_bin_oase_wrapper_executable_and_valid_bash() -> None:
 
 def test_dockerfile_oase_science_non_root_and_prefix() -> None:
     df = (OASE_ROOT / "Dockerfile.oase-science").read_text(encoding="utf-8")
+    assert 'SHELL ["/bin/bash", "-o", "pipefail", "-c"]' in df
     assert "OASE_SCIENCE_PREFIX=/opt/oase-science" in df
+    assert "OASE_TOOLS_HOME=/opt/oase-science" in df
+    assert 'OASE_TOOLS_HOME="${OASE_SCIENCE_PREFIX}" ./install.sh;' in df
+    assert 'source "${OASE_SCIENCE_PREFIX}/env.sh"' in df
+    assert "ARG GO_VERSION=1.26.1" in df
+    assert "--prefix" not in df
+    assert "OASE_TOOLS_DIR" not in df
     assert "USER 1000:1000" in df
 
 
@@ -104,6 +111,12 @@ def test_scientific_avatar_pack_and_template_map() -> None:
         )
     )
     assert tmap["avatar_pack"] == "oase-scientists"
+    disk_templates = sorted(
+        d.name
+        for d in (OASE_ROOT / "templates").iterdir()
+        if d.is_dir() and (d / "scion-agent.yaml").is_file()
+    )
+    assert sorted(tmap["template_avatars"].keys()) == disk_templates
     for tmpl, binding in tmap["template_avatars"].items():
         assert binding["body"] in body_ids, f"Unknown body for {tmpl}"
         assert binding["palette"] in palette_ids, f"Unknown palette for {tmpl}"

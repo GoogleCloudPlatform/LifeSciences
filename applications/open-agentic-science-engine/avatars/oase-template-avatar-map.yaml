@@ -12,34 +12,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Proposed avatar bindings for oase Scion templates (scion-agent.yaml)
-# Import `oase-scientists.avatar-pack.json` into Scion Hub Admin -> Avatars first,
-# or reference `pack: oase-scientists` once bundled as an org/project pack.
-# Each entry maps an oase template slug to its body silhouette and domain palette.
+# Proposed avatar bindings for all 23 real oase Scion templates (scion-agent.yaml)
+# Import `oase-scientists.avatar-pack.json` via `/avatar-packs/stage` + `/avatar-packs/install`
+# (or Scion Hub Web Admin -> Avatars -> Import Pack) and set `server.hub.branding.agent_avatars: oase-scientists`.
+# Each entry maps a real oase template slug (scion-project.yaml) to a body and palette in oase-scientists.avatar-pack.json.
 avatar_pack: oase-scientists
 template_avatars:
+  admet-dmpk-scientist:           { body: dmpk-scientist, palette: emerald-bio }
+  bootstrapper:                   { body: ops-controller, palette: emerald-bio }
+  computational-biologist:        { body: comp-biologist, palette: emerald-bio }
+  computational-chemist:          { body: comp-chemist, palette: amber-chem }
+  experimental-biologist:         { body: wetlab-automation, palette: emerald-bio }
+  finding-validator:              { body: finding-validator, palette: crimson-tox }
+  head-of-discovery:              { body: program-lead, palette: plum-struct }
+  hillclimb-verifier:             { body: finding-validator, palette: amber-chem }
+  hypex-evolution:                { body: comp-chemist, palette: emerald-bio }
+  hypex-generation:               { body: comp-biologist, palette: cobalt-lab }
+  hypex-meta-review:              { body: hypex-supervisor, palette: plum-struct }
+  hypex-proximity:                { body: dmpk-scientist, palette: cobalt-lab }
+  hypex-reflection:               { body: struct-biologist, palette: cobalt-lab }
+  hypex-supervisor:               { body: hypex-supervisor, palette: emerald-bio }
+  hypex-tournament:               { body: hypex-supervisor, palette: cobalt-lab }
+  medicinal-chemist:              { body: med-chemist, palette: amber-chem }
+  preclinical-toxicologist:       { body: tox-pathologist, palette: crimson-tox }
+  project-curator:                { body: ops-controller, palette: amber-chem }
+  regulatory-scientist:           { body: finding-validator, palette: cobalt-lab }
   research-operations-controller: { body: ops-controller, palette: cobalt-lab }
   science-program-lead:           { body: program-lead, palette: cobalt-lab }
-  head-of-discovery:              { body: program-lead, palette: plum-struct }
-  finding-validator:              { body: finding-validator, palette: crimson-tox }
-  hypex-supervisor:               { body: hypex-supervisor, palette: emerald-bio }
-  computational-biologist:        { body: comp-biologist, palette: emerald-bio }
-  bioinformatics-scientist:       { body: comp-biologist, palette: cobalt-lab }
-  plant-genomics-scientist:       { body: comp-biologist, palette: emerald-bio }
+  scientific-reviewer:            { body: finding-validator, palette: plum-struct }
   structural-biologist:           { body: struct-biologist, palette: plum-struct }
-  medicinal-chemist:              { body: med-chemist, palette: amber-chem }
-  computational-chemist:          { body: comp-chemist, palette: amber-chem }
-  tpd-molecular-glue-chemist:     { body: med-chemist, palette: plum-struct }
-  peptide-macrocycle-chemist:     { body: med-chemist, palette: emerald-bio }
-  dmpk-translational-pharmacologist: { body: dmpk-scientist, palette: emerald-bio }
-  formulation-drug-delivery-scientist: { body: dmpk-scientist, palette: amber-chem }
-  toxicology-pathologist:         { body: tox-pathologist, palette: crimson-tox }
-  regulatory-preclinical-scientist: { body: finding-validator, palette: cobalt-lab }
-  ecl-assay-developer:            { body: wetlab-automation, palette: cobalt-lab }
-  biologics-antibody-engineer:    { body: biologics-eng, palette: plum-struct }
-  biologics-conjugation-specialist: { body: biologics-eng, palette: amber-chem }
-  cell-therapy-immunologist:      { body: biologics-eng, palette: emerald-bio }
-  gene-therapy-vector-architect:  { body: comp-biologist, palette: plum-struct }
-  oligonucleotide-rna-scientist:  { body: comp-biologist, palette: amber-chem }
-  radiopharmaceutical-scientist:  { body: tox-pathologist, palette: amber-chem }
-  biostatistician-data-analyst:   { body: hypex-supervisor, palette: cobalt-lab }
