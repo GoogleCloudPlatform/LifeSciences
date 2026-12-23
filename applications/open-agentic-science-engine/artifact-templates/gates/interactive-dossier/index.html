@@ -1,0 +1,426 @@
+<!DOCTYPE html>
+<!--
+ Copyright 2026 Google LLC
+
+ Licensed under the Apache License, Version 2.0 (the "License");
+ you may not use this file except in compliance with the License.
+ You may obtain a copy of the License at
+
+     http://www.apache.org/licenses/LICENSE-2.0
+
+ Unless required by applicable law or agreed to in writing, software
+ distributed under the License is distributed on an "AS IS" BASIS,
+ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ See the License for the specific language governing permissions and
+ limitations under the License.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>oase Stage-Gate &amp; Campaign Dossier (Interactive Artifact App)</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: var(--scion-surface, #ffffff);
+      --subtle: var(--scion-surface-subtle, #f8fafc);
+      --fg: var(--scion-text, #0f172a);
+      --muted: var(--scion-text-secondary, #475569);
+      --border: var(--scion-divider, #e2e8f0);
+      --accent: var(--scion-accent, #1d4ed8);
+      --ok: #15803d;
+      --warn: #b45309;
+      --danger: #b91c1c;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 1.5rem;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--fg);
+      line-height: 1.5;
+    }
+    .shell { max-width: 64rem; margin: 0 auto; display: grid; gap: 1.25rem; }
+    header.banner {
+      border: 1px solid var(--border);
+      border-radius: 0.75rem;
+      padding: 1.25rem 1.5rem;
+      background: var(--subtle);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 1rem;
+    }
+    h1 { margin: 0 0 0.25rem; font-size: 1.35rem; }
+    h2 { margin: 0 0 0.75rem; font-size: 1.05rem; }
+    .meta { color: var(--muted); font-size: 0.875rem; margin: 0; }
+    .pill-row { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+    .pill {
+      font-size: 0.78rem;
+      font-weight: 600;
+      padding: 0.2rem 0.6rem;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+    }
+    .pill.ok { color: var(--ok); border-color: var(--ok); }
+    .pill.warn { color: var(--warn); border-color: var(--warn); }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr)); gap: 1rem; }
+    section.card {
+      border: 1px solid var(--border);
+      border-radius: 0.75rem;
+      padding: 1.25rem;
+      background: var(--subtle);
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+    th, td { text-align: left; padding: 0.55rem 0.65rem; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.03em; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.85em; }
+    .field { display: flex; flex-direction: column; gap: 0.3rem; margin-bottom: 0.75rem; }
+    label { font-size: 0.82rem; font-weight: 600; color: var(--muted); }
+    select, input[type="text"], textarea {
+      font: inherit;
+      font-size: 0.9rem;
+      padding: 0.5rem 0.65rem;
+      border-radius: 0.4rem;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--fg);
+      width: 100%;
+    }
+    textarea { min-height: 4.25rem; resize: vertical; }
+    .checkbox-row { display: flex; align-items: center; gap: 0.5rem; margin: 0.5rem 0 0.85rem; font-size: 0.88rem; }
+    button {
+      font: inherit;
+      font-size: 0.88rem;
+      font-weight: 600;
+      padding: 0.5rem 0.9rem;
+      border-radius: 0.45rem;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--fg);
+      cursor: pointer;
+    }
+    button.primary { background: var(--accent); color: #ffffff; border-color: transparent; }
+    button.danger { background: var(--danger); color: #ffffff; border-color: transparent; }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .status {
+      margin-top: 0.75rem;
+      padding: 0.55rem 0.75rem;
+      border-radius: 0.4rem;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      font-size: 0.85rem;
+      color: var(--muted);
+      min-height: 2.25rem;
+    }
+    .status.ok { color: var(--ok); border-color: var(--ok); }
+    .status.err { color: var(--danger); border-color: var(--danger); }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header class="banner" data-review-id="dossier-header">
+      <div>
+        <h1>oase Stage-Gate &amp; Campaign Dossier</h1>
+        <p class="meta">
+          Template interactive artifact app (<code>scion.app.v1</code> + <code>scion.review.v1</code>).
+          Inject campaign metrics via <code>oase site build</code>; human actions route privately over Scion Conduit without <code>exec</code>.
+        </p>
+      </div>
+      <div class="pill-row">
+        <span class="pill ok" id="host-bridge-pill">Bridge: Waiting for Scion</span>
+        <span class="pill warn">Single-Writer Provenance</span>
+        <span class="pill">Zero External CDN</span>
+      </div>
+    </header>
+
+    <section class="card" data-review-id="evidence-summary">
+      <h2>Verified Work Order &amp; Provenance Summary</h2>
+      <p class="meta">
+        Select any section with Scion HTML Review Threads enabled (<code>hub.artifacts_html_reviews</code>) to drop anchored <code>@mention</code> scientific comments.
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th>Artifact / Work Order</th>
+            <th>Owning Role</th>
+            <th>Epistemic Tier</th>
+            <th>Evidence Digest</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr data-review-id="wo-summary-row-1">
+            <td><code>gates/stage_1_dossier.md</code></td>
+            <td><code>science-program-lead</code></td>
+            <td>Decision-Grade (Independent Validator PASS)</td>
+            <td><code id="evidence-sha-cell">e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855</code></td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <div class="grid-2">
+      <section class="card" data-review-id="stage-gate-action">
+        <h2>1. Stage-Gate Decision</h2>
+        <div class="field">
+          <label for="gate-stage">Stage Boundary</label>
+          <select id="gate-stage">
+            <option value="stage0">Stage 0 — Hypothesis Framing</option>
+            <option value="stage1" selected>Stage 1 — Target Validation</option>
+            <option value="stage2">Stage 2 — Hit Identification</option>
+            <option value="stage3">Stage 3 — Lead Optimization</option>
+            <option value="stage4">Stage 4 — Preclinical Candidate</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="gate-decision">Sponsor Decision</label>
+          <select id="gate-decision">
+            <option value="APPROVE_ADVANCE">Approve &amp; Advance</option>
+            <option value="APPROVE_WITH_MITIGATION">Approve with Mitigation WO</option>
+            <option value="REQUEST_REVISION">Request Revision</option>
+            <option value="PIVOT_MODALITY">Pivot Therapeutic Modality</option>
+            <option value="STOP_PROGRAM">Stop Program (Record Dead-End)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="gate-rationale">Scientific Rationale</label>
+          <textarea id="gate-rationale" placeholder="State the scientific basis for advancing, revising, or stopping..."></textarea>
+        </div>
+        <button id="btn-approve-gate" type="button" class="primary">Submit Stage-Gate Decision</button>
+        <div id="status-gate" class="status" role="status" aria-live="polite">Ready.</div>
+      </section>
+
+      <section class="card" data-review-id="work-order-action">
+        <h2>2. Request Follow-Up Work Order</h2>
+        <div class="field">
+          <label for="wo-role">Specialist Role</label>
+          <select id="wo-role">
+            <option value="computational-biologist">Computational Biologist</option>
+            <option value="structural-biologist">Structural Biologist</option>
+            <option value="medicinal-chemist">Medicinal Chemist</option>
+            <option value="computational-chemist">Computational Chemist</option>
+            <option value="admet-dmpk-scientist">ADMET / DMPK Scientist</option>
+            <option value="preclinical-toxicologist">Preclinical Toxicologist</option>
+            <option value="experimental-biologist">Experimental Biologist</option>
+            <option value="regulatory-scientist">Regulatory Scientist</option>
+            <option value="finding-validator">Finding Validator</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="wo-priority">Priority</label>
+          <select id="wo-priority">
+            <option value="P0_BLOCKER">P0 — Gate Blocker</option>
+            <option value="P1_HIGH" selected>P1 — High</option>
+            <option value="P2_STANDARD">P2 — Standard</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="wo-subject">Subject (Gene, Target, Compound Series, or Assay)</label>
+          <input id="wo-subject" type="text" placeholder="e.g. Target selectivity panel or ortho-substituted analog series">
+        </div>
+        <div class="field">
+          <label for="wo-question">Decision Question</label>
+          <textarea id="wo-question" placeholder="What concrete decision question must this work order resolve?"></textarea>
+        </div>
+        <button id="btn-request-wo" type="button" class="primary">Propose Work Order</button>
+        <div id="status-wo" class="status" role="status" aria-live="polite">Ready.</div>
+      </section>
+
+      <section class="card" data-review-id="liability-action">
+        <h2>3. Flag Liability or Dead-End Rule</h2>
+        <div class="field">
+          <label for="liab-category">Liability Category</label>
+          <select id="liab-category">
+            <option value="SAFETY_TOX">Safety / Toxicology</option>
+            <option value="SELECTIVITY">Off-Target Selectivity</option>
+            <option value="IP_FREEDOM_TO_OPERATE">IP / Freedom to Operate</option>
+            <option value="ASSAY_TRANSLATABILITY">Assay Translatability</option>
+            <option value="DATA_PROVENANCE">Data Provenance / Citation Gap</option>
+            <option value="DEAD_END_RULE">Active Dead-End Rule</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="liab-severity">Severity</label>
+          <select id="liab-severity">
+            <option value="CRITICAL">Critical (Blocks Gate)</option>
+            <option value="MAJOR" selected>Major</option>
+            <option value="WATCH">Watch</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="liab-ref">Workspace Evidence Path or Citation ID</label>
+          <input id="liab-ref" type="text" placeholder="e.g. findings/WO-004/summary.md or PMID:12345678">
+        </div>
+        <div class="field">
+          <label for="liab-desc">Liability Details</label>
+          <textarea id="liab-desc" placeholder="Describe the failure mode, constraint, or quantitative liability..."></textarea>
+        </div>
+        <button id="btn-flag-liab" type="button" class="danger">Log Liability</button>
+        <div id="status-liab" class="status" role="status" aria-live="polite">Ready.</div>
+      </section>
+
+      <section class="card" data-review-id="bench-export-action">
+        <h2>4. Prepare Bench / ELN Handoff</h2>
+        <div class="field">
+          <label for="export-target">Destination Format</label>
+          <select id="export-target">
+            <option value="PORTABLE_ARCHIVE" selected>Portable Signed Archive (.tar.gz + CHECKSUMS)</option>
+            <option value="BENCHLING_ELN">Benchling ELN Draft</option>
+            <option value="REVVITY_SIGNALS">Revvity Signals Draft</option>
+            <option value="ELABFTW">eLabFTW Experiment Record</option>
+            <option value="EMERALD_CLOUD_LAB">Emerald Cloud Lab SLL Protocol Pack</option>
+          </select>
+        </div>
+        <label class="checkbox-row">
+          <input id="export-raw" type="checkbox" checked>
+          <span>Include Layer-0 <code>raw/</code> files (skip if &gt;5 GiB; reference GCS/S3 pointers instead)</span>
+        </label>
+        <div class="field">
+          <label for="export-notes">Handoff Notes</label>
+          <textarea id="export-notes" placeholder="Optional instructions for bench scientists or ELN reviewers..."></textarea>
+        </div>
+        <button id="btn-bench-export" type="button" class="primary">Prepare Handoff Package</button>
+        <div id="status-export" class="status" role="status" aria-live="polite">Ready.</div>
+      </section>
+    </div>
+  </main>
+
+  <script src="./scion-app-helper.js"></script>
+  <script>
+    (function () {
+      "use strict";
+
+      function $(id) { return document.getElementById(id); }
+
+      function setStatus(id, text, tone) {
+        var el = $(id);
+        if (!el) return;
+        el.textContent = text;
+        el.className = "status" + (tone ? " " + tone : "");
+      }
+
+      function markBridgeReady() {
+        var pill = $("host-bridge-pill");
+        if (pill) {
+          pill.textContent = "Bridge: Connected to Scion Conduit";
+          pill.className = "pill ok";
+        }
+      }
+
+      if (window.scionApp && typeof window.scionApp.onReady === "function") {
+        window.scionApp.onReady(markBridgeReady);
+      }
+
+      function runProposal(actionName, payload, statusId, buttonId) {
+        if (!window.scionApp || !window.scionApp.isReady()) {
+          setStatus(statusId, "Private actions activate when opened inside Scion Web (hub.artifacts_apps).", "err");
+          return;
+        }
+        if (typeof window.scionApp.isReviewArmed === "function" && window.scionApp.isReviewArmed()) {
+          return;
+        }
+        var btn = $(buttonId);
+        if (btn) btn.disabled = true;
+        setStatus(statusId, "Awaiting confirmation in Scion…", "");
+        window.scionApp.propose(actionName, payload).then(
+          function (outcome) {
+            if (btn) btn.disabled = false;
+            if (outcome && (outcome.status === "completed" || outcome.status === "accepted")) {
+              var detail = (outcome.output && outcome.output.summary) ? (" — " + outcome.output.summary) : "";
+              setStatus(statusId, "Submitted (" + outcome.status + ")" + detail, "ok");
+            } else if (outcome && outcome.status === "declined") {
+              setStatus(statusId, "Action canceled in confirmation dialog.", "");
+            } else {
+              setStatus(statusId, "Action did not complete (" + ((outcome && outcome.status) || "error") + ").", "err");
+            }
+          },
+          function (err) {
+            if (btn) btn.disabled = false;
+            setStatus(statusId, "Bridge error: " + String(err), "err");
+          }
+        );
+      }
+
+      $("btn-approve-gate").addEventListener("click", function () {
+        var rationale = $("gate-rationale").value.trim();
+        if (!rationale) {
+          setStatus("status-gate", "Enter scientific rationale before submitting.", "err");
+          return;
+        }
+        var sha = ($("evidence-sha-cell").textContent || "").trim().slice(0, 64);
+        runProposal(
+          "approveStageGate",
+          {
+            stage: $("gate-stage").value,
+            decision: $("gate-decision").value,
+            rationale: rationale.slice(0, 1500),
+            confirmedEvidenceSha: sha
+          },
+          "status-gate",
+          "btn-approve-gate"
+        );
+      });
+
+      $("btn-request-wo").addEventListener("click", function () {
+        var subject = $("wo-subject").value.trim();
+        var question = $("wo-question").value.trim();
+        if (!subject || !question) {
+          setStatus("status-wo", "Both subject and decision question are required.", "err");
+          return;
+        }
+        runProposal(
+          "requestWorkOrder",
+          {
+            requestedRole: $("wo-role").value,
+            subject: subject.slice(0, 200),
+            decisionQuestion: question.slice(0, 1200),
+            priority: $("wo-priority").value
+          },
+          "status-wo",
+          "btn-request-wo"
+        );
+      });
+
+      $("btn-flag-liab").addEventListener("click", function () {
+        var ref = $("liab-ref").value.trim();
+        var desc = $("liab-desc").value.trim();
+        if (!ref || !desc) {
+          setStatus("status-liab", "Both evidence reference and liability details are required.", "err");
+          return;
+        }
+        runProposal(
+          "flagLiability",
+          {
+            category: $("liab-category").value,
+            severity: $("liab-severity").value,
+            evidenceRef: ref.slice(0, 256),
+            description: desc.slice(0, 1200)
+          },
+          "status-liab",
+          "btn-flag-liab"
+        );
+      });
+
+      $("btn-bench-export").addEventListener("click", function () {
+        runProposal(
+          "requestBenchExport",
+          {
+            targetSystem: $("export-target").value,
+            includeRawData: Boolean($("export-raw").checked),
+            notes: ($("export-notes").value || "").trim().slice(0, 800)
+          },
+          "status-export",
+          "btn-bench-export"
+        );
+      });
+    })();
+  </script>
+</body>
+</html>

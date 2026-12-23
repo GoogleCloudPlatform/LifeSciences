@@ -1,0 +1,149 @@
+{
+  "schemaVersion": 1,
+  "entry": "index.html",
+  "actions": [
+    {
+      "name": "approveStageGate",
+      "label": "Record stage gate decision",
+      "mode": "typed",
+      "input": {
+        "stage": {
+          "enum": ["stage0", "stage1", "stage2", "stage3", "stage4"]
+        },
+        "decision": {
+          "enum": ["APPROVE_ADVANCE", "APPROVE_WITH_MITIGATION", "REQUEST_REVISION", "PIVOT_MODALITY", "STOP_PROGRAM"]
+        },
+        "rationale": {
+          "type": "string",
+          "maxLength": 1500
+        },
+        "confirmedEvidenceSha": {
+          "type": "string",
+          "maxLength": 64
+        }
+      },
+      "output": {
+        "decisionId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "status": {
+          "enum": ["RECORDED", "NEEDS_COSIGN", "REJECTED"]
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 2000
+        }
+      }
+    },
+    {
+      "name": "requestWorkOrder",
+      "label": "Request follow-up work order",
+      "mode": "typed",
+      "input": {
+        "requestedRole": {
+          "enum": [
+            "computational-biologist",
+            "structural-biologist",
+            "medicinal-chemist",
+            "computational-chemist",
+            "admet-dmpk-scientist",
+            "preclinical-toxicologist",
+            "experimental-biologist",
+            "regulatory-scientist",
+            "finding-validator"
+          ]
+        },
+        "subject": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "decisionQuestion": {
+          "type": "string",
+          "maxLength": 1200
+        },
+        "priority": {
+          "enum": ["P0_BLOCKER", "P1_HIGH", "P2_STANDARD"]
+        }
+      },
+      "output": {
+        "workOrderRef": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "status": {
+          "enum": ["QUEUED_FOR_LEAD", "DISPATCHED", "REJECTED"]
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 1500
+        }
+      }
+    },
+    {
+      "name": "flagLiability",
+      "label": "Flag scientific or safety liability",
+      "mode": "typed",
+      "input": {
+        "category": {
+          "enum": ["SAFETY_TOX", "SELECTIVITY", "IP_FREEDOM_TO_OPERATE", "ASSAY_TRANSLATABILITY", "DATA_PROVENANCE", "DEAD_END_RULE"]
+        },
+        "severity": {
+          "enum": ["CRITICAL", "MAJOR", "WATCH"]
+        },
+        "evidenceRef": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 1200
+        }
+      },
+      "output": {
+        "liabilityId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "status": {
+          "enum": ["LOGGED", "ESCALATED"]
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 1500
+        }
+      }
+    },
+    {
+      "name": "requestBenchExport",
+      "label": "Prepare bench handoff package",
+      "mode": "typed",
+      "input": {
+        "targetSystem": {
+          "enum": ["PORTABLE_ARCHIVE", "BENCHLING_ELN", "REVVITY_SIGNALS", "ELABFTW", "EMERALD_CLOUD_LAB"]
+        },
+        "includeRawData": {
+          "type": "boolean"
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 800
+        }
+      },
+      "output": {
+        "packagePath": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "checksumSha256": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 1500
+        }
+      }
+    }
+  ]
+}

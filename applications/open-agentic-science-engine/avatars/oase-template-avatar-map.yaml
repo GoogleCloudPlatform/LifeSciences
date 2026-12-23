@@ -1,0 +1,43 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Proposed avatar bindings for all 23 real oase Scion templates (scion-agent.yaml)
+# Import `oase-scientists.avatar-pack.json` via `/avatar-packs/stage` + `/avatar-packs/install`
+# (or Scion Hub Web Admin -> Avatars -> Import Pack) and set `server.hub.branding.agent_avatars: oase-scientists`.
+# Each entry maps a real oase template slug (scion-project.yaml) to a body and palette in oase-scientists.avatar-pack.json.
+avatar_pack: oase-scientists
+template_avatars:
+  admet-dmpk-scientist:           { body: dmpk-scientist, palette: emerald-bio }
+  bootstrapper:                   { body: ops-controller, palette: emerald-bio }
+  computational-biologist:        { body: comp-biologist, palette: emerald-bio }
+  computational-chemist:          { body: comp-chemist, palette: amber-chem }
+  experimental-biologist:         { body: wetlab-automation, palette: emerald-bio }
+  finding-validator:              { body: finding-validator, palette: crimson-tox }
+  head-of-discovery:              { body: program-lead, palette: plum-struct }
+  hillclimb-verifier:             { body: finding-validator, palette: amber-chem }
+  hypex-evolution:                { body: comp-chemist, palette: emerald-bio }
+  hypex-generation:               { body: comp-biologist, palette: cobalt-lab }
+  hypex-meta-review:              { body: hypex-supervisor, palette: plum-struct }
+  hypex-proximity:                { body: dmpk-scientist, palette: cobalt-lab }
+  hypex-reflection:               { body: struct-biologist, palette: cobalt-lab }
+  hypex-supervisor:               { body: hypex-supervisor, palette: emerald-bio }
+  hypex-tournament:               { body: hypex-supervisor, palette: cobalt-lab }
+  medicinal-chemist:              { body: med-chemist, palette: amber-chem }
+  preclinical-toxicologist:       { body: tox-pathologist, palette: crimson-tox }
+  project-curator:                { body: ops-controller, palette: amber-chem }
+  regulatory-scientist:           { body: finding-validator, palette: cobalt-lab }
+  research-operations-controller: { body: ops-controller, palette: cobalt-lab }
+  science-program-lead:           { body: program-lead, palette: cobalt-lab }
+  scientific-reviewer:            { body: finding-validator, palette: plum-struct }
+  structural-biologist:           { body: struct-biologist, palette: plum-struct }

@@ -1,0 +1,800 @@
+{
+  "format_version": 1,
+  "pack_id": "oase-scientists",
+  "content_version": "1.0.0",
+  "kind": "family",
+  "display_name": "oase Scientific Specialists",
+  "description": "Original declarative vector avatars for Open Agentic Science Engine (oase) research roles: leadership, genomics, chemistry, structural biology, translational DMPK, wet-lab automation, toxicology, and audit.",
+  "author": "Google Cloud Life Sciences (oase)",
+  "license": "Apache-2.0",
+  "credits": "Original declarative vector silhouettes and palettes designed for oase on Scion.",
+  "palettes": [
+    {
+      "id": "cobalt-lab",
+      "label": "Cobalt Lab",
+      "light": "#d6ecff",
+      "enamel": "#4b8fda",
+      "shadow": "#245799",
+      "rim": "#163360",
+      "eyes": "#a8f0ff"
+    },
+    {
+      "id": "emerald-bio",
+      "label": "Emerald Bio",
+      "light": "#cefbe3",
+      "enamel": "#3ca97d",
+      "shadow": "#1d6e54",
+      "rim": "#124236",
+      "eyes": "#b8ffce"
+    },
+    {
+      "id": "amber-chem",
+      "label": "Amber Chem",
+      "light": "#ffebc2",
+      "enamel": "#dc8c36",
+      "shadow": "#9c5519",
+      "rim": "#5e2f0e",
+      "eyes": "#ffe79e"
+    },
+    {
+      "id": "plum-struct",
+      "label": "Plum Struct",
+      "light": "#edd8ff",
+      "enamel": "#936cd4",
+      "shadow": "#5c3c96",
+      "rim": "#36205e",
+      "eyes": "#efc4ff"
+    },
+    {
+      "id": "crimson-tox",
+      "label": "Crimson Safety",
+      "light": "#ffd8de",
+      "enamel": "#d45d72",
+      "shadow": "#943248",
+      "rim": "#591b2b",
+      "eyes": "#ffd0d8"
+    }
+  ],
+  "bodies": [
+    {
+      "id": "ops-controller",
+      "name": "Ops Controller",
+      "default_palette": "cobalt-lab",
+      "description": "Research operations orchestrator · dual telemetry dish and status dome",
+      "expression": "square",
+      "pale": false,
+      "face": {
+        "x": 26,
+        "y": 35,
+        "width": 48,
+        "height": 32,
+        "rx": 10
+      },
+      "shell": [
+        {
+          "kind": "rect",
+          "x": 18,
+          "y": 26,
+          "width": 64,
+          "height": 54,
+          "rx": 16,
+          "fill": "@case",
+          "stroke": "shadow",
+          "stroke_width": 1.2
+        },
+        {
+          "kind": "rect",
+          "detail": true,
+          "x": 24,
+          "y": 71,
+          "width": 52,
+          "height": 5,
+          "rx": 2.5,
+          "fill": "@trim"
+        }
+      ],
+      "back_accessories": [
+        {
+          "kind": "line-path",
+          "part": "dish",
+          "d": "M50 26V16",
+          "stroke": "shadow",
+          "stroke_width": 3.5
+        },
+        {
+          "kind": "path",
+          "part": "dish",
+          "d": "M38 15Q50 22 62 15Q56 9 44 9Z",
+          "fill": "@trim",
+          "stroke": "rim",
+          "stroke_width": 1
+        },
+        {
+          "kind": "circle",
+          "part": "dish",
+          "cx": 50,
+          "cy": 13,
+          "r": 2.6,
+          "fill": "@lamp"
+        },
+        {
+          "kind": "mirror",
+          "primitives": [
+            {
+              "kind": "rect",
+              "x": 12,
+              "y": 42,
+              "width": 6,
+              "height": 20,
+              "rx": 3,
+              "fill": "@trim"
+            }
+          ]
+        }
+      ],
+      "gesture": {
+        "part": "dish",
+        "preset": "dish-ping",
+        "origin": "50px 26px",
+        "summary": "Telemetry dish scans left and right while orchestrating work orders."
+      }
+    },
+    {
+      "id": "program-lead",
+      "name": "Science Lead",
+      "default_palette": "cobalt-lab",
+      "description": "Science program director · crested command hood and beacon crown",
+      "expression": "smile",
+      "pale": false,
+      "face": {
+        "x": 27,
+        "y": 35,
+        "width": 46,
+        "height": 33,
+        "rx": 13
+      },
+      "shell": [
+        {
+          "kind": "path",
+          "d": "M22 36Q22 22 50 22Q78 22 78 36V66Q78 82 50 82Q22 82 22 66Z",
+          "fill": "@case",
+          "stroke": "shadow",
+          "stroke_width": 1.2
+        },
+        {
+          "kind": "path",
+          "detail": true,
+          "d": "M28 73Q50 81 72 73",
+          "fill": "none",
+          "stroke": "rim",
+          "stroke_width": 2.2
+        }
+      ],
+      "back_accessories": [
+        {
+          "kind": "path",
+          "part": "crest",
+          "d": "M36 24L43 13H57L64 24Z",
+          "fill": "@trim",
+          "stroke": "rim",
+          "stroke_width": 1
+        },
+        {
+          "kind": "circle",
+          "part": "crest",
+          "cx": 50,
+          "cy": 17,
+          "r": 3.4,
+          "fill": "@lamp"
+        },
+        {
+          "kind": "mirror",
+          "primitives": [
+            {
+              "kind": "path",
+              "d": "M22 44L14 48V60L22 62Z",
+              "fill": "@trim"
+            }
+          ]
+        }
+      ],
+      "gesture": {
+        "part": "crest",
+        "preset": "crest-pulse",
+        "origin": "50px 22px",
+        "summary": "Command crest lifts softly while synthesizing program strategy."
+      }
+    },
+    {
+      "id": "comp-biologist",
+      "name": "Genomics",
+      "default_palette": "emerald-bio",
+      "description": "Computational biologist · twin helix feelers and rounded capsule",
+      "expression": "round",
+      "pale": false,
+      "face": {
+        "x": 26,
+        "y": 34,
+        "width": 48,
+        "height": 34,
+        "rx": 14
+      },
+      "shell": [
+        {
+          "kind": "rect",
+          "x": 19,
+          "y": 24,
+          "width": 62,
+          "height": 56,
+          "rx": 24,
+          "fill": "@case",
+          "stroke": "shadow",
+          "stroke_width": 1.2
+        },
+        {
+          "kind": "path",
+          "detail": true,
+          "flat_only": true,
+          "d": "M23 64Q50 76 77 64V68Q77 80 50 80Q23 80 23 68Z",
+          "fill": "@trim"
+        }
+      ],
+      "back_accessories": [
+        {
+          "kind": "mirror",
+          "mirror_part": "helix",
+          "primitives": [
+            {
+              "kind": "line-path",
+              "d": "M37 26Q31 18 36 11",
+              "stroke": "shadow",
+              "stroke_width": 3.2
+            },
+            {
+              "kind": "circle",
+              "cx": 36,
+              "cy": 11,
+              "r": 3.5,
+              "fill": "@lamp"
+            }
+          ]
+        }
+      ],
+      "gesture": {
+        "part": "helix",
+        "preset": "feeler-wiggle",
+        "origin": "37px 26px",
+        "summary": "Paired genomic feelers oscillate while scoring regulatory loci."
+      }
+    },
+    {
+      "id": "struct-biologist",
+      "name": "Structural",
+      "default_palette": "plum-struct",
+      "description": "Structural biologist · optical cryo-EM lens turret and faceted shell",
+      "expression": "lens",
+      "pale": false,
+      "face": {
+        "x": 28,
+        "y": 34,
+        "width": 44,
+        "height": 34,
+        "rx": 16
+      },
+      "shell": [
+        {
+          "kind": "path",
+          "d": "M30 22H70L82 40V64L70 80H30L18 64V40Z",
+          "fill": "@case",
+          "stroke": "shadow",
+          "stroke_width": 1.2
+        }
+      ],
+      "back_accessories": [
+        {
+          "kind": "rect",
+          "part": "turret",
+          "x": 42,
+          "y": 11,
+          "width": 16,
+          "height": 12,
+          "rx": 4,
+          "fill": "@trim",
+          "stroke": "rim",
+          "stroke_width": 1
+        },
+        {
+          "kind": "circle",
+          "part": "turret",
+          "cx": 50,
+          "cy": 16,
+          "r": 3.2,
+          "fill": "@light"
+        },
+        {
+          "kind": "mirror",
+          "primitives": [
+            {
+              "kind": "circle",
+              "cx": 15,
+              "cy": 52,
+              "r": 4.5,
+              "fill": "@trim"
+            }
+          ]
+        }
+      ],
+      "gesture": {
+        "part": "turret",
+        "preset": "periscope-bob",
+        "origin": "50px 22px",
+        "summary": "Optical turret pops upward while folding protein complexes."
+      }
+    },
+    {
+      "id": "med-chemist",
+      "name": "Med Chem",
+      "default_palette": "amber-chem",
+      "description": "Medicinal chemist · hexagonal ring ears and flask-dome head",
+      "expression": "smile",
+      "pale": false,
+      "face": {
+        "x": 27,
+        "y": 37,
+        "width": 46,
+        "height": 32,
+        "rx": 12
+      },
+      "shell": [
+        {
+          "kind": "path",
+          "d": "M38 22H62L78 46V68Q78 81 64 81H36Q22 81 22 68V46Z",
+          "fill": "@case",
+          "stroke": "shadow",
+          "stroke_width": 1.2
+        },
+        {
+          "kind": "rect",
+          "x": 38,
+          "y": 17,
+          "width": 24,
+          "height": 7,
+          "rx": 3,
+          "fill": "@trim"
+        }
+      ],
+      "back_accessories": [
+        {
+          "kind": "mirror",
+          "mirror_part": "rings",
+          "primitives": [
+            {
+              "kind": "path",
+              "d": "M22 46L14 42L10 50L14 58L22 54Z",
+              "fill": "@trim",
+              "stroke": "rim",
+              "stroke_width": 1
+            }
+          ]
+        }
+      ],
+      "gesture": {
+        "part": "rings",
+        "preset": "ear-tilt",
+        "origin": "22px 50px",
+        "summary": "Benzene ring pods rock symmetrically during SAR design."
+      }
+    },
+    {
+      "id": "comp-chemist",
+      "name": "Comp Chem",
+      "default_palette": "amber-chem",
+      "description": "Computational chemist · spinning orbital rotor and chamfered core",
+      "expression": "square",
+      "pale": false,
+      "face": {
+        "x": 25,
+        "y": 35,
+        "width": 50,
+        "height": 33,
+        "rx": 10
+      },
+      "shell": [
+        {
+          "kind": "rect",
+          "x": 18,
+          "y": 26,
+          "width": 64,
+          "height": 54,
+          "rx": 14,
+          "fill": "@case",
+          "stroke": "shadow",
+          "stroke_width": 1.2
+        }
+      ],
+      "back_accessories": [
+        {
+          "kind": "line-path",
+          "d": "M50 26V16",
+          "stroke": "shadow",
+          "stroke_width": 3.5
+        },
+        {
+          "kind": "rect",
+          "part": "rotor",
+          "x": 28,
+          "y": 12,
+          "width": 44,
+          "height": 5,
+          "rx": 2.5,
+          "fill": "@trim"
+        },
+        {
+          "kind": "circle",
+          "part": "rotor",
+          "cx": 50,
+          "cy": 14.5,
+          "r": 3.4,
+          "fill": "@lamp"
+        },
+        {
+          "kind": "mirror",
+          "primitives": [
+            {
+              "kind": "rect",
+              "x": 12,
+              "y": 46,
+              "width": 6,
+              "height": 14,
+              "rx": 3,
+              "fill": "metal"
+            }
+          ]
+        }
+      ],
+      "gesture": {
+        "part": "rotor",
+        "preset": "rotor-spin",
+        "origin": "50px 14.5px",
+        "summary": "Orbital rotor spins while running molecular dynamics and FEP."
+      }
+    },
+    {
+      "id": "dmpk-scientist",
+      "name": "DMPK",
+      "default_palette": "emerald-bio",
+      "description": "DMPK translational pharmacologist · twin clearance fins and tapered hull",
+      "expression": "round",
+      "pale": false,
+      "face": {
+        "x": 26,
+        "y": 34,
+        "width": 48,
+        "height": 33,
+        "rx": 13
+      },
+      "shell": [
+        {
+          "kind": "path",
+          "d": "M24 28Q50 18 76 28L80 62Q80 80 62 80H38Q20 80 20 62Z",
+          "fill": "@case",
+          "stroke": "shadow",
+          "stroke_width": 1.2
+        }
+      ],
+      "back_accessories": [
+        {
+          "kind": "mirror",
+          "mirror_part": "fins",
+          "primitives": [
+            {
+              "kind": "path",
+              "d": "M21 44L10 38L12 58L21 58Z",
+              "fill": "@trim",
+              "stroke": "rim",
+              "stroke_width": 1
+            }
+          ]
+        },
+        {
+          "kind": "circle",
+          "cx": 50,
+          "cy": 17,
+          "r": 3.2,
+          "fill": "@lamp"
+        }
+      ],
+      "gesture": {
+        "part": "fins",
+        "preset": "fins-fan",
+        "origin": "21px 50px",
+        "summary": "Compartment fins fan outward during PBPK clearance projections."
+      }
+    },
+    {
+      "id": "tox-pathologist",
+      "name": "Safety Tox",
+      "default_palette": "crimson-tox",
+      "description": "Toxicology and safety scientist · alert beacon cap and shield torso",
+      "expression": "square",
+      "pale": false,
+      "face": {
+        "x": 26,
+        "y": 34,
+        "width": 48,
+        "height": 32,
+        "rx": 9
+      },
+      "shell": [
+        {
+          "kind": "path",
+          "d": "M20 26H80V58Q80 76 50 84Q20 76 20 58Z",
+          "fill": "@case",
+          "stroke": "shadow",
+          "stroke_width": 1.2
+        }
+      ],
+      "back_accessories": [
+        {
+          "kind": "rect",
+          "x": 40,
+          "y": 19,
+          "width": 20,
+          "height": 7,
+          "rx": 3,
+          "fill": "@trim"
+        },
+        {
+          "kind": "circle",
+          "part": "beacon",
+          "cx": 50,
+          "cy": 14,
+          "r": 5.2,
+          "fill": "@lamp",
+          "stroke": "rim",
+          "stroke_width": 1
+        },
+        {
+          "kind": "circle",
+          "hero_only": true,
+          "part": "beacon",
+          "cx": 48.5,
+          "cy": 12.4,
+          "r": 1.6,
+          "fill": "highlight"
+        }
+      ],
+      "gesture": {
+        "part": "beacon",
+        "preset": "beacon-glow",
+        "origin": "50px 14px",
+        "summary": "Safety beacon pulses while auditing off-target and organ liabilities."
+      }
+    },
+    {
+      "id": "wetlab-automation",
+      "name": "Cloud Lab",
+      "default_palette": "cobalt-lab",
+      "description": "Wet-lab automation and assay engineer · twin robotic pipette claws",
+      "expression": "lens",
+      "pale": false,
+      "face": {
+        "x": 28,
+        "y": 35,
+        "width": 44,
+        "height": 32,
+        "rx": 12
+      },
+      "shell": [
+        {
+          "kind": "rect",
+          "x": 21,
+          "y": 24,
+          "width": 58,
+          "height": 56,
+          "rx": 15,
+          "fill": "@case",
+          "stroke": "shadow",
+          "stroke_width": 1.2
+        },
+        {
+          "kind": "rect",
+          "x": 34,
+          "y": 16,
+          "width": 32,
+          "height": 9,
+          "rx": 4,
+          "fill": "@trim"
+        }
+      ],
+      "back_accessories": [
+        {
+          "kind": "mirror",
+          "mirror_part": "claws",
+          "primitives": [
+            {
+              "kind": "path",
+              "d": "M21 48L11 43L10 52L15 56L21 55Z",
+              "fill": "metal",
+              "stroke": "rim",
+              "stroke_width": 1
+            }
+          ]
+        }
+      ],
+      "gesture": {
+        "part": "claws",
+        "preset": "claw-snip",
+        "origin": "21px 51px",
+        "summary": "Robotic pipette arms articulate while compiling wet-lab protocols."
+      }
+    },
+    {
+      "id": "biologics-eng",
+      "name": "Biologics",
+      "default_palette": "plum-struct",
+      "description": "Biologics and antibody engineer · Y-shaped Fab arms over oval body",
+      "expression": "smile",
+      "pale": false,
+      "face": {
+        "x": 27,
+        "y": 36,
+        "width": 46,
+        "height": 32,
+        "rx": 15
+      },
+      "shell": [
+        {
+          "kind": "rect",
+          "x": 20,
+          "y": 27,
+          "width": 60,
+          "height": 54,
+          "rx": 26,
+          "fill": "@case",
+          "stroke": "shadow",
+          "stroke_width": 1.2
+        }
+      ],
+      "back_accessories": [
+        {
+          "kind": "mirror",
+          "mirror_part": "fab",
+          "primitives": [
+            {
+              "kind": "line-path",
+              "d": "M36 29L24 14",
+              "stroke": "shadow",
+              "stroke_width": 5
+            },
+            {
+              "kind": "circle",
+              "cx": 23,
+              "cy": 13,
+              "r": 4.2,
+              "fill": "@trim"
+            }
+          ]
+        }
+      ],
+      "gesture": {
+        "part": "fab",
+        "preset": "ear-perk",
+        "origin": "36px 29px",
+        "summary": "Y-shaped Fab arms perk up while engineering binders and paratopes."
+      }
+    },
+    {
+      "id": "finding-validator",
+      "name": "Validator",
+      "default_palette": "crimson-tox",
+      "description": "Independent finding validator and veracity auditor · visor brim and check crest",
+      "expression": "square",
+      "pale": true,
+      "face": {
+        "x": 26,
+        "y": 36,
+        "width": 48,
+        "height": 31,
+        "rx": 8
+      },
+      "shell": [
+        {
+          "kind": "rect",
+          "x": 19,
+          "y": 26,
+          "width": 62,
+          "height": 54,
+          "rx": 12,
+          "fill": "@case",
+          "stroke": "shadow",
+          "stroke_width": 1.2
+        }
+      ],
+      "front_accessories": [
+        {
+          "kind": "path",
+          "part": "brim",
+          "d": "M18 32Q50 24 82 32V26Q50 18 18 26Z",
+          "fill": "@trim",
+          "stroke": "rim",
+          "stroke_width": 1
+        }
+      ],
+      "back_accessories": [
+        {
+          "kind": "circle",
+          "cx": 50,
+          "cy": 17,
+          "r": 4,
+          "fill": "@lamp"
+        }
+      ],
+      "gesture": {
+        "part": "brim",
+        "preset": "brim-nod",
+        "origin": "50px 26px",
+        "summary": "Auditor brim nods critically while verifying evidence locks."
+      }
+    },
+    {
+      "id": "hypex-supervisor",
+      "name": "HypEx Lead",
+      "default_palette": "emerald-bio",
+      "description": "Hypothesis tournament supervisor · swinging balance pendulum and curved hull",
+      "expression": "round",
+      "pale": false,
+      "face": {
+        "x": 26,
+        "y": 36,
+        "width": 48,
+        "height": 33,
+        "rx": 14
+      },
+      "shell": [
+        {
+          "kind": "rect",
+          "x": 19,
+          "y": 27,
+          "width": 62,
+          "height": 54,
+          "rx": 20,
+          "fill": "@case",
+          "stroke": "shadow",
+          "stroke_width": 1.2
+        }
+      ],
+      "back_accessories": [
+        {
+          "kind": "line-path",
+          "part": "pendulum",
+          "d": "M50 27V13",
+          "stroke": "shadow",
+          "stroke_width": 3.4
+        },
+        {
+          "kind": "path",
+          "part": "pendulum",
+          "d": "M37 15Q50 8 63 15L59 20H41Z",
+          "fill": "@trim",
+          "stroke": "rim",
+          "stroke_width": 1
+        },
+        {
+          "kind": "circle",
+          "part": "pendulum",
+          "cx": 50,
+          "cy": 14,
+          "r": 2.6,
+          "fill": "@lamp"
+        }
+      ],
+      "gesture": {
+        "part": "pendulum",
+        "preset": "handle-rock",
+        "origin": "50px 27px",
+        "summary": "Tournament balance arch rocks gently while ranking competing hypotheses."
+      }
+    }
+  ]
+}
