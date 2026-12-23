@@ -17,8 +17,11 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
+import re
+import shutil
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -46,17 +49,24 @@ def _make_symlink(link: Path, target: Path, *, is_dir: bool = False) -> None:
         raise
 
 
-def _make_fake_katex(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def _make_fake_katex(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     tools_home = tmp_path / "tools_home"
     katex_dist = tools_home / "npm" / "node_modules" / "katex" / "dist"
     (katex_dist / "contrib").mkdir(parents=True, exist_ok=True)
     (katex_dist / "fonts").mkdir(parents=True, exist_ok=True)
-    (katex_dist / "katex.min.css").write_text("/* katex */\n", encoding="utf-8")
-    (katex_dist / "katex.min.js").write_text("// katex\n", encoding="utf-8")
-    (katex_dist / "contrib" / "auto-render.min.js").write_text(
-        "// auto-render\n", encoding="utf-8"
-    )
+    fake_files = {
+        "katex.min.css": b"/* katex */\n",
+        "katex.min.js": b"// katex\n",
+        "contrib/auto-render.min.js": b"// auto-render\n",
+        "fonts/KaTeX_Main-Regular.woff2": b"wOF2fake-font-bytes",
+    }
+    fake_hashes: dict[str, str] = {}
+    for rel, content in fake_files.items():
+        (katex_dist / rel).write_bytes(content)
+        fake_hashes[rel] = hashlib.sha256(content).hexdigest()
+    monkeypatch.setattr(site_mod, "KATEX_ASSET_SHA256", fake_hashes)
     monkeypatch.setenv("OASE_TOOLS_HOME", str(tools_home))
+    return katex_dist
 
 
 def _make_site_project(base: Path) -> Path:
@@ -482,12 +492,138 @@ def test_site_build_is_atomic_and_bundle_reraises_non_symlink_oserror(
     # and build_cmd must preserve the previous _site untouched.
     real_open = os.open
 
-    def deny_data_json(path: os.PathLike[str] | str, flags: int, *args: object) -> int:
+    def deny_data_json(
+        path: os.PathLike[str] | str, flags: int, *args: object, **kwargs: object
+    ) -> int:
         if Path(path).name == "data.json":
             raise PermissionError(errno.EACCES, "Permission denied", str(path))
-        return real_open(path, flags, *args)
+        return real_open(path, flags, *args, **kwargs)
 
     monkeypatch.setattr(site_mod.os, "open", deny_data_json)
     res2 = runner.invoke(cli, ["--project", str(project), "site", "build"])
     assert res2.exit_code != 0
     assert marker.is_file() and marker.read_text(encoding="utf-8") == "keep"
+
+
+def test_katex_pinned_manifest_is_complete_and_valid_sha256() -> None:
+    install_sh = (Path(__file__).resolve().parents[1] / "install.sh").read_text(
+        encoding="utf-8"
+    )
+    assert f'KATEX_VERSION="{site_mod.KATEX_VERSION}"' in install_sh
+    manifest = site_mod.KATEX_ASSET_SHA256
+    for required in (
+        "katex.min.css",
+        "katex.min.js",
+        "contrib/auto-render.min.js",
+    ):
+        assert required in manifest
+    font_entries = [k for k in manifest if k.startswith("fonts/")]
+    assert len(font_entries) > 0
+    sha_re = re.compile(r"^[0-9a-f]{64}$")
+    for rel, digest in manifest.items():
+        assert not rel.startswith("/") and ".." not in rel.split("/")
+        assert sha_re.match(digest), f"invalid sha256 for {rel}: {digest}"
+
+
+@pytest.mark.parametrize("use_dir_fd", [True, False])
+def test_site_build_rejects_tampered_missing_and_symlinked_katex_assets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_dir_fd: bool,
+) -> None:
+    if use_dir_fd and not site_mod._KATEX_DIR_FD_SUPPORTED:
+        pytest.skip("POSIX dir_fd not supported on this host")
+    monkeypatch.setattr(site_mod, "_KATEX_DIR_FD_SUPPORTED", use_dir_fd)
+    katex_dist = _make_fake_katex(tmp_path, monkeypatch)
+    # Unlisted rogue files inside the shared tools volume must NOT be copied.
+    (katex_dist / "fonts" / "rogue.js").write_text("alert(1)", encoding="utf-8")
+    (katex_dist / "contrib" / "extra.js").write_text("alert(1)", encoding="utf-8")
+
+    project = _make_site_project(tmp_path)
+    runner = CliRunner()
+    ok_res = runner.invoke(
+        cli, ["--project", str(project), "site", "build"], catch_exceptions=False
+    )
+    assert ok_res.exit_code == 0, ok_res.output
+    assert (project / "_site" / "katex" / "katex.min.js").is_file()
+    assert (
+        project / "_site" / "katex" / "fonts" / "KaTeX_Main-Regular.woff2"
+    ).is_file()
+    assert not (project / "_site" / "katex" / "fonts" / "rogue.js").exists()
+    assert not (project / "_site" / "katex" / "contrib" / "extra.js").exists()
+
+    # 1. Tampered KaTeX asset must fail closed and leave no partial build.
+    js_path = katex_dist / "katex.min.js"
+    orig_bytes = js_path.read_bytes()
+    js_path.write_bytes(orig_bytes + b"// tampered\n")
+    tampered_res = runner.invoke(
+        cli,
+        ["--project", str(project), "site", "build", "--output-dir", "_site_tampered"],
+    )
+    assert tampered_res.exit_code != 0
+    assert not (project / "_site_tampered").exists()
+    js_path.write_bytes(orig_bytes)
+
+    # 2. Missing allowlisted asset must fail closed.
+    font_path = katex_dist / "fonts" / "KaTeX_Main-Regular.woff2"
+    orig_font = font_path.read_bytes()
+    font_path.unlink()
+    missing_res = runner.invoke(
+        cli,
+        ["--project", str(project), "site", "build", "--output-dir", "_site_missing"],
+    )
+    assert missing_res.exit_code != 0
+    assert not (project / "_site_missing").exists()
+    font_path.write_bytes(orig_font)
+
+    # 3. Symlinked asset file (even with matching content) must be rejected.
+    outside_js = tmp_path / "outside_katex.min.js"
+    outside_js.write_bytes(orig_bytes)
+    js_path.unlink()
+    _make_symlink(js_path, outside_js)
+    sym_file_res = runner.invoke(
+        cli,
+        ["--project", str(project), "site", "build", "--output-dir", "_site_symfile"],
+    )
+    assert sym_file_res.exit_code != 0
+    assert not (project / "_site_symfile").exists()
+    js_path.unlink()
+    js_path.write_bytes(orig_bytes)
+
+    # 4. Symlinked fonts subdirectory must be rejected.
+    outside_fonts = tmp_path / "outside_fonts"
+    outside_fonts.mkdir()
+    (outside_fonts / "KaTeX_Main-Regular.woff2").write_bytes(orig_font)
+    shutil.rmtree(katex_dist / "fonts")
+    _make_symlink(katex_dist / "fonts", outside_fonts, is_dir=True)
+    sym_dir_res = runner.invoke(
+        cli,
+        ["--project", str(project), "site", "build", "--output-dir", "_site_symdir"],
+    )
+    assert sym_dir_res.exit_code != 0
+    assert not (project / "_site_symdir").exists()
+    (katex_dist / "fonts").unlink()
+    (katex_dist / "fonts").mkdir()
+    (katex_dist / "fonts" / "KaTeX_Main-Regular.woff2").write_bytes(orig_font)
+
+    # 5. Oversized asset must be rejected by the byte cap before hashing.
+    monkeypatch.setattr(site_mod, "_MAX_KATEX_ASSET_BYTES", 8)
+    big_res = runner.invoke(
+        cli,
+        ["--project", str(project), "site", "build", "--output-dir", "_site_big"],
+    )
+    assert big_res.exit_code != 0
+    assert not (project / "_site_big").exists()
+    monkeypatch.setattr(site_mod, "_MAX_KATEX_ASSET_BYTES", 1024 * 1024)
+
+    # 6. Symlinked ancestor under OASE_TOOLS_HOME (npm/node_modules/katex) must be rejected.
+    tools_home = Path(os.environ["OASE_TOOLS_HOME"])
+    real_npm = tmp_path / "relocated_npm"
+    shutil.move(str(tools_home / "npm"), str(real_npm))
+    _make_symlink(tools_home / "npm", real_npm, is_dir=True)
+    sym_anc_res = runner.invoke(
+        cli,
+        ["--project", str(project), "site", "build", "--output-dir", "_site_symanc"],
+    )
+    assert sym_anc_res.exit_code != 0
+    assert not (project / "_site_symanc").exists()

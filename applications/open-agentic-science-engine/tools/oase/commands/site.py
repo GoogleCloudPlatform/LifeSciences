@@ -29,6 +29,7 @@ This is Phase 3 of issue #22 — control plane CLI.
 from __future__ import annotations
 
 import errno
+import hashlib
 import os
 import re
 import shutil
@@ -57,6 +58,248 @@ from ..core.paths import confine_path, is_safe_to_open
 # ---------------------------------------------------------------------------
 # Viewer mapping — file extension to viewer HTML file
 # ---------------------------------------------------------------------------
+
+# Pinned KaTeX 0.16.21 dist/ SHA-256 digests (verified before copying from
+# ${OASE_TOOLS_HOME}/npm/node_modules/katex/dist/ into generated sites).
+KATEX_VERSION = "0.16.21"
+KATEX_ASSET_SHA256: dict[str, str] = {
+    "katex.min.css": "f787891b550d554c214aa8902f39ac46df2dbd48fdec500a2040a5dce1e8ab58",
+    "katex.min.js": "863811e2baa0849c77bc92d26d44f4d0a4843c2a8ab52c462017dea57316e4d8",
+    "contrib/auto-render.min.js": "bb53eb953394531aae36fdd537065c4244eb8542901a3ce914601d932675b8ac",
+    "fonts/KaTeX_AMS-Regular.ttf": "68534840bcfdd2bffb6f0e8deb48684dd01e7f04ea2813267577afb906de1d13",
+    "fonts/KaTeX_AMS-Regular.woff": "30da91e84c893f875e252689faebdc590b2871145e8adc7f9a9d4dbd8ce0b251",
+    "fonts/KaTeX_AMS-Regular.woff2": "0cdd387c9590a1a9f9794560022dbb59654a7d86f187aa0c81495ad42d3a7308",
+    "fonts/KaTeX_Caligraphic-Bold.ttf": "07d8e303ce4fc12b4bb54f1004170dd190a1f3db45d400fe68060df3e0897268",
+    "fonts/KaTeX_Caligraphic-Bold.woff": "1ae6bd7475590e97e7f145a89e09ccde322f7a6bc0b91607b1c8b8ee28290fed",
+    "fonts/KaTeX_Caligraphic-Bold.woff2": "de7701e42cf1f4cf0b766c03fb27977207eee2f4fd5d76fa82188406da43ea4c",
+    "fonts/KaTeX_Caligraphic-Regular.ttf": "ed0b74372feefcbb9c0666b2e210da37b7e49fa7fbbf3eeb11db5f693dacfbb7",
+    "fonts/KaTeX_Caligraphic-Regular.woff": "3398dd02302557a793f2863f88e02d96ce10df2abffa07c8e9fa90775116e65c",
+    "fonts/KaTeX_Caligraphic-Regular.woff2": "5d53e70ad607c2352162dec9e0923fb54ecdafaccbf604cd8dcf7d00facb989b",
+    "fonts/KaTeX_Fraktur-Bold.ttf": "9163df9c7122432e6495b4229fa9071cf9ae86a758ae5efc4924ec2e1a6dbce1",
+    "fonts/KaTeX_Fraktur-Bold.woff": "9be7ceb88004ab8ad124082246fbfcca4091e36385d4ec6ed1df67375dad50fb",
+    "fonts/KaTeX_Fraktur-Bold.woff2": "74444efd593c005e3f4573b44524704c0af0a937fe911cca9e94068d0d140d3f",
+    "fonts/KaTeX_Fraktur-Regular.ttf": "1e6f9579e90e2cac37f8f60a597c436e075c114385652b7cbeb0dec0421291b3",
+    "fonts/KaTeX_Fraktur-Regular.woff": "5e28753be717dac97f559f49bc10be9cf3c124ddcabda6659d11cb68febc6463",
+    "fonts/KaTeX_Fraktur-Regular.woff2": "51814d270d06ff0255dba0799994fa4d8c84d11f09951d47595f4abb1f3602dc",
+    "fonts/KaTeX_Main-Bold.ttf": "138ac28d1663b3037e9c5f52371fa5c63d8324f4a38d22cd573e6ea3a3fd0cf8",
+    "fonts/KaTeX_Main-Bold.woff": "c76c5d696297d51b9cb1639c7da4334f0e7dec81b42b11213b5e25ef671bb822",
+    "fonts/KaTeX_Main-Bold.woff2": "0f60d1b897938ec918c8ce073092411baf9438f6739465693ff18b0f9d20b021",
+    "fonts/KaTeX_Main-BoldItalic.ttf": "70ee1f64a20f2048c21940ef46d0144fd215baa953ca69afd1e31e98544f708f",
+    "fonts/KaTeX_Main-BoldItalic.woff": "a6f7ec0d846ac7ad975adb8959c37ed49b94acbc4ae436db9ce9e20287e4a64c",
+    "fonts/KaTeX_Main-BoldItalic.woff2": "99cd42a3c072d918f2f44984a807cf7aa16e13545fd0875fc07c6c65f99e715b",
+    "fonts/KaTeX_Main-Italic.ttf": "0d85ae7cc30f23790a7f1a58c4a112fdca8aae769b6ba11429af1d98b1b6cb3a",
+    "fonts/KaTeX_Main-Italic.woff": "f1d6ef86f3b11a528bd5185199bd2443ecb2b0dead96d88674b5a2c12be24bdf",
+    "fonts/KaTeX_Main-Italic.woff2": "97479ca6cce906abc961ecac96faa5f9ca2e61b8e7670d475826bcdee9a7c267",
+    "fonts/KaTeX_Main-Regular.ttf": "d0332f52868370fd83ae7fa46470f90c8f2eab2fcf12bc4f88080b340c95a830",
+    "fonts/KaTeX_Main-Regular.woff": "c6368d87e8a1a3a5d337623d83d8dc4b868f242a9ad476237d6f8d1e0f168cdc",
+    "fonts/KaTeX_Main-Regular.woff2": "c2342cd8b869e01752a9321dc17213fc40d4d04c79688c1d43f2cf316abd7866",
+    "fonts/KaTeX_Math-BoldItalic.ttf": "f9377ab0271cda59af24bcffbd46a4d0c8a3572ffafdbb38de2ad5ea7b0d5ee5",
+    "fonts/KaTeX_Math-BoldItalic.woff": "850c0af5c2238497febaf5e461d880bf458c341f42f4f330f1b1ab5698b1998e",
+    "fonts/KaTeX_Math-BoldItalic.woff2": "dc47344dbb6cb5b655c8460d561f4df5f501b90c804ad3c6cec65fe322351ab1",
+    "fonts/KaTeX_Math-Italic.ttf": "08ce98e51b04d58945a301e639e02b6998af29fdfd61a7b8afdd07bbfc479d4a",
+    "fonts/KaTeX_Math-Italic.woff": "8a8d244581371912b8f3f5a23e2437cb2a59cd9bcaebb0346e722c05737a2571",
+    "fonts/KaTeX_Math-Italic.woff2": "7af58c5ec8f132a2ddde9027c6d7814decce4d3b822a11192a42a20e2e973264",
+    "fonts/KaTeX_SansSerif-Bold.ttf": "1ece03f79f95277d57dc7f6b435a74e1379b0d46104a8530286b60ff49369ea0",
+    "fonts/KaTeX_SansSerif-Bold.woff": "ece03cfd83e22c212cdef66feb8442d25a083beb988db3f1883f3f9738d750ba",
+    "fonts/KaTeX_SansSerif-Bold.woff2": "e99ae51144bf1232efcc1bfe5add36262c6866b0faab24fa75740e1b98577a62",
+    "fonts/KaTeX_SansSerif-Italic.ttf": "3931dd81faed86ba021bb2bbdc36f5bed9a38d6b4f4077aca59b265aa1b02083",
+    "fonts/KaTeX_SansSerif-Italic.woff": "91ee67500cc0129aa0ace3ac5c61ff1692102f0f31d02b69347fba35dcb75bf2",
+    "fonts/KaTeX_SansSerif-Italic.woff2": "00b26ac825e2095056396e0553b8ac26d3f8ad158c3826e28b4c45b385c4714a",
+    "fonts/KaTeX_SansSerif-Regular.ttf": "f36ea897e19f4a2e571d1e900e4e3710e438deb05a842486045ba0a3e616a4ad",
+    "fonts/KaTeX_SansSerif-Regular.woff": "11e4dc8a6471ff6d6ee561d53d10fde8f7489e798257ff449c5d37c197435605",
+    "fonts/KaTeX_SansSerif-Regular.woff2": "68e8c73ef42afd3ccec58bf0fba302cce448938e7fc020a5e31f8a952eee1342",
+    "fonts/KaTeX_Script-Regular.ttf": "1c67f068fea8bb09bf099c088b1cf64bd27516a6e07f4684344873564bb66a67",
+    "fonts/KaTeX_Script-Regular.woff": "d96cdf2b3bdd4d64a8fd5f74a4c467f123a8a73931cd435889f08ffaf9bf947a",
+    "fonts/KaTeX_Script-Regular.woff2": "036d4e95149b69ff9bcc0cd55771efeb25ffa3947293e69acd78d5ac328c684b",
+    "fonts/KaTeX_Size1-Regular.ttf": "95b6d2f1a50173bfedb8c63e1d1c99b10427d0a4df4201cb44513b226951a22b",
+    "fonts/KaTeX_Size1-Regular.woff": "c943cc986384f59e86bea5fd7dc50a9c4dfe567a7c05eb40d6790720dead97c9",
+    "fonts/KaTeX_Size1-Regular.woff2": "6b47c40166b6dbe21a5dfca7718413f2147fd2399be1ba605d8ad39cedf25dfe",
+    "fonts/KaTeX_Size2-Regular.ttf": "a6b2099fb555c60e3a0db3a08842ebf1d732c6eb4e4bf44913613bed4fc4e39b",
+    "fonts/KaTeX_Size2-Regular.woff": "2014c523c3210bcc166648c4d4cc57f05b747df07a24277bf71c51e67dc79e3d",
+    "fonts/KaTeX_Size2-Regular.woff2": "d04c54219f9eaec6d4d4fd42dfb28785975a4794d6b2fc71e566b9cd6db842dd",
+    "fonts/KaTeX_Size3-Regular.ttf": "500e04d54f0d51666332c9d2089aa803be22aa878eca539e59fa53c6e522b082",
+    "fonts/KaTeX_Size3-Regular.woff": "6ab6b62e9b62dae2c00dd90f791bd10950be0ecc3490d7d6045f51c2e8fe0949",
+    "fonts/KaTeX_Size3-Regular.woff2": "73d591271b1604960cb10bb90fee021670af7297017e0e98480b332d11f51995",
+    "fonts/KaTeX_Size4-Regular.ttf": "c647367d1dd4e162468717d020e1fc0f1dc5c26ebfdffbe55261713bf88c5877",
+    "fonts/KaTeX_Size4-Regular.woff": "99f9c6750b489c9462bf04900bd3f939df9b829339daaaaa99ef5495cdddea58",
+    "fonts/KaTeX_Size4-Regular.woff2": "a4af7d414440a1c1790825cfb700cf9cf43b0f2c4b04f0ebc523011ad9853ec0",
+    "fonts/KaTeX_Typewriter-Regular.ttf": "f01f3e87d9c6a61c0c081ceb577abd864eb00a612f7ac1620dd6915fad2ef5aa",
+    "fonts/KaTeX_Typewriter-Regular.woff": "e14fed02b1aba7ce9f5afd5844b5d0321b22351febc720e0de8b8723527609f7",
+    "fonts/KaTeX_Typewriter-Regular.woff2": "71d517d67827787cfabdf186914cc3358eda539e37931941f2b2fd4a21f68c0b",
+}
+
+
+_MAX_KATEX_ASSET_BYTES = 1024 * 1024  # 1 MiB per KaTeX asset
+_KATEX_PREFIX_COMPONENTS = ("npm", "node_modules", "katex", "dist")
+_KATEX_SUBDIRS = ("contrib", "fonts")
+_KATEX_DIR_FD_SUPPORTED = (
+    os.open in os.supports_dir_fd
+    and hasattr(os, "O_DIRECTORY")
+    and hasattr(os, "O_NOFOLLOW")
+)
+
+
+def _katex_integrity_error(detail: str) -> ArtifactError:
+    return ArtifactError(
+        "KaTeX asset integrity check failed",
+        detail=detail,
+        remedy="Re-run install.sh to reinstall verified KaTeX assets.",
+    )
+
+
+def _open_katex_dir_fds(tools_home: Path) -> dict[str, int]:
+    """Open KaTeX dist/, contrib/, and fonts/ step-by-step via O_NOFOLLOW dir_fd."""
+    o_dir_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    root_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        cur_fd = os.open(str(tools_home), root_flags)
+    except OSError as exc:
+        raise ArtifactError(
+            "KaTeX not installed",
+            detail=f"cannot open OASE_TOOLS_HOME {tools_home}: {exc}",
+            remedy="Run install.sh to provision verified KaTeX assets.",
+        ) from None
+
+    opened_dirs: dict[str, int] = {}
+    try:
+        for comp in _KATEX_PREFIX_COMPONENTS:
+            try:
+                next_fd = os.open(comp, o_dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise _katex_integrity_error(
+                        f"refusing symlink or non-directory component {comp!r} under {tools_home}"
+                    ) from None
+                raise ArtifactError(
+                    "KaTeX not installed",
+                    detail=f"expected real directory component {comp!r} under {tools_home}: {exc}",
+                    remedy="Run install.sh to provision verified KaTeX assets.",
+                ) from None
+            os.close(cur_fd)
+            cur_fd = next_fd
+        opened_dirs[""] = cur_fd
+        cur_fd = -1
+
+        for sub in _KATEX_SUBDIRS:
+            try:
+                opened_dirs[sub] = os.open(sub, o_dir_flags, dir_fd=opened_dirs[""])
+            except OSError as exc:
+                raise _katex_integrity_error(
+                    f"expected real subdirectory {sub!r} under {tools_home}: {exc}"
+                ) from None
+        return opened_dirs
+    except BaseException:
+        if cur_fd >= 0:
+            os.close(cur_fd)
+        for fd in opened_dirs.values():
+            os.close(fd)
+        raise
+
+
+def _validate_katex_paths_fallback(tools_home: Path) -> Path:
+    """Validate KaTeX directory chain on platforms without POSIX ``dir_fd``."""
+    cur = tools_home
+    for comp in _KATEX_PREFIX_COMPONENTS:
+        cur = cur / comp
+        if _is_link_or_junction(cur):
+            raise _katex_integrity_error(
+                f"refusing symlink or junction component {comp!r} under {tools_home}"
+            )
+    if not cur.is_dir():
+        raise ArtifactError(
+            "KaTeX not installed",
+            detail=f"expected real directory at {cur}",
+            remedy="Run install.sh to provision verified KaTeX assets.",
+        )
+    for sub in _KATEX_SUBDIRS:
+        sub_dir = cur / sub
+        if _is_link_or_junction(sub_dir) or not sub_dir.is_dir():
+            raise _katex_integrity_error(
+                f"expected real subdirectory {sub!r} under {cur}"
+            )
+    return cur
+
+
+def _read_verified_katex_fd(fd: int, rel_path: str, expected_sha: str) -> bytes:
+    """Validate regular file, enforce size cap, read once, and verify SHA-256."""
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise _katex_integrity_error(
+                f"KaTeX asset {rel_path} is not a regular file"
+            )
+        if st.st_size > _MAX_KATEX_ASSET_BYTES:
+            raise _katex_integrity_error(
+                f"KaTeX asset {rel_path} exceeds {_MAX_KATEX_ASSET_BYTES} bytes "
+                f"(got {st.st_size})"
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            data = fh.read(_MAX_KATEX_ASSET_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > _MAX_KATEX_ASSET_BYTES:
+        raise _katex_integrity_error(
+            f"KaTeX asset {rel_path} exceeded {_MAX_KATEX_ASSET_BYTES} bytes during read"
+        )
+    actual_sha = hashlib.sha256(data).hexdigest()
+    if actual_sha != expected_sha:
+        raise _katex_integrity_error(
+            f"SHA-256 mismatch for {rel_path}: "
+            f"expected {expected_sha}, got {actual_sha}"
+        )
+    return data
+
+
+def _copy_verified_katex_assets(tools_home: Path, katex_dst: Path) -> None:
+    """Copy allowlisted KaTeX dist/ assets after O_NOFOLLOW + size + SHA-256 verification."""
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    use_dir_fd = _KATEX_DIR_FD_SUPPORTED
+    if use_dir_fd:
+        dir_fds = _open_katex_dir_fds(tools_home)
+        katex_npm: Path | None = None
+    else:
+        dir_fds = {}
+        katex_npm = _validate_katex_paths_fallback(tools_home)
+
+    try:
+        katex_dst.mkdir()
+        created_subdirs = {""}
+        for rel_path, expected_sha in KATEX_ASSET_SHA256.items():
+            subdir, _, filename = rel_path.rpartition("/")
+            try:
+                if use_dir_fd:
+                    fd = os.open(filename, open_flags, dir_fd=dir_fds[subdir])
+                else:
+                    assert katex_npm is not None
+                    src = katex_npm / rel_path
+                    if _is_link_or_junction(src):
+                        raise _katex_integrity_error(
+                            f"refusing symlinked KaTeX asset: {rel_path}"
+                        )
+                    fd = os.open(str(src), open_flags)
+            except OSError as exc:
+                raise _katex_integrity_error(f"cannot open {rel_path}: {exc}") from None
+            data = _read_verified_katex_fd(fd, rel_path, expected_sha)
+            if subdir not in created_subdirs:
+                (katex_dst / subdir).mkdir(parents=True, exist_ok=True)
+                created_subdirs.add(subdir)
+            (katex_dst / rel_path).write_bytes(data)
+    finally:
+        for fd in dir_fds.values():
+            os.close(fd)
+
 
 # Ordered most-specific suffix first. Matching stops at the first hit.
 VIEWER_MAP: list[tuple[str, str]] = [
@@ -1105,31 +1348,13 @@ def _render_site(
         viewers_dst = output_dir / "viewers"
         shutil.copytree(str(viewers_src), str(viewers_dst))
 
-    # Copy KaTeX assets for math rendering.
-    # KaTeX is npm-installed at provision time (install.sh); the dist/
-    # directory under the npm package contains the files the site needs.
-    # The generated site remains fully self-contained — no CDN dependency.
-    tools_home = os.environ.get("OASE_TOOLS_HOME", "/scion-volumes/tools")
-    katex_npm = Path(tools_home) / "npm" / "node_modules" / "katex" / "dist"
-    if not katex_npm.is_dir():
-        raise ArtifactError(
-            "KaTeX not installed",
-            detail=f"expected KaTeX at {katex_npm}",
-            remedy="Run install.sh to provision npm dependencies.",
-        )
+    # Copy KaTeX assets for math rendering after per-file SHA-256 verification.
+    # KaTeX is provisioned into ${OASE_TOOLS_HOME}/npm/node_modules/katex/dist/
+    # by install.sh; verifying every allowlisted asset protects generated sites
+    # against tampering on shared writable tool volumes.
+    tools_home = Path(os.environ.get("OASE_TOOLS_HOME", "/scion-volumes/tools"))
     katex_dst = output_dir / "katex"
-    katex_dst.mkdir()
-    # Copy the specific assets the site templates reference:
-    #   katex.min.css, katex.min.js, contrib/auto-render.min.js, fonts/
-    shutil.copy2(str(katex_npm / "katex.min.css"), str(katex_dst / "katex.min.css"))
-    shutil.copy2(str(katex_npm / "katex.min.js"), str(katex_dst / "katex.min.js"))
-    contrib_dst = katex_dst / "contrib"
-    contrib_dst.mkdir()
-    shutil.copy2(
-        str(katex_npm / "contrib" / "auto-render.min.js"),
-        str(contrib_dst / "auto-render.min.js"),
-    )
-    shutil.copytree(str(katex_npm / "fonts"), str(katex_dst / "fonts"))
+    _copy_verified_katex_assets(tools_home, katex_dst)
 
     # Helper for nav_sections kwargs shared across all pages
     def _nav(active: str | None = None) -> list[dict[str, Any]]:

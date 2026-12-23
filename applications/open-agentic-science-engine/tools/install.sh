@@ -167,30 +167,150 @@ if [ "$CORE_ONLY" = false ] && [ "$BINARIES_ONLY" = false ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# npm dependencies — KaTeX for site math rendering
+# KaTeX assets for site math rendering (SHA-256-verified tarball, no npm scripts)
 # ---------------------------------------------------------------------------
 #
 # KaTeX was previously vendored in site_templates/katex/. Google OSS policy
 # requires that third-party code not be committed to the repo when it can be
-# provisioned at build time. npm installs KaTeX to a known location; site.py
-# copies the dist/ assets into the generated site output at build time.
+# provisioned at build time. Downloading the pinned npm registry tarball and
+# verifying its SHA-256 avoids running untrusted npm lifecycle scripts while
+# keeping the expected ${TOOLS_HOME_DIR}/npm/node_modules/katex/dist/ layout
+# that site.py verifies per-asset before copying into generated sites.
+
+KATEX_VERSION="0.16.21"
+KATEX_URL="https://registry.npmjs.org/katex/-/katex-${KATEX_VERSION}.tgz"
+KATEX_SHA256="7764a23b6c42d0a260fc1c8dcfe91d73e07d802dfc0624c08997b33c02dac0cd"
+
+reject_symlink_paths() {
+    local p
+    for p in "$@"; do
+        if [ -L "$p" ]; then
+            warn "Refusing to operate through symlink path: ${p}"
+            return 1
+        fi
+    done
+}
+
+download_verified_tarball() {
+    local label="$1"
+    local url="$2"
+    local expected_sha256="$3"
+    local dest="$4"
+
+    if ! curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
+            -o "$dest" "$url" 2>/dev/null; then
+        warn "Could not download ${label} (network may be unavailable)."
+        return 1
+    fi
+    local got
+    got="$(sha256sum "$dest" | cut -d' ' -f1)"
+    if [ "$got" != "$expected_sha256" ]; then
+        warn "${label} checksum mismatch; refusing to install."
+        warn "  expected ${expected_sha256}"
+        warn "  got      ${got}"
+        return 1
+    fi
+}
+
+_install_katex_in() {
+    local tmpdir="$1"
+    local npm_dir="${TOOLS_HOME_DIR}/npm"
+    local node_modules_dir="${npm_dir}/node_modules"
+    local katex_root="${node_modules_dir}/katex"
+    local katex_dist="${katex_root}/dist"
+
+    reject_symlink_paths "$npm_dir" "$node_modules_dir" "$katex_root" "$katex_dist" || return 1
+
+    log "Downloading KaTeX ${KATEX_VERSION} (SHA-256 verified)..."
+    download_verified_tarball "KaTeX ${KATEX_VERSION}" "$KATEX_URL" "$KATEX_SHA256" \
+        "${tmpdir}/katex.tgz" || return 1
+
+    if ! mkdir -p "${tmpdir}/extracted" || \
+            ! tar --no-same-owner --no-same-permissions -xzf "${tmpdir}/katex.tgz" \
+                -C "${tmpdir}/extracted" package/dist 2>/dev/null; then
+        warn "Could not extract KaTeX dist/ assets from verified tarball."
+        return 1
+    fi
+    if [ ! -d "${TOOLS_HOME_DIR}" ] && ! mkdir -p "${TOOLS_HOME_DIR}"; then
+        warn "Could not create tools home directory ${TOOLS_HOME_DIR}."
+        return 1
+    fi
+    # Check each component immediately before creating it to avoid traversing
+    # symlinks planted on a shared tools volume during the network fetch.
+    local dir
+    for dir in "$npm_dir" "$node_modules_dir" "$katex_root"; do
+        reject_symlink_paths "$dir" || return 1
+        if [ ! -d "$dir" ]; then
+            if ! mkdir "$dir"; then
+                warn "Could not create KaTeX directory ${dir}."
+                return 1
+            fi
+        fi
+    done
+    reject_symlink_paths "$npm_dir" "$node_modules_dir" "$katex_root" "$katex_dist" || return 1
+
+    local staged
+    staged="$(mktemp -d "${katex_root}/.dist.XXXXXX")" || {
+        warn "Could not create KaTeX staging directory under ${katex_root}."
+        return 1
+    }
+    if ! cp -R "${tmpdir}/extracted/package/dist/." "${staged}/"; then
+        warn "Could not stage KaTeX dist/ assets."
+        rm -rf "$staged"
+        return 1
+    fi
+    if ! chmod 0755 "$staged" || ! chmod -R u=rwX,go=rX "$staged"; then
+        warn "Could not set permissions on staged KaTeX dist/ directory."
+        rm -rf "$staged"
+        return 1
+    fi
+
+    local old_parent=""
+    if [ -e "$katex_dist" ]; then
+        old_parent="$(mktemp -d "${katex_root}/.dist.old.XXXXXX")" || {
+            warn "Could not prepare backup directory for existing KaTeX install."
+            rm -rf "$staged"
+            return 1
+        }
+        if ! mv -T "$katex_dist" "${old_parent}/dist"; then
+            warn "Could not move existing KaTeX install aside."
+            rm -rf "$old_parent" "$staged"
+            return 1
+        fi
+    fi
+
+    if ! mv -T "$staged" "$katex_dist"; then
+        warn "Could not activate staged KaTeX dist/ directory."
+        if [ -n "$old_parent" ] && [ -d "${old_parent}/dist" ] && [ ! -e "$katex_dist" ]; then
+            mv -T "${old_parent}/dist" "$katex_dist" || true
+        fi
+        rm -rf "$staged" ${old_parent:+"$old_parent"}
+        return 1
+    fi
+
+    if [ -n "$old_parent" ]; then
+        rm -rf "$old_parent"
+    fi
+    log "KaTeX ${KATEX_VERSION} installed at ${katex_dist}/"
+}
+
+install_katex() {
+    local tmpdir
+    tmpdir="$(mktemp -d)" || return 1
+    local rc=0
+    _install_katex_in "$tmpdir" || rc=$?
+    rm -rf "$tmpdir"
+    return "$rc"
+}
 
 NPM_STATUS="skipped"
 if [ "$BINARIES_ONLY" = false ]; then
-    if command -v npm >/dev/null 2>&1; then
-        log "Installing npm dependencies..."
-        if npm install --prefix "${TOOLS_HOME_DIR}/npm" katex@0.16.21 --silent 2>/dev/null; then
-            NPM_STATUS="installed"
-            log "KaTeX 0.16.21 installed at ${TOOLS_HOME_DIR}/npm/node_modules/katex/"
-        else
-            NPM_STATUS="failed"
-            warn "npm install of KaTeX failed. Site math rendering will be"
-            warn "unavailable until this is resolved."
-        fi
+    if install_katex; then
+        NPM_STATUS="installed"
     else
         NPM_STATUS="failed"
-        warn "npm not found. KaTeX cannot be installed for site math rendering."
-        warn "Install node/npm and re-run install.sh."
+        warn "KaTeX installation failed. Site math rendering will be"
+        warn "unavailable until this is resolved."
     fi
 fi
 
@@ -523,6 +643,36 @@ PROXSH
 # Built from source with g++; no cmake, no autotools, no external
 # libraries beyond libc/libstdc++/libm.
 RATE4SITE_SHA="fa13d64beaaa544fd977566f16eeb8ec44f80458"
+RATE4SITE_URL="https://github.com/barakav/r4s_for_collab/archive/${RATE4SITE_SHA}.tar.gz"
+RATE4SITE_SHA256="44e82776420cdec72cc8ae8ef9ac16501cb126fd360d8454eaa0af2ed76b469d"
+
+_install_rate4site_in() {
+    local tmpdir="$1"
+    local target="$2"
+    log "Installing rate4site from source (pinned ${RATE4SITE_SHA}, SHA-256 verified)..."
+    download_verified_tarball "rate4site source tarball" "$RATE4SITE_URL" \
+        "$RATE4SITE_SHA256" "${tmpdir}/r4s.tar.gz" || return 1
+    if ! tar -xzf "${tmpdir}/r4s.tar.gz" -C "$tmpdir" 2>/dev/null; then
+        warn "Could not extract verified rate4site source tarball."
+        return 1
+    fi
+    local src_dir="${tmpdir}/r4s_for_collab-${RATE4SITE_SHA}"
+    if [ ! -d "$src_dir" ]; then
+        warn "Expected rate4site source directory ${src_dir} not found."
+        return 1
+    fi
+    # Override upstream's default CXXFLAGS to add stack protection and
+    # FORTIFY_SOURCE while preserving its -O3 and -Wno-deprecated.
+    if ! (cd "$src_dir" && make CXXFLAGS="-O3 -Wno-deprecated -fstack-protector-strong -D_FORTIFY_SOURCE=2") 2>/dev/null; then
+        warn "rate4site build failed."
+        return 1
+    fi
+    if ! install -m 0755 "${src_dir}/rate4site" "$target"; then
+        warn "Could not install built rate4site binary to ${target}."
+        return 1
+    fi
+    log "rate4site installed at ${target}"
+}
 
 install_rate4site() {
     local target="${BIN_DIR}/rate4site"
@@ -535,30 +685,12 @@ install_rate4site() {
         warn "  apt-get install -y build-essential"
         return 1
     fi
-
     local tmpdir
-    tmpdir="$(mktemp -d)"
-    log "Installing rate4site from source (pinned ${RATE4SITE_SHA})..."
-    if ! git clone https://github.com/barakav/r4s_for_collab.git "$tmpdir/r4s" 2>/dev/null; then
-        warn "Could not clone rate4site source (network may be unavailable). Skipping."
-        rm -rf "$tmpdir"
-        return 1
-    fi
-    if ! (cd "$tmpdir/r4s" && git checkout "$RATE4SITE_SHA" 2>/dev/null); then
-        warn "Could not checkout pinned rate4site commit ${RATE4SITE_SHA}. Skipping."
-        rm -rf "$tmpdir"
-        return 1
-    fi
-    # Override upstream's default CXXFLAGS to add stack protection and
-    # FORTIFY_SOURCE while preserving its -O3 and -Wno-deprecated.
-    if ! (cd "$tmpdir/r4s" && make CXXFLAGS="-O3 -Wno-deprecated -fstack-protector-strong -D_FORTIFY_SOURCE=2") 2>/dev/null; then
-        warn "rate4site build failed."
-        rm -rf "$tmpdir"
-        return 1
-    fi
-    install -m 0755 "$tmpdir/r4s/rate4site" "$target"
+    tmpdir="$(mktemp -d)" || return 1
+    local rc=0
+    _install_rate4site_in "$tmpdir" "$target" || rc=$?
     rm -rf "$tmpdir"
-    log "rate4site installed at ${target}"
+    return "$rc"
 }
 
 # --- muscle5 ---
@@ -826,4 +958,9 @@ fi
 if [[ "$BINARY_STATUS" == *MISSING* ]]; then
     warn "Exiting non-zero: a declared binary did not install:${BINARY_STATUS}"
     exit 4
+fi
+
+if [ "$NPM_STATUS" = "failed" ]; then
+    warn "Exiting non-zero: KaTeX assets did not install."
+    exit 5
 fi

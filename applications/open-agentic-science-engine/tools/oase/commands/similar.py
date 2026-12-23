@@ -62,6 +62,7 @@ from ..core.errors import (
     EndpointError,
     EndpointUnavailable,
     Refusal,
+    SchemaError,
 )
 from ..core.qps import qps_for_host
 
@@ -71,6 +72,8 @@ ARTIFACT_CLASS = "compounds"
 PUBCHEM_API = "https://pubchem.ncbi.nlm.nih.gov/rest/pug"
 
 CHEMBL_API = "https://www.ebi.ac.uk/chembl/api/data"
+_CHEMBL_ALLOWED_HOSTS: frozenset[str] = frozenset({"www.ebi.ac.uk"})
+_CHEMBL_MAX_PAGES = 100
 
 SCHEMA = "oase.similar.v1"
 
@@ -302,24 +305,54 @@ def _pubchem_substructure(
 def _chembl_paginate(url: str, max_results: int) -> list[dict[str, Any]]:
     """Fetch ChEMBL results with pagination.  Returns molecule records."""
     molecules: list[dict[str, Any]] = []
-    current_url = url
+    current_url = http.validate_https_url(url, allowed_hosts=_CHEMBL_ALLOWED_HOSTS)
+    visited_urls: set[str] = set()
     while current_url and len(molecules) < max_results:
-        resp = http.get_json(current_url, qps=qps_for_host("www.ebi.ac.uk"))
+        if len(visited_urls) >= _CHEMBL_MAX_PAGES:
+            raise SchemaError(
+                f"ChEMBL pagination exceeded {_CHEMBL_MAX_PAGES} pages",
+                detail=http.scrub_bounded_url(current_url),
+            )
+        if current_url in visited_urls:
+            raise SchemaError(
+                "ChEMBL pagination returned a repeated next link",
+                detail=http.scrub_bounded_url(current_url),
+            )
+        visited_urls.add(current_url)
+        resp = http.get_json(
+            current_url,
+            qps=qps_for_host("www.ebi.ac.uk"),
+            allowed_hosts=_CHEMBL_ALLOWED_HOSTS,
+        )
         mols = resp.get("molecules", [])
         if not mols:
             break
         molecules.extend(mols)
+        if len(molecules) >= max_results:
+            break
         # ChEMBL pagination: follow 'next' URL in 'page_meta'.
         page_meta = resp.get("page_meta", {})
-        next_url = page_meta.get("next")
-        if next_url:
-            # ChEMBL returns relative URLs, need to make absolute.
-            if next_url.startswith("/"):
-                current_url = f"https://www.ebi.ac.uk{next_url}"
-            else:
-                current_url = next_url
-        else:
+        next_url = page_meta.get("next") if isinstance(page_meta, dict) else None
+        if next_url is None or next_url == "":
             break
+        if not isinstance(next_url, str):
+            raise SchemaError(
+                "ChEMBL pagination next link is not a string",
+                detail=f"got {type(next_url).__name__}",
+            )
+        # ChEMBL returns relative URLs; reject protocol-relative '//' and '/\'.
+        if next_url.startswith("/"):
+            if next_url.startswith("//") or next_url.startswith("/\\"):
+                raise SchemaError(
+                    "ChEMBL pagination returned an untrusted protocol-relative next link",
+                    detail=http.scrub_bounded_url(next_url),
+                )
+            candidate = f"https://www.ebi.ac.uk{next_url}"
+        else:
+            candidate = next_url
+        current_url = http.validate_https_url(
+            candidate, allowed_hosts=_CHEMBL_ALLOWED_HOSTS
+        )
     return molecules[:max_results]
 
 

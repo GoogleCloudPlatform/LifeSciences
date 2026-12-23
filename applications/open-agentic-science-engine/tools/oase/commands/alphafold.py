@@ -85,6 +85,7 @@ TOOL_AF3 = "alphafold3-vertex"
 ARTIFACT_CLASS = "structures"
 
 AFDB_API = "https://alphafold.ebi.ac.uk/api/prediction"
+_AFDB_ALLOWED_HOSTS: frozenset[str] = frozenset({"alphafold.ebi.ac.uk"})
 
 UNIPROT_API = "https://rest.uniprot.org/uniprotkb"
 
@@ -124,9 +125,14 @@ def _canonical_length(accession: str) -> tuple[int | None, str | None]:
     return (length if isinstance(length, int) else None), symbol
 
 
-_UNIPROT_RE = re.compile(
-    r"^[A-NR-Z][0-9][A-Z0-9]{3}[0-9]$|^[OPQ][0-9][A-Z0-9]{3}[0-9]$|^[A-Z0-9]{10}$"
+_UNIPROT_BASE = (
+    r"(?:[A-NR-Z][0-9][A-Z0-9]{3}[0-9]|[OPQ][0-9][A-Z0-9]{3}[0-9]|[A-Z0-9]{10})"
 )
+_UNIPROT_RE = re.compile(rf"\A{_UNIPROT_BASE}\Z")
+# AFDB records may serve a UniProt isoform accession (e.g. Q8NF91-6); require
+# strict accession syntax with an optional numeric isoform suffix and forbid
+# path separators, traversal, whitespace, and control characters.
+_UNIPROT_ISOFORM_RE = re.compile(rf"\A{_UNIPROT_BASE}(?:-[1-9][0-9]{{0,4}})?\Z")
 
 
 @click.group()
@@ -182,7 +188,11 @@ def fetch(
     )
 
     try:
-        data = http.get_json(api_url, qps=qps_for_host("alphafold.ebi.ac.uk"))
+        data = http.get_json(
+            api_url,
+            qps=qps_for_host("alphafold.ebi.ac.uk"),
+            allowed_hosts=_AFDB_ALLOWED_HOSTS,
+        )
     except EndpointError as exc:
         if "404" in (exc.detail or "") or "404" in exc.message:
             raise EndpointError(
@@ -204,6 +214,23 @@ def fetch(
     substituted = entry is None
     if substituted:
         entry = max(data, key=lambda e: e.get("sequenceEnd", 0) or 0)
+
+    raw_entry_acc = entry.get("uniprotAccession")
+    if raw_entry_acc is None or raw_entry_acc == "":
+        entry_acc = accession
+    elif isinstance(raw_entry_acc, str):
+        entry_acc = raw_entry_acc.strip().upper()
+    else:
+        raise SchemaError(
+            "AFDB returned a non-string UniProt accession",
+            detail=f"got {type(raw_entry_acc).__name__}",
+        )
+    if not _UNIPROT_ISOFORM_RE.match(entry_acc):
+        safe_acc = http.strip_control_chars(entry_acc)[:80]
+        raise SchemaError(
+            "AFDB returned an invalid UniProt accession",
+            detail=f"got {safe_acc!r}",
+        )
 
     modelled = entry.get("sequenceEnd") or len(entry.get("uniprotSequence") or "")
     canonical, symbol = _canonical_length(accession)
@@ -232,7 +259,7 @@ def fetch(
     if substituted:
         sidecar.warn(
             f"No canonical AFDB entry for {accession}; substituted isoform "
-            f"{entry.get('uniprotAccession')} ({modelled} aa). This "
+            f"{entry_acc} ({modelled} aa). This "
             "substitution must be relayed in any finding.",
             code="afdb.isoform_substituted",
         )
@@ -245,7 +272,19 @@ def fetch(
             code="afdb.above_modelling_limit",
         )
 
-    entry_acc = entry.get("uniprotAccession", accession)
+    raw_cif_url = entry.get("cifUrl")
+    cif_url = (
+        http.validate_https_url(raw_cif_url, allowed_hosts=_AFDB_ALLOWED_HOSTS)
+        if raw_cif_url is not None and raw_cif_url != ""
+        else None
+    )
+    raw_pae_url = entry.get("paeDocUrl")
+    pae_url = (
+        http.validate_https_url(raw_pae_url, allowed_hosts=_AFDB_ALLOWED_HOSTS)
+        if raw_pae_url is not None and raw_pae_url != ""
+        else None
+    )
+
     stem = f"AF-{entry_acc}-F1"
 
     record_path = target_dir / f"{stem}.afdb.json"
@@ -254,22 +293,28 @@ def fetch(
 
     outputs = {"afdb_record": record_path}
 
-    cif_url = entry.get("cifUrl")
     if cif_url:
         cif_path = target_dir / f"{stem}.cif"
         cif_path.write_bytes(
-            http.get_bytes(cif_url, qps=qps_for_host("alphafold.ebi.ac.uk"))
+            http.get_bytes(
+                cif_url,
+                qps=qps_for_host("alphafold.ebi.ac.uk"),
+                allowed_hosts=_AFDB_ALLOWED_HOSTS,
+            )
         )
         sidecar.add_output(cif_path)
         outputs["structure"] = cif_path
     else:
         sidecar.warn("AFDB record carries no cifUrl; no structure was downloaded.")
 
-    pae_url = entry.get("paeDocUrl")
     if pae_url:
         pae_path = target_dir / f"{stem}.pae.json"
         pae_path.write_bytes(
-            http.get_bytes(pae_url, qps=qps_for_host("alphafold.ebi.ac.uk"))
+            http.get_bytes(
+                pae_url,
+                qps=qps_for_host("alphafold.ebi.ac.uk"),
+                allowed_hosts=_AFDB_ALLOWED_HOSTS,
+            )
         )
         sidecar.add_output(pae_path)
         outputs["pae"] = pae_path

@@ -49,6 +49,7 @@
     .score-amber { background: #fef3c7; color: #92400e; }
     .score-red { background: #fef2f2; color: #991b1b; }
   </style>
+  <script src="viewer-safe-fetch.js"></script>
 </head>
 <body>
   <h1>Binding Site Pockets</h1>
@@ -162,11 +163,13 @@
 
     if (!filePath) {
       showError('No file specified. Use ?file=path/to/file');
+    } else if (!isSafeRelativePath(filePath)) {
+      showError('Invalid file path. Only relative same-origin paths are allowed.');
     } else {
       document.getElementById('filename').textContent = filePath.split('/').pop();
       document.title = filePath.split('/').pop() + ' — Pockets Viewer';
 
-      fetch(filePath)
+      fetchSafe(filePath)
         .then(function(r) {
           if (!r.ok) throw new Error('HTTP ' + r.status + ': ' + r.statusText);
           return r.json();

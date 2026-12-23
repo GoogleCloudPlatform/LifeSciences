@@ -76,7 +76,7 @@ oase-hillclimb = "oase.hillclimb.cli:main"
 include = ["oase*"]
 
 [tool.setuptools.package-data]
-oase = ["site_templates/**/*.html"]
+oase = ["site_templates/**/*.html", "site_templates/**/*.js"]
 
 [tool.ruff]
 line-length = 88

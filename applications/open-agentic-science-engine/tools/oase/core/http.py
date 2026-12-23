@@ -42,7 +42,7 @@ import time
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, NamedTuple
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 from .errors import (
     DependencyError,
@@ -50,6 +50,7 @@ from .errors import (
     EndpointUnavailable,
     PhaseContractError,
     Refusal,
+    SchemaError,
 )
 from .paths import confine_path, is_safe_to_open
 
@@ -74,6 +75,8 @@ _RETRY_STATUS = RETRY_STATUS
 _ERROR_DETAIL_LIMIT = 500
 _MAX_RETRY_AFTER_SECONDS = 60.0
 _MAX_ERROR_DRAIN_BYTES = 65536
+_MAX_ALLOWED_REDIRECTS = 5
+_REDIRECT_STATUS = frozenset({301, 302, 303, 307, 308})
 
 
 def _resolve_pace_dir() -> tuple[Path, str]:
@@ -184,8 +187,13 @@ _SECRET_UNQUOTED_RE = re.compile(
 )
 _URL_IN_TEXT_RE = re.compile(r"""https?://[^\s"'<>]+""", re.IGNORECASE)
 _AUTH_PREFIX_RE = re.compile(
-    r"\A[\x00-\x20]*(?:[A-Za-z][A-Za-z0-9+.\t\r\n-]*:[\t\r\n]*/[\t\r\n]*/|/[\t\r\n]*/)"
+    r"\A[\x00-\x20]*(?:"
+    r"(?i:(?:https?|ftp|wss?)):(?:[\t\r\n]*[/\\])*"
+    r"|[A-Za-z][A-Za-z0-9+.\t\r\n-]*:[\t\r\n]*[/\\](?:[\t\r\n]*[/\\])+"
+    r"|[/\\](?:[\t\r\n]*[/\\])+"
+    r")"
 )
+_DATA_URI_PREFIX_RE = re.compile(r"\A[\x00-\x20]*data:", re.IGNORECASE)
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 
 
@@ -331,9 +339,11 @@ def _text_redaction_spans(
             and last_url_match.end() == len(text)
         ):
             raw_url = last_url_match.group(0)
-            auth_start = last_url_match.start() + raw_url.find("://") + 3
-            if not any(ch in text[auth_start:] for ch in "/?#"):
-                spans.append(_Span(auth_start, len(text), _REDACTED))
+            prefix = _AUTH_PREFIX_RE.match(raw_url)
+            if prefix is not None:
+                auth_start = last_url_match.start() + prefix.end()
+                if all(text.find(ch, auth_start) == -1 for ch in "/?#"):
+                    spans.append(_Span(auth_start, len(text), _REDACTED))
     for match in _SENSITIVE_TEXT_PARAMS.finditer(text):
         spans.append(_Span(match.end(2) + 1, match.end(), _REDACTED))
     for pattern in (_AUTH_HEADER_RE, _SECRET_UNQUOTED_RE):
@@ -380,6 +390,47 @@ def _apply_redaction_spans(text: str, spans: list[_Span]) -> str:
     return "".join(parts)
 
 
+def _url_and_text_spans(
+    url: str,
+    expanded_secrets: tuple[str, ...],
+    *,
+    truncated: bool = False,
+) -> list[_Span]:
+    """Collect URL-aware authority/query spans plus text/literal secret spans."""
+    data_prefix = _DATA_URI_PREFIX_RE.match(url)
+    if data_prefix is not None:
+        return [_Span(data_prefix.end(), len(url), _REDACTED)]
+    spans = _url_redaction_spans(url)
+    if truncated:
+        prefix = _AUTH_PREFIX_RE.match(url)
+        if prefix is not None:
+            auth_start = prefix.end()
+            if all(url.find(ch, auth_start) == -1 for ch in "/?#"):
+                spans.append(_Span(auth_start, len(url), _REDACTED))
+    spans.extend(_text_redaction_spans(url, expanded_secrets, include_urls=False))
+    return spans
+
+
+def _scrub_bounded_with(
+    text: str,
+    expanded_secrets: tuple[str, ...],
+    limit: int,
+    span_fn: Any,
+    *,
+    truncated: bool = False,
+) -> str:
+    """Cap *text*, redact with *span_fn*, strip control chars, and slice to *limit*."""
+    max_secret_len = max((len(s) for s in expanded_secrets), default=0)
+    cap = min(max(limit, 4096) + max_secret_len, _MAX_ERROR_DRAIN_BYTES)
+    if len(text) > cap:
+        text = text[:cap]
+        truncated = True
+    spans = span_fn(text, expanded_secrets, truncated=truncated)
+    if truncated and max_secret_len > 0:
+        spans.append(_Span(max(0, len(text) - max_secret_len), len(text), ""))
+    return strip_control_chars(_apply_redaction_spans(text, spans))[:limit]
+
+
 def _scrub_bounded_expanded(
     text: str,
     expanded_secrets: tuple[str, ...],
@@ -388,28 +439,42 @@ def _scrub_bounded_expanded(
     truncated: bool = False,
 ) -> str:
     """Cap *text*, redact using pre-expanded secrets, strip control chars, and slice."""
-    max_secret_len = max((len(s) for s in expanded_secrets), default=0)
-    cap = min(max(limit, 4096) + max_secret_len, _MAX_ERROR_DRAIN_BYTES)
-    if len(text) > cap:
-        text = text[:cap]
-        truncated = True
-    spans = _text_redaction_spans(
-        text, expanded_secrets, include_urls=True, truncated=truncated
+    return _scrub_bounded_with(
+        text,
+        expanded_secrets,
+        limit,
+        lambda t, exp, *, truncated: _text_redaction_spans(
+            t, exp, include_urls=True, truncated=truncated
+        ),
+        truncated=truncated,
     )
-    if truncated and max_secret_len > 0:
-        spans.append(_Span(max(0, len(text) - max_secret_len), len(text), ""))
-    return strip_control_chars(_apply_redaction_spans(text, spans))[:limit]
 
 
-def scrub_bounded(text: str, *, secrets: _SecretsInput = (), limit: int) -> str:
+def scrub_bounded(
+    text: str, *, secrets: _SecretsInput = (), limit: int = _ERROR_DETAIL_LIMIT
+) -> str:
     """Bound, redact (with expanded *secrets*), strip control chars, and slice *text*."""
     return _scrub_bounded_expanded(text, _expand_secrets(secrets), limit)
 
 
+def _scrub_bounded_url_expanded(
+    url: str,
+    expanded_secrets: tuple[str, ...],
+    limit: int,
+) -> str:
+    """Cap *url*, apply URL-aware authority/query + secret redaction, strip control chars, and slice."""
+    return _scrub_bounded_with(url, expanded_secrets, limit, _url_and_text_spans)
+
+
+def scrub_bounded_url(
+    url: str, *, secrets: _SecretsInput = (), limit: int = _ERROR_DETAIL_LIMIT
+) -> str:
+    """Bound, URL-redact (all schemes and protocol-relative authorities), and slice."""
+    return _scrub_bounded_url_expanded(url, _expand_secrets(secrets), limit)
+
+
 def _sanitize_url_expanded(url: str, expanded_secrets: tuple[str, ...]) -> str:
-    spans = _url_redaction_spans(url)
-    spans.extend(_text_redaction_spans(url, expanded_secrets, include_urls=False))
-    return _apply_redaction_spans(url, spans)
+    return _apply_redaction_spans(url, _url_and_text_spans(url, expanded_secrets))
 
 
 def _sanitize_url(url: str, *, secrets: _SecretsInput = ()) -> str:
@@ -423,6 +488,153 @@ def _sanitize_text(text: str, *, secrets: _SecretsInput = ()) -> str:
     return _apply_redaction_spans(
         text, _text_redaction_spans(text, expanded, include_urls=True)
     )
+
+
+_MAX_URL_LENGTH = 8192
+_BAD_HOST_CHARS_RE = re.compile(r"[\s@:/\\\[\]]")
+_FORBIDDEN_URL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\s\\]")
+# Allowlist of non-sensitive headers safe to forward across hosts on a redirect.
+_SAFE_CROSS_HOST_REDIRECT_HEADERS = frozenset(
+    {
+        "accept",
+        "accept-encoding",
+        "accept-language",
+        "cache-control",
+        "if-modified-since",
+        "if-none-match",
+        "pragma",
+        "range",
+        "user-agent",
+    }
+)
+
+
+def _normalize_allowed_hosts(
+    allowed_hosts: Iterable[str],
+) -> frozenset[str]:
+    """Validate and normalize an allowlist of exact ASCII HTTPS hostnames."""
+    if isinstance(allowed_hosts, (str, bytes, bytearray, memoryview, Mapping)):
+        raise TypeError(
+            "allowed_hosts must be a collection of hostnames, "
+            f"not {type(allowed_hosts).__name__}"
+        )
+    if not isinstance(allowed_hosts, Iterable):
+        raise TypeError(
+            "allowed_hosts must be an iterable of hostnames, "
+            f"not {type(allowed_hosts).__name__}"
+        )
+    hosts: list[str] = []
+    for item in allowed_hosts:
+        if not isinstance(item, str):
+            raise TypeError(
+                f"allowed_hosts entries must be str, not {type(item).__name__}"
+            )
+        cleaned = item.strip().lower()
+        if not cleaned:
+            continue
+        if not cleaned.isascii() or _BAD_HOST_CHARS_RE.search(cleaned):
+            raise ValueError(f"invalid hostname in allowed_hosts: {cleaned[:80]!r}")
+        hosts.append(cleaned)
+    if not hosts:
+        raise ValueError("allowed_hosts must contain at least one hostname")
+    return frozenset(hosts)
+
+
+def _validate_https_url_normalized(
+    url: str,
+    *,
+    normalized_hosts: frozenset[str],
+    normalized_secrets: tuple[str, ...],
+) -> tuple[str, str]:
+    """Validate *url* against pre-normalized *normalized_hosts*; return ``(url, host)``."""
+    if not isinstance(url, str) or not url:
+        raise SchemaError(
+            "expected a non-empty HTTPS URL",
+            detail=f"got {type(url).__name__}",
+        )
+
+    def _safe_display(expanded: tuple[str, ...] | None = None) -> str:
+        exp = _expand_secrets(normalized_secrets) if expanded is None else expanded
+        return _scrub_bounded_url_expanded(url, exp, _ERROR_DETAIL_LIMIT)
+
+    if len(url) > _MAX_URL_LENGTH:
+        raise SchemaError(
+            "untrusted URL exceeds maximum allowed length",
+            detail=_safe_display(),
+        )
+    if _FORBIDDEN_URL_CHARS_RE.search(url):
+        raise SchemaError(
+            "untrusted URL contains forbidden whitespace, control characters, or backslashes",
+            detail=_safe_display(),
+        )
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError as exc:
+        expanded = _expand_secrets(normalized_secrets)
+        safe_exc = _scrub_bounded_expanded(str(exc), expanded, _ERROR_DETAIL_LIMIT)
+        raise SchemaError(
+            "untrusted URL could not be parsed",
+            detail=f"{_safe_display(expanded)} ({safe_exc})"[:_ERROR_DETAIL_LIMIT],
+        ) from None
+    if parsed.scheme.lower() != "https":
+        raise SchemaError(
+            "untrusted URL must use the https scheme",
+            detail=_safe_display(),
+        )
+    if "@" in parsed.netloc:
+        raise SchemaError(
+            "untrusted URL must not contain embedded credentials",
+            detail=_safe_display(),
+        )
+    if port is not None and port != 443:
+        raise SchemaError(
+            "untrusted URL must use the default HTTPS port",
+            detail=_safe_display(),
+        )
+    if not parsed.netloc.isascii():
+        raise SchemaError(
+            "untrusted URL authority must be ASCII",
+            detail=_safe_display(),
+        )
+    host = (parsed.hostname or "").lower()
+    if host not in normalized_hosts:
+        # DNS hostnames are case-insensitive; lowercase expanded secrets so
+        # uppercase secrets echoed in a rejected hostname still match.
+        lower_secrets = tuple(
+            dict.fromkeys(s.lower() for s in _expand_secrets(normalized_secrets))
+        )
+        safe_host = _scrub_bounded_expanded(host, lower_secrets, 128)
+        raise SchemaError(
+            "untrusted URL host is not in the allowed host list",
+            detail=f"host {safe_host!r} not in {sorted(normalized_hosts)!r}",
+        )
+    if parsed.netloc.lower() not in (host, f"{host}:443"):
+        raise SchemaError(
+            "untrusted URL contains a malformed authority",
+            detail=_safe_display(),
+        )
+    return url, host
+
+
+def validate_https_url(
+    url: str,
+    *,
+    allowed_hosts: Iterable[str],
+    secrets: _SecretsInput = (),
+) -> str:
+    """Validate that *url* is a well-formed ``https://`` URL on an allowlisted host.
+
+    Rejects cleartext schemes, embedded credentials, backslashes, whitespace or
+    control characters, non-ASCII or malformed authorities, non-443/invalid ports,
+    and any host not matching *allowed_hosts* exactly (case-insensitively).
+    """
+    validated_url, _ = _validate_https_url_normalized(
+        url,
+        normalized_hosts=_normalize_allowed_hosts(allowed_hosts),
+        normalized_secrets=_normalize_secrets(secrets),
+    )
+    return validated_url
 
 
 def _require_requests():
@@ -599,6 +811,86 @@ def _retry_after_delay(header: Any, default: float) -> float:
     return float(min(seconds, _MAX_RETRY_AFTER_SECONDS))
 
 
+def _follow_allowed_redirects(
+    lib: Any,
+    method: str,
+    response: Any,
+    current_url: str,
+    current_host: str,
+    *,
+    timeout: float,
+    qps: float,
+    hop_kwargs: dict[str, Any],
+    normalized_hosts: frozenset[str],
+    normalized_secrets: tuple[str, ...],
+    safe_url_fn: Any,
+    expanded_fn: Any,
+) -> Any:
+    """Follow allowlisted HTTPS redirects for GET/HEAD, stripping cross-host credentials."""
+    hops = 0
+    while response.status_code in _REDIRECT_STATUS:
+        status_code = response.status_code
+        resp_headers = response.headers or {}
+        location = resp_headers.get("Location") or resp_headers.get("location")
+        if not isinstance(location, str) or not location.strip():
+            break
+        response.close()
+        hops += 1
+        if hops > _MAX_ALLOWED_REDIRECTS:
+            raise SchemaError(
+                f"too many redirects calling {safe_url_fn()}",
+                detail=f"exceeded {_MAX_ALLOWED_REDIRECTS} redirect hops",
+            )
+        if method.upper() not in ("GET", "HEAD"):
+            raise SchemaError(
+                f"redirect not permitted for {method} {safe_url_fn()}",
+                detail=f"HTTP {status_code} redirect refused",
+            )
+        raw_location = location.strip()
+        if (
+            len(raw_location) > _MAX_URL_LENGTH
+            or raw_location.startswith("///")
+            or _FORBIDDEN_URL_CHARS_RE.search(raw_location)
+        ):
+            raise SchemaError(
+                f"untrusted redirect Location calling {safe_url_fn()}",
+                detail=_scrub_bounded_url_expanded(
+                    raw_location, expanded_fn(), _ERROR_DETAIL_LIMIT
+                ),
+            )
+        try:
+            joined_url = urljoin(current_url, raw_location)
+        except ValueError as exc:
+            expanded = expanded_fn()
+            safe_loc = _scrub_bounded_url_expanded(
+                raw_location, expanded, _ERROR_DETAIL_LIMIT
+            )
+            safe_exc = _scrub_bounded_expanded(str(exc), expanded, _ERROR_DETAIL_LIMIT)
+            raise SchemaError(
+                f"untrusted redirect Location calling {safe_url_fn()}",
+                detail=f"{safe_loc} ({safe_exc})"[:_ERROR_DETAIL_LIMIT],
+            ) from None
+        next_url, next_host = _validate_https_url_normalized(
+            joined_url,
+            normalized_hosts=normalized_hosts,
+            normalized_secrets=normalized_secrets,
+        )
+        for key in ("params", "data", "json"):
+            hop_kwargs.pop(key, None)
+        if next_host != current_host:
+            for key in ("auth", "cookies", "cert"):
+                hop_kwargs.pop(key, None)
+            hop_kwargs["headers"] = {
+                k: v
+                for k, v in hop_kwargs["headers"].items()
+                if str(k).lower() in _SAFE_CROSS_HOST_REDIRECT_HEADERS
+            }
+        current_url, current_host = next_url, next_host
+        _pace(current_url, qps)
+        response = lib.request(method, current_url, timeout=timeout, **hop_kwargs)
+    return response
+
+
 def request(
     method: str,
     url: str,
@@ -611,6 +903,7 @@ def request(
     tolerate_status: frozenset[int] | set[int] | tuple[int, ...] = (),
     max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
     secrets: _SecretsInput = (),
+    allowed_hosts: Iterable[str] | None = None,
     **kwargs: Any,
 ):
     """Perform an HTTP request with pacing and bounded retry.
@@ -625,8 +918,22 @@ def request(
     definitive negative into an apparent outage. Tolerated statuses are
     opt-in per call site so that no ordinary request can swallow one by
     accident.
+
+    When *allowed_hosts* is provided, *url* and every HTTP redirect hop are
+    strictly validated with :func:`validate_https_url` before sending any
+    request.
     """
     normalized_secrets = _normalize_secrets(secrets)
+    normalized_allowed_hosts = (
+        _normalize_allowed_hosts(allowed_hosts) if allowed_hosts is not None else None
+    )
+    initial_host = ""
+    if normalized_allowed_hosts is not None:
+        url, initial_host = _validate_https_url_normalized(
+            url,
+            normalized_hosts=normalized_allowed_hosts,
+            normalized_secrets=normalized_secrets,
+        )
     expanded_cache: tuple[str, ...] | None = None
     safe_url_cache: str | None = None
 
@@ -660,17 +967,37 @@ def request(
     last_detail = ""
     last_status: int | None = None
     kwargs["stream"] = True
+    caller_allow_redirects = kwargs.get("allow_redirects", True)
+    if normalized_allowed_hosts is not None:
+        kwargs["allow_redirects"] = False
 
     # Inject default User-Agent unless the caller supplied one.
-    headers = kwargs.pop("headers", None) or {}
+    headers = dict(kwargs.pop("headers", None) or {})
     headers.setdefault("User-Agent", USER_AGENT)
     kwargs["headers"] = headers
 
     for attempt in range(1, max_attempts + 1):
+        hop_kwargs = dict(kwargs)
+        hop_kwargs["headers"] = dict(headers)
         _pace(url, qps)
         response = None
         try:
-            response = lib.request(method, url, timeout=timeout, **kwargs)
+            response = lib.request(method, url, timeout=timeout, **hop_kwargs)
+            if normalized_allowed_hosts is not None and caller_allow_redirects:
+                response = _follow_allowed_redirects(
+                    lib,
+                    method,
+                    response,
+                    url,
+                    initial_host,
+                    timeout=timeout,
+                    qps=qps,
+                    hop_kwargs=hop_kwargs,
+                    normalized_hosts=normalized_allowed_hosts,
+                    normalized_secrets=normalized_secrets,
+                    safe_url_fn=_safe_url,
+                    expanded_fn=_expanded,
+                )
 
             if (
                 response.status_code == expect_status
@@ -735,7 +1062,7 @@ def request(
                 last_status = response.status_code
                 last_detail = f"HTTP {response.status_code}: {body}"
 
-        except (EndpointError, EndpointUnavailable):
+        except (EndpointError, EndpointUnavailable, SchemaError):
             raise
         except Exception as exc:  # transport-level (connect or stream)
             if response is not None:

@@ -27,6 +27,7 @@
     h1 { color: #2c3e50; font-size: 1.3rem; }
     #viewer-container { width: 100%; display: flex; justify-content: center; }
   </style>
+  <script src="viewer-safe-fetch.js"></script>
 </head>
 <body>
   <h1>Predicted Aligned Error (PAE)</h1>
@@ -53,13 +54,15 @@
 
     if (!filePath) {
       showError('No file specified. Use ?file=path/to/file.pae.json');
+    } else if (!isSafeRelativePath(filePath)) {
+      showError('Invalid file path. Only relative same-origin paths are allowed.');
     } else {
       var fileName = filePath.split('/').pop();
       var baseName = fileName.replace(/\.pae\.json$/i, '');
       document.getElementById('filename').textContent = fileName;
       document.title = 'PAE: ' + escapeHtml(baseName);
 
-      fetch(filePath)
+      fetchSafe(filePath)
         .then(function(r) {
           if (!r.ok) throw new Error('HTTP ' + r.status + ': ' + r.statusText);
           return r.json();

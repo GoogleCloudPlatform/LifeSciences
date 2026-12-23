@@ -27,6 +27,7 @@
     h1 { color: #2c3e50; font-size: 1.3rem; }
     #viewer-container { width: 100%; }
   </style>
+  <script src="viewer-safe-fetch.js"></script>
 </head>
 <body>
   <h1>Tissue Expression</h1>
@@ -59,10 +60,12 @@
 
     if (!filePath) {
       showError('No file specified. Use ?file=path/to/file.tissue.json');
+    } else if (!isSafeRelativePath(filePath)) {
+      showError('Invalid file path. Only relative same-origin paths are allowed.');
     } else {
       document.getElementById('filename').textContent = filePath.split('/').pop();
 
-      fetch(filePath)
+      fetchSafe(filePath)
         .then(function(r) {
           if (!r.ok) throw new Error('HTTP ' + r.status + ': ' + r.statusText);
           return r.json();

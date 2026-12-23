@@ -619,7 +619,9 @@ def test_chembl_pagination() -> None:
 
     with mock.patch("oase.commands.similar.http.get_json") as mock_get:
         mock_get.side_effect = [page1, page2]
-        result = _chembl_paginate("https://example.com/search.json", 10)
+        result = _chembl_paginate(
+            "https://www.ebi.ac.uk/chembl/api/data/similarity/search.json", 10
+        )
         assert len(result) == 3
         assert result[0]["molecule_chembl_id"] == "CHEMBL1"
         assert result[2]["molecule_chembl_id"] == "CHEMBL3"
@@ -640,7 +642,9 @@ def test_chembl_pagination_cap() -> None:
 
     with mock.patch("oase.commands.similar.http.get_json") as mock_get:
         mock_get.return_value = page1
-        result = _chembl_paginate("https://example.com/search.json", 5)
+        result = _chembl_paginate(
+            "https://www.ebi.ac.uk/chembl/api/data/similarity/search.json", 5
+        )
         assert len(result) == 5
     print("  PASS: ChEMBL pagination caps at max_results")
 

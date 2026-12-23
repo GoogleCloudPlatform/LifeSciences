@@ -30,6 +30,7 @@
     .legend-item { display: flex; align-items: center; gap: 0.4rem; }
     .legend-swatch { width: 14px; height: 14px; border-radius: 3px; display: inline-block; }
   </style>
+  <script src="viewer-safe-fetch.js"></script>
 </head>
 <body>
   <h1>Docking Scores</h1>
@@ -59,6 +60,23 @@
       document.getElementById('error').textContent = msg;
     }
 
+    function toFiniteNumber(val) {
+      if (typeof val === 'number') return isFinite(val) ? val : null;
+      if (typeof val === 'string' && val.trim() !== '') {
+        var n = Number(val);
+        return isFinite(n) ? n : null;
+      }
+      return null;
+    }
+
+    function firstFiniteNumber(values) {
+      for (var i = 0; i < values.length; i++) {
+        var n = toFiniteNumber(values[i]);
+        if (n !== null) return n;
+      }
+      return null;
+    }
+
     /* Score banding: semantic colors for docking score ranges */
     function bandColor(score) {
       if (score < -8.0) return '#16a34a';  /* Strong: green */
@@ -77,10 +95,12 @@
 
     if (!filePath) {
       showError('No file specified. Use ?file=path/to/file.docking_result.json');
+    } else if (!isSafeRelativePath(filePath)) {
+      showError('Invalid file path. Only relative same-origin paths are allowed.');
     } else {
       document.getElementById('filename').textContent = filePath.split('/').pop();
 
-      fetch(filePath)
+      fetchSafe(filePath)
         .then(function(r) {
           if (!r.ok) throw new Error('HTTP ' + r.status + ': ' + r.statusText);
           return r.json();
@@ -113,8 +133,8 @@
             return escapeHtml(p.pose_id || p.id || p.mode || ('Pose ' + (i + 1)));
           });
           var affinities = poses.map(function(p) {
-            var a = p.affinity || p.binding_affinity || p.score || p.energy || 0;
-            return typeof a === 'number' ? a : parseFloat(a) || 0;
+            var num = firstFiniteNumber([p.affinity, p.binding_affinity, p.score, p.energy]);
+            return num !== null ? num : 0;
           });
 
           /* Sort by affinity (most negative = best) */
@@ -142,13 +162,14 @@
           }];
 
           /* If RMSD data available, add scatter overlay on secondary axis */
-          var hasRmsd = poses.some(function(p) {
-            return p.rmsd_lb !== undefined || p.rmsd !== undefined;
+          var rmsdValues = poses.map(function(p) {
+            return firstFiniteNumber([p.rmsd_lb, p.rmsd, p.rmsd_ub]);
           });
+          var hasRmsd = rmsdValues.some(function(v) { return v !== null; });
 
           if (hasRmsd) {
             var sortedRmsd = indices.map(function(i) {
-              return poses[i].rmsd_lb || poses[i].rmsd || poses[i].rmsd_ub || null;
+              return rmsdValues[i];
             });
 
             traces.push({

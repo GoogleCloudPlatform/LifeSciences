@@ -29,7 +29,7 @@ from unittest.mock import MagicMock, call, patch
 from urllib.parse import quote
 
 from oase.core import http
-from oase.core.errors import EndpointError, EndpointUnavailable
+from oase.core.errors import EndpointError, EndpointUnavailable, SchemaError
 from oase.core.http import _sanitize_text, _sanitize_url
 
 
@@ -909,6 +909,356 @@ class TestErrorBodySanitization(unittest.TestCase):
                         secrets=bad_secrets,  # type: ignore[arg-type]
                     )
                 mock_lib.request.assert_not_called()
+
+
+class TestHttpsUrlAllowlistAndRedirects(unittest.TestCase):
+    """validate_https_url() and request(..., allowed_hosts=...) block SSRF and HTTP downgrade."""
+
+    def setUp(self):
+        http._network_forbidden = None
+
+    def test_validate_https_url_accepts_allowlisted_host(self):
+        allowed = frozenset({"www.ebi.ac.uk"})
+        self.assertEqual(
+            http.validate_https_url(
+                "https://www.ebi.ac.uk/gwas/rest/api/v2/associations",
+                allowed_hosts=allowed,
+            ),
+            "https://www.ebi.ac.uk/gwas/rest/api/v2/associations",
+        )
+        self.assertEqual(
+            http.validate_https_url(
+                "HTTPS://WWW.EBI.AC.UK:443/chembl/api/data/molecule.json",
+                allowed_hosts=allowed,
+            ),
+            "HTTPS://WWW.EBI.AC.UK:443/chembl/api/data/molecule.json",
+        )
+
+    def test_validate_https_url_rejects_untrusted_schemes_hosts_ports_creds_and_ctrl(
+        self,
+    ):
+        allowed = frozenset({"www.ebi.ac.uk"})
+        bad_urls: list[object] = [
+            None,
+            123,
+            "",
+            "   ",
+            " https://www.ebi.ac.uk/x",
+            "http://www.ebi.ac.uk/gwas/rest/api/v2/associations",
+            "ftp://www.ebi.ac.uk/file",
+            "file:///etc/passwd",
+            "//www.ebi.ac.uk/path",
+            "https://evil.example/path",
+            "https://www.ebi.ac.uk.evil.example/path",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://user:pass@www.ebi.ac.uk/path",
+            "https://user@www.ebi.ac.uk/path",
+            "https://www.ebi.ac.uk:8443/path",
+            "https://www.ebi.ac.uk:99999/path",
+            "https://www.ebi.ac.uk\\@evil.example/path",
+            "https://www.ebi.ac.uk/path\r\nX-Injected: 1",
+            "https://www.ebi.ac.uk/path with space",
+            "https://evil.example[www.ebi.ac.uk]/path",
+            "https://evil.example:8443[www.ebi.ac.uk]/path",
+            "https://[www.ebi.ac.uk]evil.example:443/path",
+            "https://www.ebi.ac.u\u212a/path",
+            "https://www.ebi.ac.uk:/path",
+            "https://www.ebi.ac.uk:0443/path",
+            "https://www.ebi.ac.uk/" + ("a" * 9000),
+        ]
+        for bad in bad_urls:
+            with self.subTest(url=bad):
+                with self.assertRaises(SchemaError) as ctx:
+                    http.validate_https_url(bad, allowed_hosts=allowed)  # type: ignore[arg-type]
+                self.assertNotIn("user:pass", ctx.exception.detail or "")
+                self.assertNotIn("\r", ctx.exception.detail or "")
+                self.assertNotIn("\n", ctx.exception.detail or "")
+
+    def test_request_follows_allowlisted_redirect_and_blocks_cross_origin_or_http(
+        self,
+    ):
+        allowed = frozenset({"www.ebi.ac.uk"})
+        redir = _make_response(
+            status_code=302,
+            headers={"Location": "/gwas/rest/api/v2/associations?page=1"},
+        )
+        ok = _make_response(status_code=200, content=b'{"ok": true}')
+
+        with patch.object(http, "requests") as mock_lib:
+            mock_lib.request.side_effect = [redir, ok]
+            resp = http.request(
+                "GET",
+                "https://www.ebi.ac.uk/gwas/rest/api/v2/associations",
+                qps=0,
+                allowed_hosts=allowed,
+            )
+            self.assertEqual(resp._content, b'{"ok": true}')
+            self.assertEqual(mock_lib.request.call_count, 2)
+            # Each hop disables automatic redirects in requests.
+            for c in mock_lib.request.call_args_list:
+                self.assertIs(c.kwargs.get("allow_redirects"), False)
+            self.assertEqual(
+                mock_lib.request.call_args_list[1].args[1],
+                "https://www.ebi.ac.uk/gwas/rest/api/v2/associations?page=1",
+            )
+
+        # Cross-origin, HTTP-downgrade, and malformed redirects must raise SchemaError
+        # immediately without retrying and close the streamed redirect response cleanly.
+        for bad_loc in (
+            "https://evil.example/steal",
+            "http://www.ebi.ac.uk/downgraded",
+            "http://169.254.169.254/latest/meta-data/",
+            "//evil.example/proto-rel",
+            "///user:demo_pw@evil.example/triple-slash",
+            "https://[bad",
+            "//[bad",
+            "https://www.ebi.ac.uk/tab\tpath",
+            "https://www.ebi.ac.uk/nl\npath",
+            "https://evil.example[www.ebi.ac.uk]/smuggled",
+        ):
+            with self.subTest(location=bad_loc), patch.object(http, "requests") as m:
+                bad_resp = _make_response(
+                    status_code=302, headers={"Location": bad_loc}
+                )
+                m.request.return_value = bad_resp
+                with self.assertRaises(SchemaError):
+                    http.request(
+                        "GET",
+                        "https://www.ebi.ac.uk/start",
+                        qps=0,
+                        max_attempts=3,
+                        allowed_hosts=allowed,
+                    )
+                # SchemaError must fail immediately on attempt 1 (no retry, no hop).
+                self.assertEqual(m.request.call_count, 1)
+                bad_resp.close.assert_called_once()
+
+        # Non-GET redirect and >5 redirects must also fail closed with SchemaError.
+        with patch.object(http, "requests") as mock_lib:
+            mock_lib.request.return_value = _make_response(
+                status_code=302, headers={"Location": "/next"}
+            )
+            with self.assertRaises(SchemaError):
+                http.request(
+                    "POST",
+                    "https://www.ebi.ac.uk/submit",
+                    qps=0,
+                    allowed_hosts=allowed,
+                )
+            self.assertEqual(mock_lib.request.call_count, 1)
+
+        with patch.object(http, "requests") as mock_lib:
+            mock_lib.request.side_effect = [
+                _make_response(status_code=302, headers={"Location": f"/hop/{i}"})
+                for i in range(10)
+            ]
+            with self.assertRaises(SchemaError):
+                http.request(
+                    "GET",
+                    "https://www.ebi.ac.uk/hop/0",
+                    qps=0,
+                    allowed_hosts=allowed,
+                )
+            self.assertEqual(
+                mock_lib.request.call_count, http._MAX_ALLOWED_REDIRECTS + 1
+            )
+
+    def test_allowed_hosts_rejects_bare_strings_and_invalid_collections(self):
+        for bad_hosts in (
+            "www.ebi.ac.uk",
+            b"www.ebi.ac.uk",
+            {"www.ebi.ac.uk": True},
+            [123],
+            42,
+        ):
+            with self.subTest(allowed_hosts=bad_hosts):
+                with self.assertRaises(TypeError):
+                    http.validate_https_url(
+                        "https://www.ebi.ac.uk/api",
+                        allowed_hosts=bad_hosts,  # type: ignore[arg-type]
+                    )
+                with patch.object(http, "requests") as mock_lib:
+                    with self.assertRaises(TypeError):
+                        http.request(
+                            "GET",
+                            "https://www.ebi.ac.uk/api",
+                            qps=0,
+                            allowed_hosts=bad_hosts,  # type: ignore[arg-type]
+                        )
+                    mock_lib.request.assert_not_called()
+
+    def test_validate_https_url_and_request_redact_secrets_on_rejection(self):
+        dummy_val = "demo/aaa+aaa"
+        allowed = frozenset({"www.ebi.ac.uk"})
+
+        # 1. Rejected initial URL (scheme + secret in path/query)
+        with patch.object(http, "requests") as mock_lib:
+            with self.assertRaises(SchemaError) as ctx_init:
+                http.request(
+                    "GET",
+                    f"http://www.ebi.ac.uk/p/{dummy_val}?custom={dummy_val}",
+                    qps=0,
+                    secrets=(dummy_val,),
+                    allowed_hosts=allowed,
+                )
+            mock_lib.request.assert_not_called()
+        self.assertNotIn(dummy_val, ctx_init.exception.detail or "")
+        self.assertIn("<REDACTED>", ctx_init.exception.detail or "")
+
+        # 2. Malformed port ValueError containing secret
+        with self.assertRaises(SchemaError) as ctx_port:
+            http.validate_https_url(
+                f"https://www.ebi.ac.uk:{dummy_val}/path",
+                allowed_hosts=allowed,
+                secrets=(dummy_val,),
+            )
+        self.assertNotIn(dummy_val, ctx_port.exception.detail or "")
+        self.assertIn("<REDACTED>", ctx_port.exception.detail or "")
+
+        # 3. Rejected redirect Location carrying secret
+        with patch.object(http, "requests") as mock_lib:
+            redir = _make_response(
+                status_code=302,
+                headers={"Location": f"https://evil.example/leak/{dummy_val}"},
+            )
+            mock_lib.request.return_value = redir
+            with self.assertRaises(SchemaError) as ctx_redir:
+                http.request(
+                    "GET",
+                    "https://www.ebi.ac.uk/start",
+                    qps=0,
+                    secrets=(dummy_val,),
+                    allowed_hosts=allowed,
+                )
+            redir.close.assert_called_once()
+        self.assertNotIn(dummy_val, ctx_redir.exception.detail or "")
+
+        # 4. Non-HTTP(S) schemes, protocol-relative URLs, multi-slash authority
+        # prefixes, and userinfo with spaces/quotes must strip credentials.
+        for bad_cred_url in (
+            "ftp://user:demo_pw@www.ebi.ac.uk/file",
+            "//user:demo_pw@www.ebi.ac.uk/path",
+            "/\\user:demo_pw@www.ebi.ac.uk/path",
+            "http:///user:demo_pw@www.ebi.ac.uk/path",
+            "http:/user:demo_pw@www.ebi.ac.uk/path",
+            "https:\\user:demo_pw@www.ebi.ac.uk/path",
+            "http:user:demo_pw@www.ebi.ac.uk/path",
+            "///user:demo_pw@www.ebi.ac.uk/path",
+            "/\\/user:demo_pw@www.ebi.ac.uk/path",
+            "https://\t/user:demo_pw@www.ebi.ac.uk/path",
+            "https://user:my demo_pw@www.ebi.ac.uk/path",
+            'https://user:p"demo_pw@www.ebi.ac.uk/path',
+            "data:text/plain,demo_pw",
+        ):
+            with self.subTest(url=bad_cred_url):
+                with self.assertRaises(SchemaError) as ctx_cred:
+                    http.validate_https_url(bad_cred_url, allowed_hosts=allowed)
+                detail = ctx_cred.exception.detail or ""
+                self.assertNotIn("demo_pw", detail)
+                self.assertNotIn("user:", detail)
+
+        # 5. Uppercase secrets echoed in a rejected DNS hostname (any case) must be redacted.
+        mixed_secret = "DemoSecretToken"
+        for host_case in (
+            f"https://{mixed_secret}.evil.example/path",
+            f"https://{mixed_secret.upper()}.evil.example/path",
+            f"https://{mixed_secret.lower()}.evil.example/path",
+        ):
+            with self.subTest(host_case=host_case):
+                with self.assertRaises(SchemaError) as ctx_host:
+                    http.validate_https_url(
+                        host_case,
+                        allowed_hosts=allowed,
+                        secrets=(mixed_secret,),
+                    )
+                detail = ctx_host.exception.detail or ""
+                self.assertNotIn(mixed_secret.lower(), detail.lower())
+                self.assertIn("<REDACTED>", detail)
+
+    def test_redirect_drops_params_and_strips_cross_host_auth_and_preserves_retry_kwargs(
+        self,
+    ):
+        allowed = frozenset({"a.ebi.ac.uk", "b.ebi.ac.uk"})
+        redir_cross = _make_response(
+            status_code=302,
+            headers={"Location": "https://b.ebi.ac.uk/target?page=2"},
+        )
+        ok = _make_response(status_code=200, content=b'{"done": true}')
+
+        with patch.object(http, "requests") as mock_lib, patch("time.sleep"):
+            # Attempt 1: redirects cross-host, then hop 2 fails with 503.
+            # Attempt 2: starts fresh with original params/headers/auth, then succeeds.
+            hop2_503 = _make_response(status_code=503, content=b"busy")
+            mock_lib.request.side_effect = [redir_cross, hop2_503, ok]
+            resp = http.request(
+                "GET",
+                "https://a.ebi.ac.uk/start",
+                qps=0,
+                max_attempts=2,
+                allowed_hosts=allowed,
+                params={"api_key": "demo_key"},
+                auth=("user", "demo_pw"),
+                cookies={"sid": "demo_cookie"},
+                cert=("/tmp/client.pem", "/tmp/client.key"),
+                headers={
+                    "Accept": "application/json",
+                    "Authorization": "Bearer demo_hdr",
+                    "X-API-Key": "demo_xkey",
+                    "X-Api-Secret": "demo_apisec",
+                    "X-Client-Secret": "demo_clisec",
+                    "X-Token": "demo_xtok",
+                    "X-Amz-Security-Token": "demo_amz",
+                    "X-Vault-Token": "demo_vault",
+                    "Private-Token": "demo_priv",
+                    "X-XSRF-Token": "demo_xsrf",
+                    "Host": "a.ebi.ac.uk",
+                    "Cookie": "sid=demo_c",
+                },
+            )
+            self.assertEqual(resp._content, b'{"done": true}')
+            self.assertEqual(mock_lib.request.call_count, 3)
+
+            call1_kw = mock_lib.request.call_args_list[0].kwargs
+            call2_kw = mock_lib.request.call_args_list[1].kwargs
+            call3_kw = mock_lib.request.call_args_list[2].kwargs
+
+            # Hop 1 had original params/auth/cookies/cert/headers.
+            self.assertEqual(call1_kw["params"], {"api_key": "demo_key"})
+            self.assertEqual(call1_kw["auth"], ("user", "demo_pw"))
+            self.assertEqual(call1_kw["cert"], ("/tmp/client.pem", "/tmp/client.key"))
+            self.assertIn("Authorization", call1_kw["headers"])
+
+            # Cross-host hop 2 dropped params/auth/cookies/cert and all non-allowlisted
+            # headers, while keeping Accept and User-Agent.
+            self.assertNotIn("params", call2_kw)
+            self.assertNotIn("auth", call2_kw)
+            self.assertNotIn("cookies", call2_kw)
+            self.assertNotIn("cert", call2_kw)
+            for stripped_hdr in (
+                "Authorization",
+                "X-API-Key",
+                "X-Api-Secret",
+                "X-Client-Secret",
+                "X-Token",
+                "X-Amz-Security-Token",
+                "X-Vault-Token",
+                "Private-Token",
+                "X-XSRF-Token",
+                "Host",
+                "Cookie",
+            ):
+                self.assertNotIn(stripped_hdr, call2_kw["headers"])
+            self.assertEqual(call2_kw["headers"].get("Accept"), "application/json")
+            self.assertIn("User-Agent", call2_kw["headers"])
+
+            # Retry attempt 2 restored original params/auth/cookies/cert/headers.
+            self.assertEqual(call3_kw["params"], {"api_key": "demo_key"})
+            self.assertEqual(call3_kw["auth"], ("user", "demo_pw"))
+            self.assertEqual(call3_kw["cookies"], {"sid": "demo_cookie"})
+            self.assertEqual(call3_kw["cert"], ("/tmp/client.pem", "/tmp/client.key"))
+            self.assertEqual(
+                call3_kw["headers"].get("Authorization"), "Bearer demo_hdr"
+            )
 
 
 if __name__ == "__main__":

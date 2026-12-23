@@ -40,6 +40,7 @@
     .legend-item { display: flex; align-items: center; gap: 0.4rem; }
     .legend-swatch { width: 14px; height: 14px; border-radius: 3px; display: inline-block; }
   </style>
+  <script src="viewer-safe-fetch.js"></script>
 </head>
 <body>
   <h1>Docking Viewer</h1>
@@ -104,6 +105,13 @@
         document.getElementById('error').textContent = msg;
       }
 
+      if ((filePath && !isSafeRelativePath(filePath)) ||
+          (receptorPath && !isSafeRelativePath(receptorPath)) ||
+          (posesPath && !isSafeRelativePath(posesPath))) {
+        showError('Invalid file path. Only relative same-origin paths are allowed.');
+        return;
+      }
+
       if (!receptorPath && !posesPath) {
         showError('No file specified. Use ?receptor=path/to/receptor.pdbqt&poses=path/to/poses.pdbqt or ?file=path/to/file.pdbqt');
         return;
@@ -123,9 +131,9 @@
           pairedPath = dir + stem + '.poses.pdbqt';
         }
 
-        if (!pairedPath) return Promise.resolve(null);
+        if (!pairedPath || !isSafeRelativePath(pairedPath)) return Promise.resolve(null);
 
-        return fetch(pairedPath)
+        return fetchSafe(pairedPath)
           .then(function(r) {
             if (!r.ok) return null;
             return r.text().then(function(text) {
@@ -357,7 +365,7 @@
 
           /* Load receptor if we have a path but haven't fetched yet */
           if (receptorPath && !receptorText) {
-            var receptorResp = await fetch(receptorPath);
+            var receptorResp = await fetchSafe(receptorPath);
             if (!receptorResp.ok) throw new Error('Receptor: HTTP ' + receptorResp.status + ': ' + receptorResp.statusText);
             receptorText = await receptorResp.text();
           }
@@ -370,7 +378,7 @@
 
           /* Load and parse poses if we have a path but haven't fetched yet */
           if (posesPath && !posesText) {
-            var posesResp = await fetch(posesPath);
+            var posesResp = await fetchSafe(posesPath);
             if (!posesResp.ok) throw new Error('Poses: HTTP ' + posesResp.status + ': ' + posesResp.statusText);
             posesText = await posesResp.text();
           }

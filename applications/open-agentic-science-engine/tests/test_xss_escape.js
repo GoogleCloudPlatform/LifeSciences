@@ -541,7 +541,278 @@ test('admet-viewer: does NOT contain unescaped property name pattern in renderGe
 });
 
 // ---------------------------------------------------------------------------
-// 5.  Summary
+// 5.  Shared viewer-safe-fetch.js & viewer integration checks (all 14 viewers)
+// ---------------------------------------------------------------------------
+
+console.log('\n=== viewer-safe-fetch.js — shared helper & all 14 viewers ===');
+
+const SAFE_FETCH_JS = path.join(VIEWERS_DIR, 'viewer-safe-fetch.js');
+const ALL_VIEWERS = fs
+  .readdirSync(VIEWERS_DIR)
+  .filter(f => f.endsWith('.html'))
+  .sort();
+
+function loadSafeFetchHelpers(locationHref, extraGlobals = {}) {
+  const src = fs.readFileSync(SAFE_FETCH_JS, 'utf8');
+  const loc = new URL(locationHref);
+  const fakeWindow = {
+    location: {
+      href: locationHref,
+      protocol: loc.protocol,
+      hostname: loc.hostname,
+      pathname: loc.pathname,
+      origin: loc.protocol === 'file:' ? 'null' : loc.origin,
+    },
+  };
+  const globalNames = ['window', 'URL', ...Object.keys(extraGlobals)];
+  const globalValues = [fakeWindow, URL, ...Object.values(extraGlobals)];
+  return new Function(
+    ...globalNames,
+    `${src}\nreturn { isSafeRelativePath, fetchSafe };`
+  )(...globalValues);
+}
+
+test('found all 14 viewer HTML templates and shared viewer-safe-fetch.js', () => {
+  assert.ok(fs.existsSync(SAFE_FETCH_JS), 'missing viewer-safe-fetch.js');
+  assert.strictEqual(ALL_VIEWERS.length, 14, `Expected 14 viewers, got ${ALL_VIEWERS.length}`);
+});
+
+test('viewer-safe-fetch.js — isSafeRelativePath accepts legitimate relative paths (https, posix file, windows file)', () => {
+  for (const baseHref of [
+    'https://oase.example/site/viewers/admet-viewer.html',
+    'file:///tmp/oase-site/viewers/admet-viewer.html',
+    'file:///D:/oase-site/viewers/admet-viewer.html',
+  ]) {
+    const { isSafeRelativePath } = loadSafeFetchHelpers(baseHref);
+    for (const good of [
+      '../raw/structures/model.cif',
+      '../../raw/structures/model.cif',
+      './data.json',
+      'data.json',
+      'subdir/result.json',
+      '../raw/compounds/aspirin%20v1.json',
+      '../raw/2.5%C3%85.cif',
+      '../raw/%CE%94G.json',
+    ]) {
+      assert.strictEqual(isSafeRelativePath(good), true, `(${baseHref}) rejected valid path: ${good}`);
+    }
+  }
+});
+
+test('viewer-safe-fetch.js — isSafeRelativePath rejects cross-origin, drive-letter, double-encoded, control, and excessive traversal paths', () => {
+  for (const baseHref of [
+    'https://oase.example/site/viewers/admet-viewer.html',
+    'file:///tmp/oase-site/viewers/admet-viewer.html',
+    'file:///D:/oase-site/viewers/admet-viewer.html',
+  ]) {
+    const { isSafeRelativePath } = loadSafeFetchHelpers(baseHref);
+    for (const bad of [
+      '',
+      null,
+      undefined,
+      ' ../raw/a.json',
+      '../raw/a.json ',
+      'https://evil.example/payload.json',
+      'http://evil.example/payload.json',
+      'HTTP://evil.example/payload.json',
+      'javascript:alert(1)',
+      'data:application/json,{}',
+      'file:///etc/passwd',
+      '//evil.example/payload.json',
+      '/etc/passwd',
+      '\\\\evil.example\\share\\x.json',
+      '..\\..\\etc\\passwd',
+      'C:/Windows/win.ini',
+      'C|/Windows/win.ini',
+      'C%7C%2FWindows%2Fwin.ini',
+      '../../../etc/passwd',
+      '../raw/../../etc/passwd',
+      '../raw/a.json?x=1',
+      '../raw/a.json#frag',
+      '../raw/%2e%2e/secret.json',
+      '../raw/%252e%252e/secret.json',
+      '%2e%2e%2f%2e%2e%2f%2e%2e%2fetc%2fpasswd',
+      '../raw/a%5cb.json',
+      '../raw/a%3ab.json',
+      '../raw/a%3fb.json',
+      '../raw/a%23b.json',
+      '../raw/a%7cb.json',
+      '../raw/a%00.json',
+      '../raw/a%85.json',
+      '../raw/a%C2%85.json',
+      '../raw/a\u0085.json',
+      '../raw/bad%zz.json',
+      '../raw/a\n.json',
+      '..',
+      '../..',
+      '.',
+      'raw//a.json',
+      'raw/',
+    ]) {
+      assert.strictEqual(isSafeRelativePath(bad), false, `(${baseHref}) accepted unsafe path: ${String(bad)}`);
+    }
+  }
+});
+
+test('viewer-safe-fetch.js — fetchSafe sets redirect:error, same-origin on https, omits mode on file:, and blocks cross-origin', () => {
+  const httpsCalls = [];
+  const httpsResp = { ok: true, url: 'https://oase.example/site/raw/a.json' };
+  const httpsFetch = (url, opts) => {
+    httpsCalls.push({ url, opts });
+    return {
+      then(cb) {
+        return cb(httpsResp);
+      },
+    };
+  };
+  const { fetchSafe: fsHttps } = loadSafeFetchHelpers(
+    'https://oase.example/site/viewers/admet-viewer.html',
+    { fetch: httpsFetch }
+  );
+  assert.strictEqual(fsHttps('../raw/a.json'), httpsResp);
+  assert.strictEqual(httpsCalls.length, 1);
+  assert.strictEqual(httpsCalls[0].opts.redirect, 'error');
+  assert.strictEqual(httpsCalls[0].opts.mode, 'same-origin');
+
+  const fileCalls = [];
+  const fileResp = { ok: true, url: 'file:///tmp/site/raw/a.json' };
+  const fileFetch = (url, opts) => {
+    fileCalls.push({ url, opts });
+    return {
+      then(cb) {
+        return cb(fileResp);
+      },
+    };
+  };
+  const { fetchSafe: fsFile } = loadSafeFetchHelpers(
+    'file:///tmp/site/viewers/admet-viewer.html',
+    { fetch: fileFetch }
+  );
+  assert.strictEqual(fsFile('../raw/a.json'), fileResp);
+  assert.strictEqual(fileCalls.length, 1);
+  assert.strictEqual(fileCalls[0].opts.redirect, 'error');
+  assert.strictEqual(fileCalls[0].opts.mode, undefined);
+
+  const crossOriginFetch = () => ({
+    then(cb) {
+      return cb({ ok: true, url: 'https://evil.example/payload.json' });
+    },
+  });
+  const { fetchSafe: fsCross } = loadSafeFetchHelpers(
+    'https://oase.example/site/viewers/admet-viewer.html',
+    { fetch: crossOriginFetch }
+  );
+  assert.throws(() => fsCross('../raw/a.json'), /Blocked cross-origin response/);
+
+  const redirectedFetch = () => ({
+    then(cb) {
+      return cb({ ok: true, redirected: true, url: 'https://oase.example/site/raw/a.json' });
+    },
+  });
+  const { fetchSafe: fsRedir } = loadSafeFetchHelpers(
+    'https://oase.example/site/viewers/admet-viewer.html',
+    { fetch: redirectedFetch }
+  );
+  assert.throws(() => fsRedir('../raw/a.json'), /Blocked redirected response/);
+
+  const fileCrossProtoFetch = () => ({
+    then(cb) {
+      return cb({ ok: true, url: 'https://evil.example/payload.json' });
+    },
+  });
+  const { fetchSafe: fsFileCross } = loadSafeFetchHelpers(
+    'file:///tmp/site/viewers/admet-viewer.html',
+    { fetch: fileCrossProtoFetch }
+  );
+  assert.throws(() => fsFileCross('../raw/a.json'), /Blocked cross-origin response/);
+
+  // Direct calls to fetchSafe() with untrusted inputs must reject before calling fetch().
+  for (const baseHref of [
+    'https://oase.example/site/viewers/admet-viewer.html',
+    'file:///tmp/site/viewers/admet-viewer.html',
+  ]) {
+    let fetchInvoked = false;
+    const fakePromise = { reject: err => ({ __rejected: err }) };
+    const { fetchSafe: fsGuarded } = loadSafeFetchHelpers(baseHref, {
+      fetch: () => {
+        fetchInvoked = true;
+        throw new Error('fetch should not be called');
+      },
+      Promise: fakePromise,
+    });
+    for (const badTarget of [
+      'https://evil.example/payload.json',
+      'file:///etc/passwd',
+      'data:application/json,{}',
+      '../../../etc/passwd',
+    ]) {
+      const res = fsGuarded(badTarget);
+      assert.strictEqual(fetchInvoked, false, `fetch() invoked for untrusted path ${badTarget}`);
+      assert.ok(res && res.__rejected instanceof Error, `expected rejected error for ${badTarget}`);
+      assert.match(res.__rejected.message, /Invalid file path/);
+    }
+  }
+});
+
+for (const file of ALL_VIEWERS) {
+  const fp = path.join(VIEWERS_DIR, file);
+
+  test(`${file} — loads viewer-safe-fetch.js, validates paths, and makes no raw fetch() calls`, () => {
+    const src = fs.readFileSync(fp, 'utf8');
+    const helperTagIdx = src.indexOf('<script src="viewer-safe-fetch.js"></script>');
+    assert.ok(helperTagIdx !== -1, `missing <script src="viewer-safe-fetch.js"> in ${file}`);
+    const firstUseIdx = src.indexOf('isSafeRelativePath(');
+    assert.ok(firstUseIdx !== -1, `missing isSafeRelativePath() call in ${file}`);
+    assert.ok(helperTagIdx < firstUseIdx, `viewer-safe-fetch.js must load before use in ${file}`);
+    assert.ok(!/function isSafeRelativePath\(/.test(src), `duplicate isSafeRelativePath definition in ${file}`);
+    assert.ok(!/function fetchSafe\(/.test(src), `duplicate fetchSafe definition in ${file}`);
+    assert.ok(/\bfetchSafe\(/.test(src), `missing fetchSafe() call in ${file}`);
+    const rawFetchCalls = (src.match(/\bfetch\(/g) || []).length;
+    assert.strictEqual(rawFetchCalls, 0, `unexpected raw fetch() call(s) in ${file}: found ${rawFetchCalls}`);
+  });
+}
+
+console.log('\n=== docking-scores-viewer — numeric RMSD coercion ===');
+
+test('docking-scores-viewer: toFiniteNumber and firstFiniteNumber preserve 0, handle aliases, and reject XSS strings', () => {
+  const src = fs.readFileSync(path.join(VIEWERS_DIR, 'docking-scores-viewer.html'), 'utf8');
+  const m = src.match(/(^|\n)([ \t]*)function toFiniteNumber\(val\)\s*\{([\s\S]*?)\n\2\}/);
+  assert.ok(m, 'toFiniteNumber not found in docking-scores-viewer.html');
+  const m2 = src.match(/(^|\n)([ \t]*)function firstFiniteNumber\(values\)\s*\{([\s\S]*?)\n\2\}/);
+  assert.ok(m2, 'firstFiniteNumber not found in docking-scores-viewer.html');
+  const helpers = new Function(
+    `function toFiniteNumber(val) {${m[3]}\n}\n` +
+    `function firstFiniteNumber(values) {${m2[3]}\n}\n` +
+    'return { toFiniteNumber, firstFiniteNumber };'
+  )();
+  const { toFiniteNumber, firstFiniteNumber } = helpers;
+
+  assert.strictEqual(toFiniteNumber(0), 0);
+  assert.strictEqual(toFiniteNumber('0'), 0);
+  assert.strictEqual(toFiniteNumber(-8.75), -8.75);
+  assert.strictEqual(toFiniteNumber('1.42'), 1.42);
+  assert.strictEqual(toFiniteNumber(''), null);
+  assert.strictEqual(toFiniteNumber('   '), null);
+  assert.strictEqual(toFiniteNumber(null), null);
+  assert.strictEqual(toFiniteNumber(undefined), null);
+  assert.strictEqual(toFiniteNumber(NaN), null);
+  assert.strictEqual(toFiniteNumber(Infinity), null);
+  assert.strictEqual(toFiniteNumber('<img src=x onerror=alert(1)>'), null);
+  assert.strictEqual(toFiniteNumber('1.2<svg onload=alert(1)>'), null);
+
+  assert.strictEqual(firstFiniteNumber([0, 1.5]), 0);
+  assert.strictEqual(firstFiniteNumber(['', -8.2]), -8.2);
+  assert.strictEqual(firstFiniteNumber(['<img src=x>', 1.4]), 1.4);
+  assert.strictEqual(firstFiniteNumber([null, undefined, '']), null);
+  assert.strictEqual(firstFiniteNumber(['<img src=x onerror=alert(1)>']), null);
+  assert.ok(
+    !src.includes('poses[i].rmsd_lb || poses[i].rmsd || poses[i].rmsd_ub || null'),
+    'old uncoerced sortedRmsd pattern still present'
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 6.  Summary
 // ---------------------------------------------------------------------------
 
 console.log(`\n${'='.repeat(50)}`);

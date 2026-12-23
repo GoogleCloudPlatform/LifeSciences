@@ -37,6 +37,7 @@
     .legend-item { display: flex; align-items: center; gap: 0.4rem; font-size: 0.85rem; color: #555; }
     .legend-swatch { width: 16px; height: 16px; border-radius: 3px; border: 1px solid rgba(0,0,0,0.1); display: inline-block; }
   </style>
+  <script src="viewer-safe-fetch.js"></script>
 </head>
 <body>
   <h1>Structure Viewer</h1>
@@ -75,6 +76,9 @@
 
     if (!filePath) {
       showError('No file specified. Use ?file=path/to/file.cif');
+      document.getElementById('legend').style.display = 'none';
+    } else if (!isSafeRelativePath(filePath)) {
+      showError('Invalid file path. Only relative same-origin paths are allowed.');
       document.getElementById('legend').style.display = 'none';
     } else {
       document.getElementById('filename').textContent = filePath.split('/').pop();
@@ -175,15 +179,18 @@
       // Try to load pLDDT sidecar
       var plddtPath = filePath.replace(/\.cif$/i, '.plddt.json');
       var plddtData = null;
+      var sidecarPromise = (plddtPath !== filePath && isSafeRelativePath(plddtPath))
+        ? fetchSafe(plddtPath)
+            .then(function(r) { return r.ok ? r.json() : null; })
+            .catch(function() { return null; })
+        : Promise.resolve(null);
 
-      fetch(plddtPath)
-        .then(function(r) { return r.ok ? r.json() : null; })
-        .catch(function() { return null; })
+      sidecarPromise
         .then(function(sidecar) {
           plddtData = sidecar;
 
           // Load the structure file
-          return fetch(filePath)
+          return fetchSafe(filePath)
             .then(function(r) {
               if (!r.ok) throw new Error('HTTP ' + r.status + ': ' + r.statusText);
               return r.text();

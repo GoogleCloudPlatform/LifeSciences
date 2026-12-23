@@ -44,6 +44,7 @@
     h1 { font-size: 1.25rem; margin: 0; padding: 1rem 1.5rem; }
     .filename { color: #555; font-size: 0.9rem; padding: 0 1.5rem 0.5rem; }
   </style>
+  <script src="viewer-safe-fetch.js"></script>
 </head>
 <body>
   <h1>gnomAD Constraint Metrics</h1>
@@ -110,11 +111,13 @@
 
     if (!filePath) {
       showError('No file specified. Use ?file=path/to/file');
+    } else if (!isSafeRelativePath(filePath)) {
+      showError('Invalid file path. Only relative same-origin paths are allowed.');
     } else {
       document.getElementById('filename').textContent = filePath.split('/').pop();
       document.title = filePath.split('/').pop() + ' — Constraint Viewer';
 
-      fetch(filePath)
+      fetchSafe(filePath)
         .then(function(r) {
           if (!r.ok) throw new Error('HTTP ' + r.status + ': ' + r.statusText);
           return r.json();

@@ -67,6 +67,7 @@
     .mode-tree .view-raw { display: none; }
     .mode-tree .view-tree { display: block; }
   </style>
+  <script src="viewer-safe-fetch.js"></script>
 </head>
 <body>
   <div class="filename" id="filename"></div>
@@ -165,11 +166,13 @@
 
     if (!filePath) {
       showError('No file specified. Use ?file=path/to/file');
+    } else if (!isSafeRelativePath(filePath)) {
+      showError('Invalid file path. Only relative same-origin paths are allowed.');
     } else {
       document.getElementById('filename').textContent = filePath.split('/').pop();
       document.title = filePath.split('/').pop() + ' — JSON Viewer';
 
-      fetch(filePath)
+      fetchSafe(filePath)
         .then(function(r) {
           if (!r.ok) throw new Error('HTTP ' + r.status + ': ' + r.statusText);
           return r.text();

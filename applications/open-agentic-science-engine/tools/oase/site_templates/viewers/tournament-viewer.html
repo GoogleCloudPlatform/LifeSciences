@@ -73,6 +73,7 @@
     .win-rate-mid { color: #d97706; }
     .win-rate-low { color: #dc2626; }
   </style>
+  <script src="viewer-safe-fetch.js"></script>
 </head>
 <body>
   <h1>Hypothesis Tournament Rankings</h1>
@@ -277,11 +278,13 @@
     /* ===== Main loader ===== */
     if (!filePath) {
       showError('No file specified. Use ?file=path/to/file');
+    } else if (!isSafeRelativePath(filePath)) {
+      showError('Invalid file path. Only relative same-origin paths are allowed.');
     } else {
       document.getElementById('filename').textContent = filePath.split('/').pop();
       document.title = filePath.split('/').pop() + ' — Tournament Viewer';
 
-      fetch(filePath)
+      fetchSafe(filePath)
         .then(r => {
           if (!r.ok) throw new Error('HTTP ' + r.status + ': ' + r.statusText);
           return r.json();

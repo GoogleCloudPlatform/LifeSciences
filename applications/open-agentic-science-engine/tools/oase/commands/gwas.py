@@ -77,6 +77,8 @@ OPENTARGETS_API = "https://api.platform.opentargets.org/api/v4/graphql"
 
 GWAS_CATALOG_API = "https://www.ebi.ac.uk/gwas/rest/api/v2"
 GWAS_CATALOG_PAGE_SIZE = 500
+_GWAS_ALLOWED_HOSTS: frozenset[str] = frozenset({"www.ebi.ac.uk"})
+_GWAS_MAX_PAGES = 100
 
 # NCBI E-utilities for ClinVar.  When NCBI_API_KEY is set,
 # api_key_suffix() appends it and qps_for_host returns 10 req/s;
@@ -393,20 +395,26 @@ def _fetch_gwas_catalog(symbol: str) -> tuple[bytes, dict[str, Any]]:
     All pages are followed; multi-page responses are stored in the same
     raw-page envelope used by other paginated DDE fetchers.
     """
-    page_url: str | None = (
+    page_url: str | None = http.validate_https_url(
         f"{GWAS_CATALOG_API}/associations"
         f"?mapped_gene={quote(symbol.upper(), safe='')}"
-        f"&extended_geneset=true&page=0&size={GWAS_CATALOG_PAGE_SIZE}"
+        f"&extended_geneset=true&page=0&size={GWAS_CATALOG_PAGE_SIZE}",
+        allowed_hosts=_GWAS_ALLOWED_HOSTS,
     )
     raw_pages: list[bytes] = []
     raw_assocs: list[dict[str, Any]] = []
     visited_urls: set[str] = set()
 
     while page_url:
+        if len(raw_pages) >= _GWAS_MAX_PAGES:
+            raise SchemaError(
+                f"GWAS Catalog pagination exceeded {_GWAS_MAX_PAGES} pages",
+                detail=http.scrub_bounded_url(page_url),
+            )
         if page_url in visited_urls:
             raise SchemaError(
                 "GWAS Catalog pagination returned a repeated next link",
-                detail=page_url,
+                detail=http.scrub_bounded_url(page_url),
             )
         visited_urls.add(page_url)
 
@@ -416,6 +424,7 @@ def _fetch_gwas_catalog(symbol: str) -> tuple[bytes, dict[str, Any]]:
             qps=qps_for_host("www.ebi.ac.uk"),
             timeout=60.0,
             headers={"Accept": "application/json"},
+            allowed_hosts=_GWAS_ALLOWED_HOSTS,
         )
         raw_pages.append(response.content)
         try:
@@ -435,7 +444,11 @@ def _fetch_gwas_catalog(symbol: str) -> tuple[bytes, dict[str, Any]]:
         raw_assocs.extend(page_assocs)
 
         next_link = ((payload.get("_links") or {}).get("next") or {}).get("href")
-        page_url = next_link if isinstance(next_link, str) and next_link else None
+        page_url = (
+            None
+            if next_link is None or next_link == ""
+            else http.validate_https_url(next_link, allowed_hosts=_GWAS_ALLOWED_HOSTS)
+        )
 
     if len(raw_pages) == 1:
         raw = raw_pages[0]

@@ -33,6 +33,7 @@
     .tag-inter { background: #dbeafe; color: #1e40af; }
     .tag-single { background: #f1f5f9; color: #64748b; }
   </style>
+  <script src="viewer-safe-fetch.js"></script>
 </head>
 <body>
   <h1>Contact Map</h1>
@@ -252,10 +253,12 @@
 
     if (!filePath) {
       showError('No file specified. Use ?file=path/to/contacts.json');
+    } else if (!isSafeRelativePath(filePath)) {
+      showError('Invalid file path. Only relative same-origin paths are allowed.');
     } else {
       document.getElementById('filename').textContent = filePath.split('/').pop();
 
-      fetch(filePath)
+      fetchSafe(filePath)
         .then(function(r) {
           if (!r.ok) throw new Error('HTTP ' + r.status + ': ' + r.statusText);
           return r.json();
