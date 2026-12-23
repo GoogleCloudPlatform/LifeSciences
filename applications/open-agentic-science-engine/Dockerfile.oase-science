@@ -86,7 +86,10 @@ RUN set -eux; \
     python -m pip install --no-deps --no-index --no-build-isolation --force-reinstall /tmp/oase-tools-src; \
     cd /; \
     rm -rf /tmp/oase-tools-src; \
-    oase doctor; \
+    tmp_doctor_proj="$(mktemp -d)"; \
+    oase init "${tmp_doctor_proj}"; \
+    OASE_PROJECT="${tmp_doctor_proj}" oase doctor; \
+    rm -rf "${tmp_doctor_proj}"; \
     chmod -R a+rX "${OASE_SCIENCE_PREFIX}"
 
 # Restore non-root user (required by Scion Helm chart PR #7332 runAsNonRoot enforcement).

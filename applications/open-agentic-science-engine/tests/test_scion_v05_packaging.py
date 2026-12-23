@@ -88,6 +88,15 @@ def test_dockerfile_oase_science_non_root_and_prefix() -> None:
         " --force-reinstall /tmp/oase-tools-src;"
     ) in df
     assert df.index("rm -rf /tmp/oase-tools-src") < df.index("oase doctor")
+    assert 'tmp_doctor_proj="$(mktemp -d)"' in df
+    assert 'oase init "${tmp_doctor_proj}"' in df
+    assert 'OASE_PROJECT="${tmp_doctor_proj}" oase doctor;' in df
+    assert df.index('OASE_PROJECT="${tmp_doctor_proj}" oase doctor;') < df.index(
+        'rm -rf "${tmp_doctor_proj}"'
+    )
+    assert df.index('rm -rf "${tmp_doctor_proj}"') < df.index(
+        'chmod -R a+rX "${OASE_SCIENCE_PREFIX}"'
+    )
     assert "ARG GO_VERSION=1.26.1" in df
     assert "--prefix" not in df
     assert "OASE_TOOLS_DIR" not in df
