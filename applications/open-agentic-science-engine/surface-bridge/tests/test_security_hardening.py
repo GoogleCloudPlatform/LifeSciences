@@ -341,9 +341,8 @@ class TestTemplateSourceUrlValidation:
         "good_url",
         [
             project_bootstrap.DEFAULT_OASE_TEMPLATE_SOURCE_URLS[0],
-            "https://github.com/GoogleCloudPlatform/LifeSciences/tree/v1.0.0/applications/open-agentic-science-engine/templates",
-            "https://github.com/googlecloudplatform/lifesciences/tree/main/applications/open-agentic-science-engine/templates",
-            "https://github.com:443/GoogleCloudPlatform/LifeSciences/tree/main/applications/open-agentic-science-engine/templates",
+            f"https://github.com/googlecloudplatform/lifesciences/tree/{project_bootstrap.PINNED_OASE_TEMPLATE_COMMIT}/applications/open-agentic-science-engine/templates",
+            f"https://github.com:443/GoogleCloudPlatform/LifeSciences/tree/{project_bootstrap.PINNED_OASE_TEMPLATE_COMMIT}/applications/open-agentic-science-engine/templates",
         ],
     )
     def test_accepts_trusted_github_oase_template_urls(self, good_url: str) -> None:
@@ -353,6 +352,13 @@ class TestTemplateSourceUrlValidation:
         "bad_url",
         [
             "http://github.com/GoogleCloudPlatform/LifeSciences/tree/main/applications/open-agentic-science-engine/templates",
+            "https://github.com/GoogleCloudPlatform/LifeSciences/tree/main/applications/open-agentic-science-engine/templates",
+            "https://github.com/GoogleCloudPlatform/LifeSciences/tree/v1.0.0/applications/open-agentic-science-engine/templates",
+            "https://github.com/GoogleCloudPlatform/LifeSciences/tree/refs/pull/42/head/applications/open-agentic-science-engine/templates",
+            "https://github.com/GoogleCloudPlatform/LifeSciences/tree/refs/pull/42/merge/applications/open-agentic-science-engine/templates",
+            "https://github.com/GoogleCloudPlatform/LifeSciences/pull/42/files",
+            "https://github.com/GoogleCloudPlatform/LifeSciences/tree/deadbeefdeadbeefdeadbeefdeadbeefdeadbeef/applications/open-agentic-science-engine/templates",
+            f"https://github.com/GoogleCloudPlatform/LifeSciences/tree/{project_bootstrap.PINNED_OASE_TEMPLATE_COMMIT}/applications/other-app/templates",
             "https://evil.example.com/GoogleCloudPlatform/LifeSciences/templates",
             "https://github.com.evil.com/GoogleCloudPlatform/LifeSciences/templates",
             "https://github.com@evil.com/GoogleCloudPlatform/LifeSciences/templates",
@@ -2014,7 +2020,25 @@ class TestAccessControlAndAttributionHardening:
             == []
         )
 
-        body = '{"handoff_id":"HND-1","status":"OPEN"}\n{"handoff_id":"HND-2","status":"RESOLVED"}\n'
+        h1 = oase_collab.build_scientist_handoff_record(
+            from_scientist="alice@example.org",
+            to_scientist="bob@example.org",
+            question="Verify IC50?",
+            handoff_id="HND-1",
+            status="OPEN",
+            project_id=PROJ_A,
+            program_slug="prog-a",
+        )
+        h2 = oase_collab.build_scientist_handoff_record(
+            from_scientist="alice@example.org",
+            to_scientist="bob@example.org",
+            question="Verify IC50?",
+            handoff_id="HND-2",
+            status="RESOLVED",
+            project_id=PROJ_A,
+            program_slug="prog-a",
+        )
+        body = json.dumps(h1) + "\n" + json.dumps(h2) + "\n"
         monkeypatch.setattr(hub_dav, "_dav_get", lambda _url: (200, {}, body))
         recs = hub_dav._dav_read_ndjson(
             PROJ_A, "prog-a", "program-state/scientist-handoffs.ndjson"
@@ -2027,11 +2051,14 @@ class TestAccessControlAndAttributionHardening:
                 PROJ_A, "prog-a", "program-state/scientist-handoffs.ndjson"
             )
 
+        tampered_h1 = {**h1, "question": "FORGED"}
         for bad_body in (
             "<html><head><title>Sign in - Hub</title></head></html>",
             "<html><head><title>404 Not Found</title></head></html>",
-            '{"handoff_id":"HND-1"}\n{torn json',
-            '{"handoff_id":"HND-1"}\n["not-an-object"]\n',
+            json.dumps(h1) + "\n{torn json",
+            json.dumps(h1) + '\n["not-an-object"]\n',
+            '{"handoff_id":"HND-UNSIGNED","status":"OPEN"}\n',
+            json.dumps(tampered_h1) + "\n",
         ):
             monkeypatch.setattr(
                 hub_dav, "_dav_get", lambda _url, b=bad_body: (200, {}, b)
@@ -2051,6 +2078,8 @@ class TestAccessControlAndAttributionHardening:
             question="Verify?",
             handoff_id="HND-RACE",
             status="OPEN",
+            project_id=PROJ_A,
+            program_slug="prog-a",
         )
         res_rec = oase_collab.build_scientist_handoff_record(
             from_scientist="alice@example.org",
@@ -2060,6 +2089,8 @@ class TestAccessControlAndAttributionHardening:
             status="RESOLVED",
             resolution_note="Done first",
             resolved_by="bob@example.org",
+            project_id=PROJ_A,
+            program_slug="prog-a",
         )
         dav_state = {
             "etag": '"v1"',
@@ -2150,6 +2181,8 @@ class TestAccessControlAndAttributionHardening:
             question="Verify?",
             handoff_id="HND-VAL",
             status="OPEN",
+            project_id=PROJ_A,
+            program_slug="prog-a",
         )
         res_rec = oase_collab.build_scientist_handoff_record(
             from_scientist="alice@example.org",
@@ -2159,6 +2192,8 @@ class TestAccessControlAndAttributionHardening:
             status="RESOLVED",
             resolution_note="Done",
             resolved_by="bob@example.org",
+            project_id=PROJ_A,
+            program_slug="prog-a",
         )
         put_headers_seen: list[dict[str, str]] = []
 
@@ -2191,6 +2226,8 @@ class TestAccessControlAndAttributionHardening:
             question="Verify?",
             handoff_id="HND-BADVAL",
             status="OPEN",
+            project_id=PROJ_A,
+            program_slug="prog-a",
         )
         put_calls: list[Any] = []
         monkeypatch.setattr(

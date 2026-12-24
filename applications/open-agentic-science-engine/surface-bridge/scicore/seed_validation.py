@@ -74,8 +74,11 @@ VALID_SEED_MODES = ("hypex", "sciarchitect", "bring_your_own")
 VALID_STAGE_ENTRY_POINTS = ("stage0_hypex", "stage0_verification", "stage1_direct")
 VALID_SPONSOR_GATE_POLICIES = ("manual", "pre-authorized", "budget-gated")
 VALID_HARNESS_CONFIGS = ("claude", "gemini-cli", "antigravity", "codex")
+# Keep in sync with `tools.mcp_server.project_bootstrap.PINNED_OASE_TEMPLATE_COMMIT`.
+# Two-step pin lifecycle: bump to the merged commit SHA after landing manifest updates.
+PINNED_OASE_TEMPLATE_COMMIT = "e385984b7b814d10facf1eb951be0f0b970ae924"
 DEFAULT_OASE_TEMPLATE_SOURCE_URLS = (
-    "https://github.com/GoogleCloudPlatform/LifeSciences/tree/main/applications/open-agentic-science-engine/templates",
+    f"https://github.com/GoogleCloudPlatform/LifeSciences/tree/{PINNED_OASE_TEMPLATE_COMMIT}/applications/open-agentic-science-engine/templates",
 )
 CRITICAL_OASE_TEMPLATES = (
     "research-operations-controller",

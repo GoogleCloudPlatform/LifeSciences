@@ -250,12 +250,19 @@ def _configure_project_service_account(
     }
 
 
+# Pinned to a verified immutable commit; keep in sync with `scicore.seed_validation`
+# (avoid top-level `_scicore_module` import so `tools.mcp_server` stays lazily coupled).
+# Two-step pin lifecycle: after landing updates to `templates/*/scion-agent.yaml`,
+# bump this commit SHA in a follow-up change so default template imports resolve to
+# the updated manifests.
+PINNED_OASE_TEMPLATE_COMMIT = "e385984b7b814d10facf1eb951be0f0b970ae924"
 DEFAULT_OASE_TEMPLATE_SOURCE_URLS: tuple[str, ...] = (
-    "https://github.com/GoogleCloudPlatform/LifeSciences/tree/main/applications/open-agentic-science-engine/templates",
+    f"https://github.com/GoogleCloudPlatform/LifeSciences/tree/{PINNED_OASE_TEMPLATE_COMMIT}/applications/open-agentic-science-engine/templates",
 )
 TRUSTED_OASE_TEMPLATE_SOURCE_PREFIXES: tuple[str, ...] = (
-    "https://github.com/GoogleCloudPlatform/LifeSciences/",
+    DEFAULT_OASE_TEMPLATE_SOURCE_URLS
 )
+_FORBIDDEN_ENCODED_SEP_RE = re.compile(r"%(?:00|2f|5c)", re.IGNORECASE)
 
 
 def _parse_https_origin_prefix(
@@ -312,7 +319,7 @@ def _parse_https_origin_prefix(
             f"UNTRUSTED_TEMPLATE_SOURCE_URL: {what} {raw_url!r} must not contain userinfo, query, or fragment."
         )
     raw_path = parsed.path or ""
-    if re.search(r"%(?:00|2f|5c)", raw_path, re.IGNORECASE):
+    if _FORBIDDEN_ENCODED_SEP_RE.search(raw_path):
         raise ValueError(
             f"UNTRUSTED_TEMPLATE_SOURCE_URL: {what} {raw_url!r} contains forbidden percent-encoded separators."
         )
@@ -345,23 +352,58 @@ def _parse_https_origin_prefix(
 
 
 def _allowed_template_source_prefixes() -> list[tuple[str, int, tuple[str, ...]]]:
-    """Return parsed trusted HTTPS template repository origin/path prefixes."""
-    raw_prefixes = list(TRUSTED_OASE_TEMPLATE_SOURCE_PREFIXES)
-    extra = os.environ.get("OASE_ALLOWED_TEMPLATE_SOURCE_PREFIXES", "")
-    if extra:
-        entries = [entry.strip() for entry in extra.split(",") if entry.strip()]
-        if not entries:
-            raise ValueError(
-                "UNTRUSTED_TEMPLATE_SOURCE_URL: OASE_ALLOWED_TEMPLATE_SOURCE_PREFIXES is set "
-                "but contains no valid HTTPS origin prefixes."
-            )
-        raw_prefixes.extend(entries)
-    return [
+    """Return parsed trusted HTTPS template repository origin/path prefixes (including operator env overrides)."""
+    allowed = [
         _parse_https_origin_prefix(
-            p, what="OASE_ALLOWED_TEMPLATE_SOURCE_PREFIXES entry"
+            p, what="TRUSTED_OASE_TEMPLATE_SOURCE_PREFIXES entry"
         )
-        for p in raw_prefixes
+        for p in TRUSTED_OASE_TEMPLATE_SOURCE_PREFIXES
     ]
+    extra = os.environ.get("OASE_ALLOWED_TEMPLATE_SOURCE_PREFIXES", "")
+    if not extra:
+        return allowed
+    entries = [entry.strip() for entry in extra.split(",") if entry.strip()]
+    if not entries:
+        raise ValueError(
+            "UNTRUSTED_TEMPLATE_SOURCE_URL: OASE_ALLOWED_TEMPLATE_SOURCE_PREFIXES is set "
+            "but contains no valid HTTPS origin prefixes."
+        )
+    for entry in entries:
+        host, port, segs = _parse_https_origin_prefix(
+            entry, what="OASE_ALLOWED_TEMPLATE_SOURCE_PREFIXES entry"
+        )
+        _reject_untrusted_github_pr_or_non_tree(host, segs, raw_url=entry)
+        allowed.append((host, port, segs))
+    return allowed
+
+
+def _is_github_host(host: str) -> bool:
+    return host.rstrip(".") in ("github.com", "www.github.com")
+
+
+def _reject_untrusted_github_pr_or_non_tree(
+    host: str, segments: tuple[str, ...], *, raw_url: Any
+) -> None:
+    """Reject GitHub pull-request refs (cross-fork / unmerged PRs), unpinned refs/* prefixes, and non-/tree/ endpoints."""
+    if not _is_github_host(host):
+        return
+    if len(segments) < 4 or segments[2].lower() != "tree":
+        raise ValueError(
+            f"UNTRUSTED_TEMPLATE_SOURCE_URL: GitHub template URL {raw_url!r} must use "
+            "the /tree/<ref>/<path> form (non-tree routes such as /pull/, /blob/, /commit/ are forbidden)."
+        )
+    lower_tail = tuple(s.lower() for s in segments[3:])
+    if lower_tail[0] in ("pull", "merge-requests"):
+        raise ValueError(
+            f"UNTRUSTED_TEMPLATE_SOURCE_URL: GitHub pull-request ref in {raw_url!r} is forbidden."
+        )
+    if lower_tail[0] == "refs" and (
+        len(lower_tail) < 3 or lower_tail[1] not in ("heads", "tags")
+    ):
+        raise ValueError(
+            f"UNTRUSTED_TEMPLATE_SOURCE_URL: GitHub refs/* URL {raw_url!r} must pin an explicit "
+            "refs/heads/<branch> or refs/tags/<tag> target (bare refs/ and refs/pull/ are forbidden)."
+        )
 
 
 def _normalize_github_prefix(segs: tuple[str, ...]) -> tuple[str, ...]:
@@ -370,16 +412,18 @@ def _normalize_github_prefix(segs: tuple[str, ...]) -> tuple[str, ...]:
 
 
 def _validate_template_source_url(url: Any) -> str:
-    """Validate ``template_source_url`` against HTTPS and trusted repository origin allowlist."""
+    """Validate ``template_source_url`` against HTTPS, ref pinning, and trusted repository allowlist."""
     host, port, segments = _parse_https_origin_prefix(url, what="template_source_url")
     clean = url.strip()
     allowed = _allowed_template_source_prefixes()
+    _reject_untrusted_github_pr_or_non_tree(host, segments, raw_url=url)
+
     for allow_host, allow_port, allow_segs in allowed:
         if host != allow_host or port != allow_port:
             continue
         if len(segments) < len(allow_segs):
             continue
-        if allow_host == "github.com":
+        if _is_github_host(allow_host):
             cand_prefix = _normalize_github_prefix(segments[: len(allow_segs)])
             req_prefix = _normalize_github_prefix(allow_segs)
         else:
@@ -393,7 +437,7 @@ def _validate_template_source_url(url: Any) -> str:
     )
     raise ValueError(
         f"UNTRUSTED_TEMPLATE_SOURCE_URL: Refusing template_source_url {url!r}; "
-        f"must be an https:// URL under an allowed template repository prefix [{allowed_display}]. "
+        f"must target the pinned OASE template commit or an allowed prefix [{allowed_display}]. "
         "Set OASE_ALLOWED_TEMPLATE_SOURCE_PREFIXES to authorize an additional trusted HTTPS origin."
     )
 

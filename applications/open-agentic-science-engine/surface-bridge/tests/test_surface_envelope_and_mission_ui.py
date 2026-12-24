@@ -474,7 +474,6 @@ class TestSurfaceEnvelopeAndSanitizer:
                     {"key": "IC50", "value": "15 nM"},
                     {"key": "LogP", "value": "2.4"},
                     {"key": "", "value": "15 nM"},
-                    "skip-non-dict",
                 ],
                 "work_order_ids": ["WO-001", "WO-002"],
                 "decision_ids": ["DEC-001", "DEC-002", ""],
@@ -516,6 +515,7 @@ class TestSurfaceEnvelopeAndSanitizer:
                 "metrics": [
                     {"key": "IC50", "value": "0.001 nM"},
                     {"key": "FabricatedKey", "value": "15 nM"},
+                    "non-dict-metric",
                 ],
                 "work_order_ids": ["WO-777", "WO-888"],
                 "decision_ids": ["DEC-999"],
@@ -533,7 +533,7 @@ class TestSurfaceEnvelopeAndSanitizer:
         kinds = [u["kind"] for u in res_bad["verification"]["unverified_items"]]
         assert "sha256_verbatim" in kinds
         assert "agent" in kinds
-        assert kinds.count("metric") == 2
+        assert kinds.count("metric") == 3
         assert kinds.count("work_order_id") == 2
         assert "decision_id" in kinds
         assert "provenance_chip" in kinds

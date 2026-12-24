@@ -23,12 +23,16 @@ same tamper-evident record without needing direct admin access to the oase porta
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
+import os
 import re
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
+
+from scicore import figure_waiver
 
 PEER_REVIEW_SCHEMA = "oase.peer-review.v1"
 COSIGN_GATE_SCHEMA = "oase.cosign-gate.v1"
@@ -44,6 +48,18 @@ COLLAB_DAV_PATHS: dict[str, str] = {
     "wetlab_submissions": "program-state/wetlab-submissions.ndjson",
 }
 
+COLLAB_STREAM_SCHEMAS: dict[str, str] = {
+    "peer_reviews": PEER_REVIEW_SCHEMA,
+    "cosign_gates": COSIGN_GATE_SCHEMA,
+    "handoffs": SCIENTIST_HANDOFF_SCHEMA,
+    "notes": SCIENTIST_NOTE_SCHEMA,
+    "wetlab_submissions": WETLAB_SUBMISSION_SCHEMA,
+}
+
+COLLAB_DAV_PATH_SCHEMAS: dict[str, str] = {
+    path: COLLAB_STREAM_SCHEMAS[key] for key, path in COLLAB_DAV_PATHS.items()
+}
+
 VALID_REVIEW_TARGET_KINDS = ("work_order", "decision", "artifact")
 VALID_REVIEW_STANCES = ("COMMENT", "CONCUR", "REQUEST_CHANGES")
 VALID_COSIGN_ACTIONS = ("SIGN", "REQUEST_COSIGN", "DISSENT")
@@ -53,18 +69,190 @@ VALID_HANDOFF_RESOLUTION_STATUSES = ("ACKNOWLEDGED", "RESOLVED")
 
 _MENTION_RE = re.compile(r"@([A-Za-z0-9._+-]+(?:@[A-Za-z0-9.-]+)?)")
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+COLLAB_HMAC_DOMAIN = b"oase.collab-record.hmac-sha256.v1\x00"
+_MAX_COLLAB_HMAC_KEY_BYTES = 4096
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+_KEY_UNSET = object()
 
 
 def _now_utc_iso() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _canonical_sha256(obj: Mapping[str, Any]) -> str:
-    clean = {k: v for k, v in obj.items() if k != "sha256"}
-    blob = json.dumps(
+def _canonical_record_bytes(obj: Mapping[str, Any]) -> bytes:
+    clean = {k: v for k, v in obj.items() if k not in ("sha256", "hmac_sha256")}
+    return json.dumps(
         clean, sort_keys=True, separators=(",", ":"), ensure_ascii=True
     ).encode("utf-8")
-    return hashlib.sha256(blob).hexdigest()
+
+
+def _canonical_sha256(obj: Mapping[str, Any]) -> str:
+    return hashlib.sha256(_canonical_record_bytes(obj)).hexdigest()
+
+
+def _env_truthy(var_name: str) -> bool:
+    return os.environ.get(var_name, "").strip().lower() in _TRUTHY_ENV_VALUES
+
+
+def _env_require_hmac() -> bool:
+    return _env_truthy("OASE_COLLAB_REQUIRE_HMAC")
+
+
+def _env_require_chain() -> bool:
+    return _env_truthy("OASE_COLLAB_REQUIRE_CHAIN")
+
+
+def _resolve_collab_hmac_key(hmac_key: bytes | None = None) -> bytes | None:
+    """Resolve optional shared HMAC key from argument, private `0600` key file, or environment.
+
+    Prefer `OASE_COLLAB_HMAC_KEY_FILE` (validated via `figure_waiver.read_private_file_bytes`)
+    over raw `OASE_COLLAB_HMAC_KEY` environment variables in production.
+    """
+    if hmac_key is not None:
+        if not isinstance(hmac_key, (bytes, bytearray)) or len(hmac_key) < 16:
+            raise ValueError("Collaboration HMAC key must be at least 16 bytes.")
+        return bytes(hmac_key)
+
+    key_file = os.environ.get("OASE_COLLAB_HMAC_KEY_FILE", "").strip()
+    if key_file:
+        source = f"OASE_COLLAB_HMAC_KEY_FILE {key_file}"
+        try:
+            raw = figure_waiver.read_private_file_bytes(
+                key_file,
+                max_bytes=_MAX_COLLAB_HMAC_KEY_BYTES,
+                source=source,
+                migrate_legacy_oase_parent=True,
+            )
+        except OSError as exc:
+            raise ValueError(f"Cannot load {source}: {exc}") from None
+        return figure_waiver.decode_secret_key_bytes(raw, source=source)
+
+    raw_env = os.environ.get("OASE_COLLAB_HMAC_KEY", "").strip()
+    if raw_env:
+        return figure_waiver.decode_secret_key_bytes(
+            raw_env.encode("utf-8"), source="OASE_COLLAB_HMAC_KEY"
+        )
+    return None
+
+
+def _hmac_from_canonical(canonical: bytes, key: bytes) -> str:
+    return hmac.new(key, COLLAB_HMAC_DOMAIN + canonical, hashlib.sha256).hexdigest()
+
+
+def sign_collab_record(
+    rec: dict[str, Any],
+    *,
+    hmac_key: Any = _KEY_UNSET,
+    require_hmac: bool = False,
+    stream_seq: int | None = None,
+    prev_record_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Attach optional stream chain fields, canonical `sha256`, and keyed `hmac_sha256` to *rec*."""
+    if stream_seq is not None:
+        rec["stream_seq"] = int(stream_seq)
+        rec["prev_record_sha256"] = prev_record_sha256
+    if hmac_key is _KEY_UNSET:
+        key = _resolve_collab_hmac_key(None)
+    elif hmac_key is None:
+        key = None
+    else:
+        key = _resolve_collab_hmac_key(hmac_key)
+    if key is None and (require_hmac or _env_require_hmac()):
+        raise ValueError(
+            "Collaboration HMAC signing is required (OASE_COLLAB_REQUIRE_HMAC) "
+            "but no HMAC key is configured."
+        )
+    canonical = _canonical_record_bytes(rec)
+    rec["sha256"] = hashlib.sha256(canonical).hexdigest()
+    if key is not None:
+        rec["hmac_sha256"] = _hmac_from_canonical(canonical, key)
+    else:
+        rec.pop("hmac_sha256", None)
+    return rec
+
+
+def _verify_collab_record_core(
+    rec: Mapping[str, Any],
+    *,
+    key: bytes | None,
+    effective_require_hmac: bool,
+    expected_schema: str | None,
+    expected_project_id: str | None,
+    expected_program_slug: str | None,
+) -> None:
+    if not isinstance(rec, Mapping):
+        raise ValueError(
+            f"Expected collaboration record mapping, got {type(rec).__name__}"
+        )
+    if expected_schema is not None:
+        exp_schema = str(expected_schema).strip()
+        rec_schema = str(rec.get("schema") or "").strip()
+        if not exp_schema or rec_schema != exp_schema:
+            raise ValueError(
+                f"Collaboration record schema mismatch: got {rec_schema!r}, expected {exp_schema!r}."
+            )
+    if expected_project_id is not None:
+        exp_pid = str(expected_project_id).strip()
+        rec_pid = str(rec.get("project_id") or "").strip()
+        if not exp_pid or rec_pid != exp_pid:
+            raise ValueError(
+                f"Collaboration record project_id mismatch: got {rec_pid!r}, expected {exp_pid!r}."
+            )
+    if expected_program_slug is not None:
+        rec_slug = str(rec.get("program_slug") or "").strip()
+        if rec_slug != str(expected_program_slug).strip():
+            raise ValueError(
+                f"Collaboration record program_slug mismatch: got {rec_slug!r}, expected {expected_program_slug!r}."
+            )
+
+    recorded_sha = str(rec.get("sha256") or "").strip().lower()
+    if not _SHA256_HEX_RE.match(recorded_sha):
+        raise ValueError("Collaboration record missing valid 64-hex `sha256` digest.")
+    canonical = _canonical_record_bytes(rec)
+    expected_sha = hashlib.sha256(canonical).hexdigest()
+    if not hmac.compare_digest(recorded_sha, expected_sha):
+        raise ValueError("Collaboration record `sha256` verification failed.")
+
+    raw_hmac = rec.get("hmac_sha256")
+    if key is None:
+        if effective_require_hmac:
+            raise ValueError(
+                "Collaboration HMAC verification required but no HMAC key is configured."
+            )
+        if raw_hmac is not None and str(raw_hmac).strip() != "":
+            raise ValueError(
+                "Collaboration record carries `hmac_sha256` but no HMAC key is configured to verify it."
+            )
+        return
+    recorded_hmac = str(raw_hmac or "").strip().lower()
+    if not _SHA256_HEX_RE.match(recorded_hmac):
+        raise ValueError(
+            "Collaboration record missing valid 64-hex `hmac_sha256` signature."
+        )
+    expected_hmac = _hmac_from_canonical(canonical, key)
+    if not hmac.compare_digest(recorded_hmac, expected_hmac):
+        raise ValueError("Collaboration record `hmac_sha256` verification failed.")
+
+
+def verify_collab_record(
+    rec: Mapping[str, Any],
+    *,
+    hmac_key: bytes | None = None,
+    require_hmac: bool = False,
+    expected_schema: str | None = None,
+    expected_project_id: str | None = None,
+    expected_program_slug: str | None = None,
+) -> None:
+    """Verify canonical `sha256`, stream binding, and keyed `hmac_sha256`; raises ValueError on mismatch."""
+    _verify_collab_record_core(
+        rec,
+        key=_resolve_collab_hmac_key(hmac_key),
+        effective_require_hmac=bool(require_hmac or _env_require_hmac()),
+        expected_schema=expected_schema,
+        expected_project_id=expected_project_id,
+        expected_program_slug=expected_program_slug,
+    )
 
 
 def normalize_scientist_principal(raw: Any) -> str:
@@ -87,11 +275,76 @@ def extract_mentions(text: str) -> list[str]:
     return seen
 
 
+def _verify_stream_chain_link(
+    obj: Mapping[str, Any], *, record_idx: int, prev_sha: str | None
+) -> None:
+    seq_val = obj.get("stream_seq")
+    if (
+        isinstance(seq_val, bool)
+        or not isinstance(seq_val, int)
+        or seq_val != record_idx
+    ):
+        raise ValueError(
+            f"Collaboration stream chain sequence mismatch: got {seq_val!r}, "
+            f"expected {record_idx}."
+        )
+    rec_prev = obj.get("prev_record_sha256")
+    if record_idx == 1:
+        if rec_prev is not None:
+            raise ValueError(
+                "Collaboration stream chain broken at record 1: "
+                "expected prev_record_sha256=None."
+            )
+    elif rec_prev != prev_sha:
+        raise ValueError(
+            f"Collaboration stream chain broken at record {record_idx}: "
+            "prev_record_sha256 mismatch (possible deletion or reordering)."
+        )
+
+
 def parse_ndjson_records(
-    raw_text: str, *, strict: bool = False
+    raw_text: str,
+    *,
+    strict: bool = True,
+    verify_integrity: bool = False,
+    hmac_key: Any = _KEY_UNSET,
+    require_hmac: bool = False,
+    expected_schema: str | None = None,
+    expected_project_id: str | None = None,
+    expected_program_slug: str | None = None,
+    require_chain: bool = False,
 ) -> list[dict[str, Any]]:
-    """Parses NDJSON lines deterministically; raises on malformed lines when *strict* is True."""
+    """Parses NDJSON lines fail-closed by default, with optional per-record digest/stream/chain/HMAC verification."""
+    should_verify = bool(
+        verify_integrity
+        or require_hmac
+        or require_chain
+        or (hmac_key is not _KEY_UNSET and hmac_key is not None)
+        or expected_schema is not None
+        or expected_project_id is not None
+        or expected_program_slug is not None
+    )
+    effective_require_hmac = bool(
+        require_hmac or (should_verify and _env_require_hmac())
+    )
+    effective_require_chain = bool(
+        require_chain
+        or effective_require_hmac
+        or (should_verify and _env_require_chain())
+    )
+    if not should_verify:
+        resolved_key: bytes | None = None
+    elif hmac_key is _KEY_UNSET:
+        resolved_key = _resolve_collab_hmac_key(None)
+    elif hmac_key is None:
+        resolved_key = None
+    else:
+        resolved_key = _resolve_collab_hmac_key(hmac_key)
+
     out: list[dict[str, Any]] = []
+    chain_active = effective_require_chain
+    prev_sha: str | None = None
+    record_idx = 0
     for lineno, ln in enumerate(str(raw_text or "").splitlines(), start=1):
         s = ln.strip()
         if not s:
@@ -104,13 +357,41 @@ def parse_ndjson_records(
                     f"Malformed NDJSON record at line {lineno}: {exc}"
                 ) from exc
             continue
-        if isinstance(obj, dict):
-            out.append(obj)
-        elif strict:
-            raise ValueError(
-                f"Malformed NDJSON record at line {lineno}: expected JSON object, "
-                f"got {type(obj).__name__}"
-            )
+        if not isinstance(obj, dict):
+            if strict:
+                raise ValueError(
+                    f"Malformed NDJSON record at line {lineno}: expected JSON object, "
+                    f"got {type(obj).__name__}"
+                )
+            continue
+        next_idx = record_idx + 1
+        next_chain_active = chain_active or (
+            "stream_seq" in obj or "prev_record_sha256" in obj
+        )
+        if should_verify:
+            try:
+                _verify_collab_record_core(
+                    obj,
+                    key=resolved_key,
+                    effective_require_hmac=effective_require_hmac,
+                    expected_schema=expected_schema,
+                    expected_project_id=expected_project_id,
+                    expected_program_slug=expected_program_slug,
+                )
+                if next_chain_active:
+                    _verify_stream_chain_link(
+                        obj, record_idx=next_idx, prev_sha=prev_sha
+                    )
+            except ValueError as exc:
+                if strict:
+                    raise ValueError(
+                        f"Tampered or unverified NDJSON record at line {lineno}: {exc}"
+                    ) from exc
+                continue
+        record_idx = next_idx
+        chain_active = next_chain_active
+        prev_sha = str(obj.get("sha256") or "").strip().lower() or None
+        out.append(obj)
     return out
 
 
@@ -159,8 +440,7 @@ def build_peer_review_record(
         "program_slug": program_slug,
         "timestamp_utc": timestamp_utc or _now_utc_iso(),
     }
-    rec["sha256"] = _canonical_sha256(rec)
-    return rec
+    return sign_collab_record(rec)
 
 
 def build_cosign_gate_record(
@@ -223,8 +503,7 @@ def build_cosign_gate_record(
         "program_slug": program_slug,
         "timestamp_utc": timestamp_utc or _now_utc_iso(),
     }
-    rec["sha256"] = _canonical_sha256(rec)
-    return rec
+    return sign_collab_record(rec)
 
 
 UNASSIGNED_COSIGN_ROLE = "unassigned"
@@ -422,8 +701,7 @@ def build_scientist_handoff_record(
         "program_slug": program_slug,
         "timestamp_utc": timestamp_utc or _now_utc_iso(),
     }
-    rec["sha256"] = _canonical_sha256(rec)
-    return rec
+    return sign_collab_record(rec)
 
 
 HANDOFF_ALLOWED_TRANSITIONS: dict[str, tuple[str, ...]] = {
@@ -512,8 +790,7 @@ def build_scientist_note_record(
         "program_slug": program_slug,
         "timestamp_utc": timestamp_utc or _now_utc_iso(),
     }
-    rec["sha256"] = _canonical_sha256(rec)
-    return rec
+    return sign_collab_record(rec)
 
 
 def sanitize_wetlab_filename(filename: str) -> str:
@@ -570,7 +847,7 @@ def build_wetlab_submission_record(
         "program_slug": program_slug,
         "timestamp_utc": timestamp_utc or _now_utc_iso(),
     }
-    rec["sha256"] = _canonical_sha256(rec)
+    sign_collab_record(rec)
     return rec, rel_dav_path, raw_bytes
 
 
@@ -703,6 +980,7 @@ def build_collaboration_bundle(
     notes: Sequence[Mapping[str, Any]] = (),
     wetlab_submissions: Sequence[Mapping[str, Any]] = (),
     decision_log: Sequence[Mapping[str, Any]] = (),
+    integrity_errors: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Assembles the unified `collaboration` object attached to every Mission Control snapshot."""
     norm_reviews = [dict(r) for r in peer_reviews or [] if isinstance(r, Mapping)]
@@ -738,4 +1016,5 @@ def build_collaboration_bundle(
         "wetlab_submissions": norm_wetlab,
         "audit_trail": audit_trail,
         "scientists": scientists,
+        "integrity_errors": dict(integrity_errors or {}),
     }

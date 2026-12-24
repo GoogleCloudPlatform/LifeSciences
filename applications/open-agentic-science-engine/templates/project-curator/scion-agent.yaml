@@ -18,5 +18,5 @@ agent_instructions: agents.md
 system_prompt: system-prompt.md
 
 skills:
-  - uri: "https://github.com/GoogleCloudPlatform/LifeSciences/tree/main/applications/open-agentic-science-engine/skills/artifact-conventions"
-  - uri: "https://github.com/GoogleCloudPlatform/LifeSciences/tree/main/applications/open-agentic-science-engine/skills/site-generation"
+  - uri: "https://github.com/GoogleCloudPlatform/LifeSciences/tree/e385984b7b814d10facf1eb951be0f0b970ae924/applications/open-agentic-science-engine/skills/artifact-conventions"
+  - uri: "https://github.com/GoogleCloudPlatform/LifeSciences/tree/e385984b7b814d10facf1eb951be0f0b970ae924/applications/open-agentic-science-engine/skills/site-generation"

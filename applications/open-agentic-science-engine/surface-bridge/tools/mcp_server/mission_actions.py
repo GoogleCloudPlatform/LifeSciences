@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from tools.mcp_server.hub_dav import (
+    NdjsonIntegrityError,
     _dav_append_ndjson,
     _dav_compare_and_append_ndjson,
     _dav_mkcol_recursive,
@@ -590,6 +591,60 @@ def _action_export_bench_package(args: dict[str, Any], action: str) -> dict[str,
     }
 
 
+_LEGACY_ELN_STAGING_DIR_NAMES: frozenset[str] = frozenset(
+    {"oase-mission-pane", "staged_drafts", "_eln_sop_inputs"}
+)
+
+
+def _write_inline_sop_input(base_dir: Path, sop_md: str) -> Path:
+    """Write inline SOP markdown exclusively (0600) inside a pinned ``_eln_sop_inputs`` dir."""
+    fw_mod = _scicore_module("figure_waiver")
+    draft_src_dir = base_dir / "_eln_sop_inputs"
+    ts_compact = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    sop_name = f"experiment-sop-{ts_compact}-{secrets.token_hex(3)}.md"
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    with fw_mod.pinned_dir(
+        draft_src_dir,
+        create=True,
+        mode=0o700,
+        require_private_leaf=True,
+        migrate_legacy_dir_names=_LEGACY_ELN_STAGING_DIR_NAMES,
+    ) as (src_dir_fd, pinned_src_dir):
+        stage_src = pinned_src_dir / sop_name
+        sop_fd = -1
+        created_sop = False
+        try:
+            if src_dir_fd is not None:
+                sop_fd = os.open(sop_name, open_flags, 0o600, dir_fd=src_dir_fd)
+            else:
+                sop_fd = os.open(str(stage_src), open_flags, 0o600)
+            created_sop = True
+            if hasattr(os, "fchmod"):
+                os.fchmod(sop_fd, 0o600)
+            with os.fdopen(sop_fd, "w", encoding="utf-8") as sop_fh:
+                sop_fd = -1
+                sop_fh.write(sop_md)
+            created_sop = False
+            return stage_src
+        except BaseException:
+            # Close fd before unlink so Windows can remove a partially created file.
+            if sop_fd >= 0:
+                os.close(sop_fd)
+                sop_fd = -1
+            if created_sop:
+                try:
+                    if src_dir_fd is not None:
+                        os.unlink(sop_name, dir_fd=src_dir_fd)
+                    else:
+                        os.unlink(stage_src)
+                except OSError:
+                    pass
+            raise
+        finally:
+            if sop_fd >= 0:
+                os.close(sop_fd)
+
+
 def _action_sync_to_eln_draft(args: dict[str, Any], action: str) -> dict[str, Any]:
     user_email = _resolve_authenticated_user_email()
     attributed_principal = f"user:{user_email}"
@@ -634,41 +689,22 @@ def _action_sync_to_eln_draft(args: dict[str, Any], action: str) -> dict[str, An
                     and str(fetched_sop.get("markdown") or "").strip()
                 ):
                     sop_md = str(fetched_sop["markdown"])
-                    if not raw_sdir and not raw_cdir:
-                        raw_sdir = str(
-                            (
-                                Path(_home_dir())
-                                / ".local"
-                                / "share"
-                                / "oase-mission-pane"
-                                / "staged_drafts"
-                            )
-                            .expanduser()
-                            .resolve()
-                        )
         if sop_md.strip():
-            base_dir = (
-                Path(raw_sdir).resolve()
-                if raw_sdir
-                else (
-                    Path(raw_cdir).resolve() / "staged_drafts"
-                    if raw_cdir
-                    else (
-                        Path(_home_dir())
-                        / ".local"
-                        / "share"
-                        / "oase-mission-pane"
-                        / "staged_drafts"
-                    ).resolve()
+            fw_mod = _scicore_module("figure_waiver")
+            if raw_sdir:
+                base_dir = fw_mod._abs_no_resolve(raw_sdir)
+            elif raw_cdir:
+                base_dir = fw_mod._abs_no_resolve(raw_cdir) / "staged_drafts"
+            else:
+                base_dir = fw_mod._abs_no_resolve(
+                    Path(_home_dir())
+                    / ".local"
+                    / "share"
+                    / "oase-mission-pane"
+                    / "staged_drafts"
                 )
-            )
-            draft_src_dir = base_dir / "_eln_sop_inputs"
-            draft_src_dir.mkdir(parents=True, exist_ok=True)
-            ts_compact = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-            stage_src = (
-                draft_src_dir / f"experiment-sop-{ts_compact}-{secrets.token_hex(3)}.md"
-            )
-            stage_src.write_text(sop_md, encoding="utf-8")
+                raw_sdir = str(base_dir)
+            stage_src = _write_inline_sop_input(base_dir, sop_md)
             if not draft_fmt:
                 draft_fmt = "markdown_dossier"
         else:
@@ -1694,6 +1730,8 @@ def _select_cosign_actor_role(
                 }
                 existing_pending = list(existing_stage.get("pending_roles") or ())
                 existing_req = list(existing_stage.get("required_roles") or ())
+        except NdjsonIntegrityError:
+            raise
         except Exception:
             pass
 
@@ -1773,10 +1811,13 @@ def _action_cosign_stage_gate(args: dict[str, Any], action: str) -> dict[str, An
         rec,
     )
     bundle = _fetch_collaboration_bundle_optional(resolved_pid, program_slug)
+    integrity_errors = dict(bundle.get("integrity_errors") or {})
     stage_quorum = (bundle.get("cosign_gates") or {}).get(rec["stage_id"]) or {}
     dispatch_res = None
-    if collab_mod.is_verified_cosign_role(effective_actor_role) and (
-        stage_quorum.get("quorum_met") or rec["action"] == "DISSENT"
+    if (
+        not integrity_errors.get("cosign_gates")
+        and collab_mod.is_verified_cosign_role(effective_actor_role)
+        and (stage_quorum.get("quorum_met") or rec["action"] == "DISSENT")
     ):
         wire = (
             f"[OASE COSIGN_GATE_{rec['action']}]\n"
@@ -1808,6 +1849,7 @@ def _action_cosign_stage_gate(args: dict[str, Any], action: str) -> dict[str, An
         "action": action,
         "record": rec,
         "stage_quorum": stage_quorum,
+        "integrity_errors": integrity_errors,
         "dav_path": dav_path,
         "dispatch": dispatch_res,
     }
@@ -2023,9 +2065,7 @@ def _action_submit_wetlab_result(args: dict[str, Any], action: str) -> dict[str,
             f"WebDAV PUT failed for wet-lab upload {full_upload_rel!r} (HTTP {st_put}): {put_out[:300]}"
         )
     rec["artifact_dav_path"] = full_upload_rel
-    rec["sha256"] = collab_mod._canonical_sha256(
-        {k: v for k, v in rec.items() if k != "sha256"}
-    )
+    collab_mod.sign_collab_record(rec)
     dav_log_path = _dav_append_ndjson(
         resolved_pid,
         clean_slug,
@@ -2093,6 +2133,12 @@ def _action_export_scientist_audit_trail(
     bundle = _fetch_collaboration_bundle_optional(
         resolved_pid, program_slug, decision_log=dec_entries
     )
+    integrity_errors = dict(bundle.get("integrity_errors") or {})
+    if integrity_errors:
+        raise RuntimeError(
+            "COLLAB_INTEGRITY_ERROR: Refusing to export scientist audit trail while "
+            f"collaboration streams failed integrity verification: {integrity_errors}"
+        )
     trail, scientists = collab_mod.build_scientist_audit_trail(
         peer_reviews=bundle.get("peer_reviews") or [],
         cosign_gates=bundle.get("cosign_records") or [],

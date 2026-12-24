@@ -29,6 +29,7 @@ from scicore.surface_envelope import (
     ROSTER_STATES,
     _base_wo,
     _clean_agent_name,
+    _events_to_corpus,
     _infer_message_severity,
     _map_runtime_agent_state,
     _normalize_dav_rel_path,
@@ -1031,6 +1032,8 @@ def build_mission_control_snapshot(
             selected_project_name = pname
 
     events_tail = _parse_events_ndjson_lines(events_ndjson_lines or [])
+    events_corpus = _events_to_corpus(events_tail)
+    known_events_arg = (events_corpus,) if events_corpus else None
 
     known_agent_names: set[str] = set()
     for ag in agents or []:
@@ -1051,7 +1054,9 @@ def build_mission_control_snapshot(
             sanitize_human_view(
                 env_copy,
                 known_agents=known_agent_names if known_agent_names else None,
-                known_events=events_tail,
+                known_events=known_events_arg,
+                expected_project_id=selected_project_id,
+                expected_program_slug=program_slug,
             )
             envelopes.append(env_copy)
             continue
@@ -1085,7 +1090,9 @@ def build_mission_control_snapshot(
         sanitize_human_view(
             env_item,
             known_agents=known_agent_names if known_agent_names else None,
-            known_events=events_tail,
+            known_events=known_events_arg,
+            expected_project_id=selected_project_id,
+            expected_program_slug=program_slug,
         )
         envelopes.append(env_item)
 

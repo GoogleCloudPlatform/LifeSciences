@@ -1058,10 +1058,30 @@ def test_mcp_security_xml_cli_gateway_dav_stage_and_ndjson_concurrency(
     )
 
     # 6. Recursive MKCOL + optimistic concurrency retry on HTTP 412 in _dav_append_ndjson
+    from scicore import oase_collab
+
     monkeypatch.setenv("SCION_HUB_URL", "https://hub.example.org")
     mkcols: list[str] = []
     put_headers: list[dict[str, str]] = []
-    state = {"etag": '"v1"', "body": '{"seq": 1}\n', "conflicts_left": 1}
+    n1 = oase_collab.build_scientist_note_record(
+        author="alice@example.org",
+        body="note 1",
+        project_id="proj-1",
+        program_slug="prog-a",
+    )
+    n2 = oase_collab.build_scientist_note_record(
+        author="bob@example.org",
+        body="note 2",
+        project_id="proj-1",
+        program_slug="prog-a",
+    )
+    n3 = oase_collab.build_scientist_note_record(
+        author="carol@example.org",
+        body="note 3",
+        project_id="proj-1",
+        program_slug="prog-a",
+    )
+    state = {"etag": '"v1"', "body": json.dumps(n1) + "\n", "conflicts_left": 1}
 
     monkeypatch.setattr(
         sms, "_dav_mkcol", lambda url, timeout=None: mkcols.append(url) or 201
@@ -1082,14 +1102,14 @@ def test_mcp_security_xml_cli_gateway_dav_stage_and_ndjson_concurrency(
         if state["conflicts_left"] > 0:
             state["conflicts_left"] -= 1
             state["etag"] = '"v2"'
-            state["body"] = '{"seq": 1}\n{"seq": 2}\n'
+            state["body"] = json.dumps(n1) + "\n" + json.dumps(n2) + "\n"
             return 412, "Precondition Failed"
         state["body"] = content_bytes.decode("utf-8")
         return 204, ""
 
     monkeypatch.setattr(sms, "_dav_put", fake_put)
     rel_written = sms._dav_append_ndjson(
-        "proj-1", "prog-a", "program-state/scientist-notes.ndjson", {"seq": 3}
+        "proj-1", "prog-a", "program-state/scientist-notes.ndjson", n3
     )
     assert rel_written == "prog-a/program-state/scientist-notes.ndjson"
     assert len(mkcols) == 2

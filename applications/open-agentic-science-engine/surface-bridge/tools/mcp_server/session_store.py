@@ -16,9 +16,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import importlib
 import json
 import os
 import re
+import stat
 import sys
 import threading
 import time
@@ -29,6 +32,17 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from tools.mcp_server._path_bootstrap import (
+    is_safe_env_scicore_dir as _is_safe_env_scicore_dir,
+)
+from tools.mcp_server._path_bootstrap import (
+    sys_path_insert_index_before_site as _sys_path_insert_index_before_site,
+)
+
+_PKG_DIR = os.path.dirname(os.path.realpath(__file__))
+_TOOLS_DIR = os.path.dirname(_PKG_DIR)
+_REPO_ROOT = os.path.dirname(_TOOLS_DIR)
 
 
 def _env_seconds(var: str, default: float) -> float | None:
@@ -96,7 +110,16 @@ def _sanitize_local_token(raw: str, *, what: str) -> str:
 # while each individual chat session is locked to at most one Scion Hub project.
 _SESSION_BINDINGS_LOCK = threading.RLock()
 _SESSION_BINDINGS: dict[str, dict[str, Any]] = {}
-_SESSION_BINDINGS_STAT: dict[str, tuple[int, int, int]] = {}
+_SESSION_BINDINGS_STAT: dict[str, tuple[int, int, int, int, int, int]] = {}
+# Non-None sentinel for legacy disk-backed bindings so cross-process deletion still evicts
+# the in-memory cache while `bind_session_project` migrates writes to the canonical hashed path.
+_LEGACY_DISK_STAT: tuple[int, int, int, int, int, int] = (-1, -1, -1, -1, -1, -1)
+
+
+def _session_stat_key(st: os.stat_result) -> tuple[int, int, int, int, int, int]:
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, st.st_mode, st.st_uid)
+
+
 _RESOLVED_PROJECT_NAMES: dict[str, str] = {}
 _PROJECTS_LIST_CACHE_TTL_S = 60.0
 _PROJECTS_LIST_CACHE_LOCK = threading.Lock()
@@ -528,36 +551,72 @@ def _resolve_session_id(args: dict[str, Any] | None = None) -> str:
     return f"stdio-pid-{os.getpid()}"
 
 
-def _session_state_dir() -> str | None:
-    explicit = os.environ.get("SCION_SESSION_STATE_DIR", "").strip()
+def _oase_config_subdir(env_var: str, default_subdir: str) -> str | None:
+    """Resolve an operator-private OASE config subdirectory (``none``/``0``/``false``/``off`` disables)."""
+    explicit = os.environ.get(env_var, "").strip()
     if explicit.lower() in ("none", "0", "false", "off"):
         return None
     if explicit:
-        return explicit
-    cfg_home = os.environ.get("XDG_CONFIG_HOME", "").strip() or os.path.join(
-        _home_dir(), ".config"
-    )
-    return os.path.join(cfg_home, "oase", "sessions")
+        return os.path.abspath(os.path.expanduser(explicit))
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    cfg_home = os.path.expanduser(xdg) if xdg else os.path.join(_home_dir(), ".config")
+    return os.path.abspath(os.path.join(cfg_home, "oase", default_subdir))
+
+
+def _session_state_dir() -> str | None:
+    return _oase_config_subdir("SCION_SESSION_STATE_DIR", "sessions")
+
+
+def _legacy_session_file_stem(session_id: str) -> str | None:
+    """Pre-hash legacy filename stem (``<safe_sid>``), or ``None`` if unsafe or colliding with ``.relay``."""
+    try:
+        safe = _sanitize_local_token(session_id, what="session_id")
+    except ValueError:
+        return None
+    if not safe or safe.startswith(".") or safe.endswith(".relay"):
+        return None
+    return safe
+
+
+def _session_file_stem(session_id: str) -> str:
+    """Collision-free filename stem for *session_id* (prevents separator and '.relay' collisions)."""
+    safe = _sanitize_local_token(session_id, what="session_id")
+    cleaned = session_id.strip()
+    prefix = safe.strip("._")[:48] or "session"
+    digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:16]
+    return f"{prefix}--{digest}"
 
 
 def _session_state_file(session_id: str, *, create_dir: bool = False) -> str | None:
     state_dir = _session_state_dir()
     if not state_dir:
         return None
+    root = Path(os.path.abspath(os.path.expanduser(state_dir)))
     if create_dir:
-        state_path = Path(state_dir)
-        ensure_dir = _scicore_module("platform_config").ensure_private_dir
-        if state_path.parent.name == "oase":
-            # Python's makedirs(..., mode=0o700) only applies mode to the leaf,
-            # leaving a newly created intermediate `oase/` dir 0775 under umask 0002.
-            ensure_dir(state_path.parent)
-        ensure_dir(state_path)
-    elif not os.path.isdir(state_dir):
-        return None
-    safe_sid = _sanitize_local_token(session_id, what="session_id")
-    root = Path(state_dir).resolve()
-    target = (root / f"{safe_sid}.json").resolve()
-    if target == root or not target.is_relative_to(root):
+        fw = _scicore_module("figure_waiver")
+        try:
+            with fw.pinned_dir(
+                root,
+                create=True,
+                mode=0o700,
+                require_private_leaf=True,
+                migrate_legacy_oase_parent=True,
+            ):
+                pass
+        except OSError as exc:
+            raise ValueError(
+                f"Untrusted or symlinked session state directory {root}: {exc}"
+            ) from None
+    else:
+        try:
+            lst = os.lstat(root)
+        except OSError:
+            return None
+        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+            return None
+    stem = _session_file_stem(session_id)
+    target = root / f"{stem}.json"
+    if target.parent != root:
         raise ValueError(f"Invalid session_id path: {session_id!r}")
     return str(target)
 
@@ -572,9 +631,87 @@ def _session_relay_file(session_id: str, *, create_dir: bool = False) -> str | N
     return sfile + ".relay.json"
 
 
+def _unlink_regular_in_pinned_dir(
+    dir_fd: int | None, pinned_root: Path, fname: str, euid: int | None
+) -> None:
+    try:
+        if dir_fd is not None:
+            st = os.stat(fname, dir_fd=dir_fd, follow_symlinks=False)
+        else:
+            st = os.lstat(pinned_root / fname)
+    except OSError:
+        return
+    if not stat.S_ISREG(st.st_mode):
+        return
+    if euid is not None and st.st_uid not in (0, euid):
+        return
+    try:
+        if dir_fd is not None:
+            os.unlink(fname, dir_fd=dir_fd)
+        else:
+            os.unlink(pinned_root / fname)
+    except OSError:
+        pass
+
+
+def _unlink_session_state_files(
+    state_dir: str,
+    *,
+    stem: str | None = None,
+    legacy_stem: str | None = None,
+    expected_session_id: str | None = None,
+) -> None:
+    """Unlink regular session JSON files inside a pinned, owner-verified state directory."""
+    euid = os.geteuid() if hasattr(os, "geteuid") else None
+    fw = _scicore_module("figure_waiver")
+    try:
+        with fw.pinned_dir(
+            state_dir,
+            create=False,
+            require_private_leaf=True,
+            migrate_legacy_oase_parent=True,
+        ) as (dir_fd, pinned_root):
+            if stem is not None:
+                targets: Sequence[str] = (f"{stem}.json", f"{stem}.relay.json")
+            else:
+                entries = (
+                    os.listdir(dir_fd)
+                    if dir_fd is not None
+                    else os.listdir(pinned_root)
+                )
+                targets = [
+                    fname
+                    for fname in entries
+                    if not fname.startswith(".") and fname.endswith(".json")
+                ]
+            for fname in targets:
+                _unlink_regular_in_pinned_dir(dir_fd, pinned_root, fname, euid)
+            # For single-session resets, clean up legacy `<safe_sid>.json`/`.relay.json`
+            # ONLY when the file's recorded `session_id` matches `expected_session_id`.
+            if legacy_stem and legacy_stem != stem and expected_session_id:
+                for legacy_fname in (
+                    f"{legacy_stem}.json",
+                    f"{legacy_stem}.relay.json",
+                ):
+                    loaded, _st = fw.read_json_from_pinned_dir(
+                        dir_fd, legacy_fname, dir_path=pinned_root
+                    )
+                    if (
+                        isinstance(loaded, dict)
+                        and str(loaded.get("session_id") or "").strip()
+                        == expected_session_id
+                    ):
+                        _unlink_regular_in_pinned_dir(
+                            dir_fd, pinned_root, legacy_fname, euid
+                        )
+    except OSError:
+        pass
+
+
 def reset_session_bindings(session_id: str | None = None) -> None:
     """Clears in-memory (and state-dir) chat session project bindings."""
     with _SESSION_BINDINGS_LOCK:
+        state_dir = _session_state_dir()
         if session_id is None:
             _SESSION_BINDINGS.clear()
             _SESSION_BINDINGS_STAT.clear()
@@ -587,24 +724,27 @@ def reset_session_bindings(session_id: str | None = None) -> None:
                 _SESSION_RAW_IO_CACHE.clear()
             with _PROJECT_CTRL_FLAVOR_LOCK:
                 _PROJECT_CTRL_FLAVOR_CACHE.clear()
-            state_dir = _session_state_dir()
-            if state_dir and os.path.isdir(state_dir):
-                for fname in os.listdir(state_dir):
-                    if fname.endswith(".json"):
-                        try:
-                            os.remove(os.path.join(state_dir, fname))
-                        except OSError:
-                            pass
+            if state_dir:
+                _unlink_session_state_files(state_dir)
             return
+        clean_sid = session_id.strip()
         _SESSION_BINDINGS.pop(session_id, None)
         _SESSION_BINDINGS_STAT.pop(session_id, None)
-        for path_fn in (_session_state_file, _session_relay_file):
-            sfile = path_fn(session_id)
-            if sfile and os.path.exists(sfile):
-                try:
-                    os.remove(sfile)
-                except OSError:
-                    pass
+        if clean_sid != session_id:
+            _SESSION_BINDINGS.pop(clean_sid, None)
+            _SESSION_BINDINGS_STAT.pop(clean_sid, None)
+        if not state_dir:
+            return
+        try:
+            stem = _session_file_stem(clean_sid)
+        except ValueError:
+            return
+        _unlink_session_state_files(
+            state_dir,
+            stem=stem,
+            legacy_stem=_legacy_session_file_stem(clean_sid),
+            expected_session_id=clean_sid,
+        )
 
 
 def get_session_binding(
@@ -614,37 +754,104 @@ def get_session_binding(
     """Returns the bound project/program record for `session_id`, or `None` if unbound."""
     sid = (session_id or "").strip() or _resolve_session_id(args)
     with _SESSION_BINDINGS_LOCK:
-        sfile = _session_state_file(sid)
-        disk_stat: tuple[int, int, int] | None = None
-        if sfile and os.path.exists(sfile):
-            try:
-                st = os.stat(sfile)
-                disk_stat = (st.st_mtime_ns, st.st_ino, st.st_size)
-            except OSError:
-                disk_stat = None
-        cached = _SESSION_BINDINGS.get(sid)
-        cached_stat = _SESSION_BINDINGS_STAT.get(sid)
-        if sfile and disk_stat is None and cached_stat is not None:
+
+        def _evict() -> None:
             _SESSION_BINDINGS.pop(sid, None)
             _SESSION_BINDINGS_STAT.pop(sid, None)
+
+        state_dir = _session_state_dir()
+        cached = _SESSION_BINDINGS.get(sid)
+        cached_stat = _SESSION_BINDINGS_STAT.get(sid)
+        if not state_dir:
+            return dict(cached) if cached is not None else None
+
+        try:
+            canonical_stem = _session_file_stem(sid)
+        except ValueError:
+            _evict()
             return None
-        if (
-            sfile
-            and disk_stat is not None
-            and (cached is None or cached_stat is None or disk_stat != cached_stat)
-        ):
+        canonical_fname = f"{canonical_stem}.json"
+        candidates = [canonical_fname]
+        legacy_stem = _legacy_session_file_stem(sid)
+        if legacy_stem and legacy_stem != canonical_stem:
+            candidates.append(f"{legacy_stem}.json")
+
+        fw = _scicore_module("figure_waiver")
+        root = Path(os.path.abspath(os.path.expanduser(state_dir)))
+        dir_fd: int | None = None
+        try:
             try:
-                with open(sfile, encoding="utf-8") as f:
-                    loaded = json.load(f)
-                if isinstance(loaded, dict) and loaded.get("project_id"):
+                dir_fd, pinned_root = fw.open_pinned_dir(
+                    root,
+                    create=False,
+                    require_private_leaf=True,
+                    migrate_legacy_oase_parent=True,
+                )
+            except FileNotFoundError:
+                if cached_stat is not None:
+                    _evict()
+                    return None
+                return dict(cached) if cached is not None else None
+            except OSError:
+                _evict()
+                return None
+
+            euid = os.geteuid() if hasattr(os, "geteuid") else None
+            found_any = False
+            for cand_fname in candidates:
+                is_canonical = cand_fname == canonical_fname
+                try:
+                    if dir_fd is not None:
+                        lst = os.stat(cand_fname, dir_fd=dir_fd, follow_symlinks=False)
+                    else:
+                        lst = os.lstat(pinned_root / cand_fname)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    _evict()
+                    return None
+
+                found_any = True
+                if (
+                    not stat.S_ISREG(lst.st_mode)
+                    or (euid is not None and lst.st_uid not in (0, euid))
+                    or (os.name == "posix" and (lst.st_mode & 0o022))
+                ):
+                    _evict()
+                    return None
+
+                disk_stat = _session_stat_key(lst)
+                if is_canonical and cached is not None and cached_stat == disk_stat:
+                    return dict(cached)
+
+                loaded, st = fw.read_json_from_pinned_dir(
+                    dir_fd, cand_fname, dir_path=pinned_root
+                )
+                if (
+                    isinstance(loaded, dict)
+                    and st is not None
+                    and loaded.get("project_id")
+                    and str(loaded.get("session_id") or "").strip() == sid
+                ):
                     _SESSION_BINDINGS[sid] = dict(loaded)
-                    _SESSION_BINDINGS_STAT[sid] = disk_stat
+                    _SESSION_BINDINGS_STAT[sid] = (
+                        _session_stat_key(st) if is_canonical else _LEGACY_DISK_STAT
+                    )
                     return dict(loaded)
-            except (OSError, ValueError):
-                pass
-        if cached is not None:
-            return dict(cached)
-        return None
+                if is_canonical:
+                    _evict()
+                    return None
+
+            if not found_any:
+                if cached_stat is not None:
+                    _evict()
+                    return None
+                return dict(cached) if cached is not None else None
+            _evict()
+            return None
+        finally:
+            if dir_fd is not None:
+                os.close(dir_fd)
 
 
 def _detect_session_surface(session_id: str) -> str:
@@ -756,7 +963,6 @@ def bind_session_project(
                 updated["updated_at"] = now_iso
             else:
                 needs_disk_write = False
-            _SESSION_BINDINGS[sid] = updated
         else:
             updated = {
                 "session_id": sid,
@@ -770,43 +976,54 @@ def bind_session_project(
                 "last_inbound_cursor_at": now_iso,
                 "delivered_message_ids": [],
             }
-            _SESSION_BINDINGS[sid] = updated
 
-        sfile = _session_state_file(sid, create_dir=True)
-        if sfile and (needs_disk_write or not os.path.exists(sfile)):
-            try:  # Created 0600 (O_EXCL temp + rename), never chmod-ed after the fact
-                _scicore_module("figure_waiver").write_private_json(sfile, updated)
-                st = os.stat(sfile)
-                _SESSION_BINDINGS_STAT[sid] = (st.st_mtime_ns, st.st_ino, st.st_size)
-            except OSError:
-                pass
+        if needs_disk_write or _SESSION_BINDINGS_STAT.get(sid) in (
+            None,
+            _LEGACY_DISK_STAT,
+        ):
+            sfile = _session_state_file(sid, create_dir=True)
+            if sfile:
+                try:  # Created 0600 (O_EXCL temp + rename), never chmod-ed after the fact
+                    st = _scicore_module("figure_waiver").write_private_json(
+                        sfile, updated
+                    )
+                except OSError as exc:
+                    raise ValueError(
+                        f"Failed to persist session binding at {sfile}: {exc}"
+                    ) from None
+                _SESSION_BINDINGS_STAT[sid] = _session_stat_key(st)
+            _SESSION_BINDINGS[sid] = updated
+        else:
+            _SESSION_BINDINGS[sid] = updated
         return dict(updated)
 
 
 def _scicore_module(name: str):
-    """`scicore.<name>`, searching env `SCION_SCICORE_PATH`, colocated `scicore_pkg`, and checkout `scicore`."""
-    pkg_dir = os.path.dirname(os.path.realpath(__file__))
-    tools_dir = os.path.dirname(pkg_dir)
-    repo_root = os.path.dirname(tools_dir)
-    candidates = []
+    """`scicore.<name>`, inserting verified env `SCION_SCICORE_PATH`, colocated `scicore_pkg`, or checkout `scicore` after stdlib."""
+    full_name = f"scicore.{name}"
+    existing = sys.modules.get(full_name)
+    if existing is not None:
+        return existing
+    candidates: list[str] = []
     env_scicore = os.environ.get("SCION_SCICORE_PATH", "").strip()
     if env_scicore:
-        candidates.append(os.path.expanduser(env_scicore))
+        safe_env = _is_safe_env_scicore_dir(env_scicore)
+        if safe_env:
+            candidates.append(safe_env)
     candidates.extend(
         [
-            os.path.join(tools_dir, "scicore_pkg"),
-            os.path.join(repo_root, "scicore_pkg"),
-            repo_root,
-            os.path.join(repo_root, "packages", "scicore"),
+            os.path.join(_TOOLS_DIR, "scicore_pkg"),
+            os.path.join(_REPO_ROOT, "scicore_pkg"),
+            _REPO_ROOT,
+            os.path.join(_REPO_ROOT, "packages", "scicore"),
         ]
     )
     for cand in candidates:
-        if os.path.isdir(os.path.join(cand, "scicore")) and cand not in sys.path:
-            sys.path.insert(0, cand)
+        if os.path.isfile(os.path.join(cand, "scicore", "__init__.py")):
+            if cand not in sys.path:
+                sys.path.insert(_sys_path_insert_index_before_site(), cand)
             break
-    import importlib
-
-    return importlib.import_module(f"scicore.{name}")
+    return importlib.import_module(full_name)
 
 
 def _oase_client_module():
@@ -844,8 +1061,8 @@ def _collect_local_staged_drafts(args: dict[str, Any]) -> list[dict[str, Any]]:
     else:
         env_dir = os.environ.get("OASE_DRAFT_STAGING_DIR", "").strip()
         if env_dir:
-            staging_path = Path(env_dir).expanduser().resolve()
-    if staging_path is None or not staging_path.is_dir():
+            staging_path = _scicore_module("figure_waiver")._abs_no_resolve(env_dir)
+    if staging_path is None:
         return []
     ds_mod = _scicore_module("draft_staging")
     return ds_mod.list_staged_drafts(str(staging_path))

@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -28,17 +29,23 @@ import threading
 import time
 import urllib.parse
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None  # type: ignore[assignment]
 
 from tools.mcp_server import facade_override
 from tools.mcp_server.session_store import (
     _PROJECT_CTRL_FLAVOR_CACHE,
     _PROJECT_CTRL_FLAVOR_LOCK,
     _RUN_FILE_RE,
+    _SHA256_HEX_RE,
     AUTH_TOKEN_S,
     SERVICE_CALL_S,
     _dav_staged_cache_dir,
@@ -49,6 +56,7 @@ from tools.mcp_server.session_store import (
     _hub_url,
     _is_safe_project_id,
     _oase_client_module,
+    _oase_config_subdir,
     _populate_projects_cache,
     _resolve_session_id,
     _resolve_session_program_slug,
@@ -61,6 +69,10 @@ from tools.mcp_server.session_store import (
     _validate_cli_identifier,
     get_session_binding,
 )
+
+
+class NdjsonIntegrityError(RuntimeError):
+    """Raised when a WebDAV NDJSON stream fails parse, digest/HMAC, chain, or watermark checks."""
 
 
 def _normalize_resolved_bin(resolved: str | None) -> str | None:
@@ -140,6 +152,8 @@ def _ensure_host_env(*, require_hub_url: bool = True) -> dict[str, str]:
     if local_bin not in path_parts:
         path_parts.insert(0, local_bin)
     env["PATH"] = os.pathsep.join(path_parts)
+    # Never expose bridge-internal collaboration HMAC secrets to spawned CLI tools.
+    env.pop("OASE_COLLAB_HMAC_KEY", None)
     return env
 
 
@@ -1180,20 +1194,46 @@ def _dav_append_ndjson_impl(
     attempts = max(1, int(max_attempts))
     last_status = 0
     last_out = ""
+    collab_mod = _scicore_module("oase_collab")
+    stream_schema = _expected_collab_schema_for_path(collab_mod, full_rel)
+    norm_program_slug = str(program_slug or "").strip()
+    effective_require_validator = bool(require_validator or stream_schema is not None)
+    resolved_hmac_key: Any = collab_mod._KEY_UNSET
+    if stream_schema is not None:
+        try:
+            resolved_hmac_key = collab_mod._resolve_collab_hmac_key()
+        except ValueError as exc:
+            raise NdjsonIntegrityError(
+                f"NDJSON integrity/parse failure in {full_rel!r}: {exc}"
+            ) from exc
     for _ in range(attempts):
         st_get, hdrs, body = _dav_get(target_url)
         if st_get == 200:
             existing_records = (
-                _parse_dav_ndjson_strict(body, full_rel=full_rel)
-                if record_builder is not None
+                _parse_dav_ndjson_strict(
+                    body,
+                    full_rel=full_rel,
+                    expected_project_id=project_id,
+                    expected_program_slug=norm_program_slug,
+                    hmac_key=resolved_hmac_key,
+                )
+                if body
                 else []
             )
+            if stream_schema is not None:
+                _check_and_advance_collab_watermark(
+                    project_id,
+                    full_rel,
+                    existing_records,
+                )
             existing = (body.rstrip("\n") + "\n") if body else ""
             extra_headers = _dav_concurrency_headers(
-                hdrs, full_rel=full_rel, require_validator=require_validator
+                hdrs, full_rel=full_rel, require_validator=effective_require_validator
             )
         elif st_get == 404:
             existing_records = []
+            if stream_schema is not None:
+                _check_and_advance_collab_watermark(project_id, full_rel, None)
             existing = ""
             extra_headers = {"If-None-Match": "*"}
         else:
@@ -1202,6 +1242,19 @@ def _dav_append_ndjson_impl(
             )
         rec = record_builder(existing_records) if record_builder is not None else record
         assert rec is not None
+        if stream_schema is not None:
+            prev_sha = (
+                str(existing_records[-1].get("sha256") or "").strip().lower() or None
+                if existing_records
+                else None
+            )
+            rec = dict(rec)
+            collab_mod.sign_collab_record(
+                rec,
+                hmac_key=resolved_hmac_key,
+                stream_seq=len(existing_records) + 1,
+                prev_record_sha256=prev_sha,
+            )
         if st_get == 404 and not mkcol_done and parent_rel:
             _dav_mkcol_recursive(project_id, parent_rel)
             mkcol_done = True
@@ -1214,6 +1267,10 @@ def _dav_append_ndjson_impl(
             extra_headers=extra_headers,
         )
         if st_put in (200, 201, 204):
+            if stream_schema is not None:
+                _check_and_advance_collab_watermark(
+                    project_id, full_rel, rec, post_commit=True
+                )
             return full_rel, rec
         last_status, last_out = st_put, put_out
         if st_put == 412:
@@ -1235,8 +1292,13 @@ def _dav_append_ndjson(
     *,
     max_attempts: int = 5,
 ) -> str:
-    """Appends one canonical JSON line to a campaign WebDAV NDJSON file with optimistic concurrency."""
-    full_rel, _ = _dav_append_ndjson_impl(
+    """Appends one canonical JSON line to a campaign WebDAV NDJSON file with optimistic concurrency.
+
+    For collaboration streams, updates *record* in place with the committed chain
+    and signature fields (``stream_seq``, ``prev_record_sha256``, ``sha256``,
+    and optional ``hmac_sha256``).
+    """
+    full_rel, committed = _dav_append_ndjson_impl(
         project_id,
         program_slug,
         rel_path,
@@ -1245,25 +1307,322 @@ def _dav_append_ndjson(
         require_validator=False,
         mkcol_before_get=True,
     )
+    if committed is not record:
+        record.clear()
+        record.update(committed)
     return full_rel
 
 
-def _parse_dav_ndjson_strict(body: str, *, full_rel: str) -> list[dict[str, Any]]:
-    """Strictly parses a WebDAV NDJSON body, rejecting HTML error pages and malformed lines."""
+_COLLAB_WATERMARK_LOCK = threading.Lock()
+_HMAC_KEY_UNSET = object()
+
+
+def _collab_watermark_dir() -> str | None:
+    """Dedicated private `0700` directory for host-local collaboration stream watermarks."""
+    return _oase_config_subdir("OASE_COLLAB_WATERMARK_DIR", "collab_watermarks")
+
+
+def _collab_watermark_file(project_id: str | None = None) -> str | None:
+    wm_dir = _collab_watermark_dir()
+    if not wm_dir:
+        return None
+    if project_id:
+        shard = hashlib.sha256(str(project_id).encode("utf-8")).hexdigest()[:16]
+        return os.path.join(wm_dir, f".collab-wm--{shard}.json")
+    return os.path.join(wm_dir, ".collab-watermarks.json")
+
+
+def _extract_stream_tip(
+    tip_or_records: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
+) -> tuple[int, str]:
+    if not tip_or_records:
+        return 0, ""
+    last = tip_or_records if isinstance(tip_or_records, Mapping) else tip_or_records[-1]
+    raw_seq = last.get("stream_seq")
+    if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq > 0:
+        return raw_seq, str(last.get("sha256") or "").strip().lower()
+    return 0, ""
+
+
+def _parse_watermark_entry(entry: Any, *, full_rel: str) -> tuple[int, str]:
+    if not isinstance(entry, dict):
+        raise NdjsonIntegrityError(
+            f"NDJSON integrity/parse failure: malformed watermark entry for {full_rel!r}."
+        )
+    raw_seq = entry.get("stream_seq")
+    raw_tip = entry.get("tip_sha256")
+    if (
+        isinstance(raw_seq, bool)
+        or not isinstance(raw_seq, int)
+        or raw_seq <= 0
+        or not isinstance(raw_tip, str)
+        or not _SHA256_HEX_RE.match(raw_tip)
+    ):
+        raise NdjsonIntegrityError(
+            f"NDJSON integrity/parse failure: malformed watermark entry for {full_rel!r}."
+        )
+    return raw_seq, raw_tip
+
+
+def _watermark_ancestry_matches(
+    tip_or_records: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
+    *,
+    prev_seq: int,
+    prev_tip: str,
+    obs_seq: int,
+) -> bool:
+    """Verify that an advancing stream still includes ``(prev_seq, prev_tip)`` in its history."""
+    if not tip_or_records:
+        return False
+    if isinstance(tip_or_records, Mapping):
+        if obs_seq != prev_seq + 1:
+            return False
+        rec_prev = str(tip_or_records.get("prev_record_sha256") or "").strip().lower()
+        return rec_prev == prev_tip
+    if len(tip_or_records) < prev_seq:
+        return False
+    anc = tip_or_records[prev_seq - 1]
+    anc_seq = anc.get("stream_seq")
+    anc_sha = str(anc.get("sha256") or "").strip().lower()
+    return (
+        not isinstance(anc_seq, bool)
+        and isinstance(anc_seq, int)
+        and anc_seq == prev_seq
+        and anc_sha == prev_tip
+    )
+
+
+def _check_and_advance_collab_watermarks(
+    project_id: str,
+    observations: Sequence[
+        tuple[str, Mapping[str, Any] | Sequence[Mapping[str, Any]] | None]
+    ],
+    *,
+    post_commit: bool = False,
+) -> dict[str, str]:
+    """Verify and advance host-local monotonic stream-tip watermarks in one cross-process locked batch.
+
+    Returns a mapping ``{full_rel: error_message}`` for any stream whose tip regressed
+    or diverged. Raises :class:`NdjsonIntegrityError` if the host watermark file or its
+    storage directory is corrupt, oversized, symlinked, untrusted, or cannot be persisted.
+    """
+    if not observations:
+        return {}
+    wfile = _collab_watermark_file(project_id)
+    if not wfile:
+        collab_mod = _scicore_module("oase_collab")
+        if collab_mod._env_require_chain() or collab_mod._env_require_hmac():
+            raise NdjsonIntegrityError(
+                "NDJSON integrity/parse failure: host collaboration watermarks cannot be "
+                "disabled while OASE_COLLAB_REQUIRE_CHAIN or OASE_COLLAB_REQUIRE_HMAC is active."
+            )
+        return {}
+    try:
+        hub_base = _hub_url()
+    except Exception:
+        hub_base = ""
+    fw = _scicore_module("figure_waiver")
+    wpath = fw._abs_no_resolve(wfile)
+    euid = os.geteuid() if hasattr(os, "geteuid") else None
+    violations: dict[str, str] = {}
+
+    with _COLLAB_WATERMARK_LOCK:
+        dir_fd: int | None = None
+        lock_fd = -1
+        try:
+            try:
+                dir_fd, pinned_parent = fw.open_pinned_dir(
+                    wpath.parent,
+                    create=True,
+                    mode=0o700,
+                    require_private_leaf=True,
+                    migrate_legacy_oase_parent=True,
+                )
+            except OSError as exc:
+                raise NdjsonIntegrityError(
+                    f"NDJSON integrity/parse failure: host collaboration watermark directory "
+                    f"untrusted or unwritable ({exc})."
+                ) from exc
+
+            if fcntl is not None:
+                lock_name = f"{wpath.name}.lock"
+                lock_flags = (
+                    os.O_CREAT
+                    | os.O_RDWR
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0)
+                )
+                try:
+                    if dir_fd is not None:
+                        lock_fd = os.open(lock_name, lock_flags, 0o600, dir_fd=dir_fd)
+                    else:
+                        lock_fd = os.open(
+                            str(pinned_parent / lock_name), lock_flags, 0o600
+                        )
+                    lst = os.fstat(lock_fd)
+                    if not stat.S_ISREG(lst.st_mode):
+                        raise OSError(
+                            f"Watermark lockfile is not a regular file: {lock_name}"
+                        )
+                    if euid is not None and lst.st_uid not in (0, euid):
+                        raise OSError(
+                            f"Watermark lockfile has untrusted owner: {lock_name}"
+                        )
+                    if os.name == "posix" and (lst.st_mode & 0o022):
+                        raise OSError(
+                            f"Watermark lockfile has overly permissive mode: {lock_name}"
+                        )
+                    if (
+                        os.name == "posix"
+                        and euid is not None
+                        and lst.st_uid == euid
+                        and (lst.st_mode & 0o077)
+                        and hasattr(os, "fchmod")
+                    ):
+                        os.fchmod(lock_fd, 0o600)
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                except OSError as exc:
+                    raise NdjsonIntegrityError(
+                        f"NDJSON integrity/parse failure: cannot lock host collaboration "
+                        f"watermark file ({exc})."
+                    ) from exc
+
+            try:
+                loaded, _st = fw.read_json_from_pinned_dir(
+                    dir_fd, wpath.name, dir_path=pinned_parent, strict=True
+                )
+            except (OSError, ValueError) as exc:
+                raise NdjsonIntegrityError(
+                    f"NDJSON integrity/parse failure: host collaboration watermark file "
+                    f"unreadable or tampered ({exc})."
+                ) from exc
+            marks = dict(loaded) if isinstance(loaded, dict) else {}
+            dirty = False
+            for full_rel, tip_or_records in observations:
+                obs_seq, obs_tip = _extract_stream_tip(tip_or_records)
+                stream_key = f"{hub_base}|{project_id}|{full_rel}"
+                prev_seq = 0
+                if stream_key in marks:
+                    prev_seq, prev_tip = _parse_watermark_entry(
+                        marks[stream_key], full_rel=full_rel
+                    )
+                    if obs_seq < prev_seq:
+                        if post_commit:
+                            # Conditional PUT already committed; a concurrent writer advanced past us.
+                            continue
+                        violations[full_rel] = (
+                            f"NDJSON integrity/parse failure in {full_rel!r}: collaboration stream "
+                            f"truncated or deleted (observed stream_seq={obs_seq} < watermark={prev_seq})."
+                        )
+                        continue
+                    if obs_seq == prev_seq:
+                        if obs_tip != prev_tip:
+                            violations[full_rel] = (
+                                f"NDJSON integrity/parse failure in {full_rel!r}: collaboration stream "
+                                f"tip digest diverged at stream_seq={obs_seq}."
+                            )
+                        continue
+                    if not _watermark_ancestry_matches(
+                        tip_or_records,
+                        prev_seq=prev_seq,
+                        prev_tip=prev_tip,
+                        obs_seq=obs_seq,
+                    ):
+                        violations[full_rel] = (
+                            f"NDJSON integrity/parse failure in {full_rel!r}: collaboration stream "
+                            f"history diverged from watermark at stream_seq={prev_seq}."
+                        )
+                        continue
+                if obs_seq > prev_seq and _SHA256_HEX_RE.match(obs_tip):
+                    marks[stream_key] = {"stream_seq": obs_seq, "tip_sha256": obs_tip}
+                    dirty = True
+            if dirty:
+                try:
+                    fw.write_private_json(wpath, marks)
+                except OSError as exc:
+                    raise NdjsonIntegrityError(
+                        f"NDJSON integrity/parse failure: failed to persist host collaboration "
+                        f"watermark ({exc})."
+                    ) from exc
+        finally:
+            if lock_fd >= 0:
+                if fcntl is not None:
+                    try:
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                os.close(lock_fd)
+            if dir_fd is not None:
+                os.close(dir_fd)
+    return violations
+
+
+def _check_and_advance_collab_watermark(
+    project_id: str,
+    full_rel: str,
+    tip_or_records: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
+    *,
+    post_commit: bool = False,
+) -> None:
+    """Detect tail truncation or full deletion of a chained collaboration stream via host-local monotonic tip watermarks."""
+    violations = _check_and_advance_collab_watermarks(
+        project_id, [(full_rel, tip_or_records)], post_commit=post_commit
+    )
+    err = violations.get(full_rel)
+    if err:
+        raise NdjsonIntegrityError(err)
+
+
+def _expected_collab_schema_for_path(collab_mod: Any, rel_path: str) -> str | None:
+    norm = "/".join(seg for seg in str(rel_path or "").strip().split("/") if seg)
+    path_schemas = getattr(collab_mod, "COLLAB_DAV_PATH_SCHEMAS", {})
+    if norm in path_schemas:
+        return path_schemas[norm]
+    for suffix, schema in path_schemas.items():
+        if norm.endswith("/" + suffix):
+            return schema
+    return None
+
+
+def _parse_dav_ndjson_strict(
+    body: str,
+    *,
+    full_rel: str,
+    expected_schema: str | None = None,
+    expected_project_id: str | None = None,
+    expected_program_slug: str | None = None,
+    hmac_key: Any = _HMAC_KEY_UNSET,
+) -> list[dict[str, Any]]:
+    """Strictly parses and verifies a WebDAV NDJSON body, rejecting HTML pages, malformed lines, and stream/digest tampering."""
     head = (body or "")[:500]
     if (
         "<title>Sign in" in head
         or "<title>Signin" in head
         or "<title>404 Not Found</title>" in head
     ):
-        raise RuntimeError(
+        raise NdjsonIntegrityError(
             f"WebDAV GET for {full_rel!r} returned an unexpected HTML response."
         )
     collab_mod = _scicore_module("oase_collab")
+    resolved_schema = expected_schema or _expected_collab_schema_for_path(
+        collab_mod, full_rel
+    )
+    is_collab_stream = resolved_schema is not None
+    key_arg = collab_mod._KEY_UNSET if hmac_key is _HMAC_KEY_UNSET else hmac_key
     try:
-        return collab_mod.parse_ndjson_records(body, strict=True)
+        return collab_mod.parse_ndjson_records(
+            body,
+            strict=True,
+            verify_integrity=is_collab_stream,
+            hmac_key=key_arg,
+            expected_schema=resolved_schema,
+            expected_project_id=expected_project_id if is_collab_stream else None,
+            expected_program_slug=expected_program_slug if is_collab_stream else None,
+        )
     except ValueError as exc:
-        raise RuntimeError(f"Malformed NDJSON in {full_rel!r}: {exc}") from exc
+        raise NdjsonIntegrityError(
+            f"NDJSON integrity/parse failure in {full_rel!r}: {exc}"
+        ) from exc
 
 
 def _dav_read_ndjson(
@@ -1272,15 +1631,27 @@ def _dav_read_ndjson(
     rel_path: str,
 ) -> list[dict[str, Any]]:
     """Reads and strictly parses a campaign WebDAV NDJSON file fail-closed (404 -> [])."""
+    collab_mod = _scicore_module("oase_collab")
     full_rel = _resolve_campaign_dav_rel(program_slug, rel_path)
+    is_collab = _expected_collab_schema_for_path(collab_mod, full_rel) is not None
     st_get, _hdrs, body = _dav_get(_dav_url(project_id, full_rel))
     if st_get == 404:
+        if is_collab:
+            _check_and_advance_collab_watermark(project_id, full_rel, None)
         return []
     if st_get != 200:
         raise RuntimeError(
             f"WebDAV GET failed for {full_rel!r} (HTTP {st_get}): {(body or '')[:240]}"
         )
-    return _parse_dav_ndjson_strict(body, full_rel=full_rel)
+    recs = _parse_dav_ndjson_strict(
+        body,
+        full_rel=full_rel,
+        expected_project_id=project_id,
+        expected_program_slug=str(program_slug or "").strip(),
+    )
+    if is_collab:
+        _check_and_advance_collab_watermark(project_id, full_rel, recs)
+    return recs
 
 
 def _dav_compare_and_append_ndjson(
@@ -1312,32 +1683,88 @@ def _fetch_collaboration_bundle_optional(
     program_slug: str,
     decision_log: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Concurrently reads all 5 scientist-to-scientist collaboration NDJSON files from WebDAV."""
+    """Concurrently reads and verifies all 5 scientist-to-scientist collaboration NDJSON files from WebDAV."""
     collab_mod = _scicore_module("oase_collab")
 
-    clean_slug = str(program_slug or "").strip().strip("/")
     raw_by_key: dict[str, list[dict[str, Any]]] = {
         k: [] for k in collab_mod.COLLAB_DAV_PATHS
     }
+    integrity_errors: dict[str, str] = {}
+    try:
+        resolved_hmac_key = collab_mod._resolve_collab_hmac_key()
+    except ValueError as exc:
+        err_msg = f"NDJSON integrity/parse failure: {exc}"
+        for k in collab_mod.COLLAB_DAV_PATHS:
+            integrity_errors[k] = err_msg
+        return collab_mod.build_collaboration_bundle(
+            peer_reviews=[],
+            cosign_gates=[],
+            handoffs=[],
+            notes=[],
+            wetlab_submissions=[],
+            decision_log=decision_log or [],
+            integrity_errors=integrity_errors,
+        )
 
-    def _read_one(k: str, rel: str) -> tuple[str, list[dict[str, Any]]]:
-        full_rel = f"{clean_slug}/{rel}" if clean_slug else rel
+    norm_program_slug = str(program_slug or "").strip()
+
+    def _read_one(
+        k: str, rel: str
+    ) -> tuple[str, str, list[dict[str, Any]], str | None]:
+        full_rel = _resolve_campaign_dav_rel(program_slug, rel)
         try:
             st, _h, body = _dav_get(_dav_url(project_id, full_rel))
-            if st == 200 and body:
-                return k, collab_mod.parse_ndjson_records(body)
-        except Exception:
-            pass
-        return k, []
+        except Exception as exc:
+            return k, full_rel, [], f"WebDAV GET error for {full_rel!r}: {exc}"
+        if st == 404:
+            return k, full_rel, [], None
+        if st != 200:
+            return k, full_rel, [], f"WebDAV GET failed for {full_rel!r} (HTTP {st})"
+        if not body:
+            return k, full_rel, [], None
+        try:
+            recs = _parse_dav_ndjson_strict(
+                body,
+                full_rel=full_rel,
+                expected_schema=collab_mod.COLLAB_STREAM_SCHEMAS.get(k),
+                expected_project_id=project_id,
+                expected_program_slug=norm_program_slug,
+                hmac_key=resolved_hmac_key,
+            )
+            return k, full_rel, recs, None
+        except RuntimeError as exc:
+            return k, full_rel, [], str(exc)
 
+    key_by_full_rel: dict[str, str] = {}
+    watermark_obs: list[tuple[str, Sequence[Mapping[str, Any]]]] = []
     with ThreadPoolExecutor(max_workers=5) as cpool:
         futs = [
             cpool.submit(_read_one, k, rel)
             for k, rel in collab_mod.COLLAB_DAV_PATHS.items()
         ]
         for f in futs:
-            k, recs = f.result()
-            raw_by_key[k] = recs
+            k, full_rel, recs, err = f.result()
+            if err:
+                integrity_errors[k] = err
+            else:
+                raw_by_key[k] = recs
+                key_by_full_rel[full_rel] = k
+                watermark_obs.append((full_rel, recs))
+
+    if watermark_obs:
+        try:
+            wm_violations = _check_and_advance_collab_watermarks(
+                project_id, watermark_obs
+            )
+        except NdjsonIntegrityError as exc:
+            for k in collab_mod.COLLAB_DAV_PATHS:
+                raw_by_key[k] = []
+                integrity_errors.setdefault(k, str(exc))
+        else:
+            for full_rel, err in wm_violations.items():
+                k = key_by_full_rel[full_rel]
+                raw_by_key[k] = []
+                integrity_errors[k] = err
 
     return collab_mod.build_collaboration_bundle(
         peer_reviews=raw_by_key["peer_reviews"],
@@ -1346,6 +1773,7 @@ def _fetch_collaboration_bundle_optional(
         notes=raw_by_key["notes"],
         wetlab_submissions=raw_by_key["wetlab_submissions"],
         decision_log=decision_log or [],
+        integrity_errors=integrity_errors,
     )
 
 

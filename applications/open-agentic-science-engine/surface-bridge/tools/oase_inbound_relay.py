@@ -23,6 +23,8 @@ verbatim wakeup records to stdout for external harness subscribers).
 from __future__ import annotations
 
 import argparse
+import importlib
+import importlib.util
 import json
 import os
 import subprocess
@@ -30,17 +32,42 @@ import sys
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 _SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 _REPO_ROOT = os.path.dirname(_SCRIPT_DIR)
-for _cand in (
-    os.environ.get("SCION_SCICORE_PATH", "").strip(),
-    os.path.join(_SCRIPT_DIR, "scicore_pkg"),
-    _SCRIPT_DIR,
-    _REPO_ROOT,
-):
-    if _cand and os.path.isdir(_cand) and _cand not in sys.path:
-        sys.path.insert(0, _cand)
+
+
+def _load_path_bootstrap() -> Any:
+    cached = sys.modules.get("tools.mcp_server._path_bootstrap") or sys.modules.get(
+        "_oase_path_bootstrap"
+    )
+    if cached is not None:
+        return cached
+    for rel in (
+        ("tools", "mcp_server", "_path_bootstrap.py"),
+        ("mcp_server", "_path_bootstrap.py"),
+    ):
+        cand = os.path.join(_SCRIPT_DIR, *rel)
+        if os.path.isfile(cand):
+            spec = importlib.util.spec_from_file_location("_oase_path_bootstrap", cand)
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return sys.modules.setdefault("_oase_path_bootstrap", mod)
+    return importlib.import_module("tools.mcp_server._path_bootstrap")
+
+
+_PATH_BOOTSTRAP = _load_path_bootstrap()
+_is_safe_env_scicore_dir = _PATH_BOOTSTRAP.is_safe_env_scicore_dir
+_sys_path_insert_index_before_site = _PATH_BOOTSTRAP.sys_path_insert_index_before_site
+
+
+def _bootstrap_bridge_sys_path() -> None:
+    _PATH_BOOTSTRAP.bootstrap_bridge_sys_path(_SCRIPT_DIR, _REPO_ROOT)
+
+
+_bootstrap_bridge_sys_path()
 
 from scicore.timeouts import get as _get_timeout  # noqa: E402
 from tools import scion_mcp_server  # noqa: E402

@@ -24,8 +24,8 @@ system_prompt: system-prompt.md
 #     OASE_PROJECT: /workspace/program-hr-mbc
 
 skills:
-  - uri: "gh://scion-frontiers/agent-team/artifact-durability"
-  - uri: "gh://scion-frontiers/agent-team/agent-state-continuity"
-  - uri: "https://github.com/GoogleCloudPlatform/LifeSciences/tree/main/applications/open-agentic-science-engine/skills/artifact-conventions"
-  - uri: "https://github.com/GoogleCloudPlatform/LifeSciences/tree/main/applications/open-agentic-science-engine/skills/program-state-management"
-  - uri: "https://github.com/GoogleCloudPlatform/LifeSciences/tree/main/applications/open-agentic-science-engine/skills/hypothesis-entry"
+  - uri: "gh://scion-frontiers/agent-team/artifact-durability@421b5ca7fc074b58764607f7ec9fd659a067ac47"
+  - uri: "gh://scion-frontiers/agent-team/agent-state-continuity@421b5ca7fc074b58764607f7ec9fd659a067ac47"
+  - uri: "https://github.com/GoogleCloudPlatform/LifeSciences/tree/e385984b7b814d10facf1eb951be0f0b970ae924/applications/open-agentic-science-engine/skills/artifact-conventions"
+  - uri: "https://github.com/GoogleCloudPlatform/LifeSciences/tree/e385984b7b814d10facf1eb951be0f0b970ae924/applications/open-agentic-science-engine/skills/program-state-management"
+  - uri: "https://github.com/GoogleCloudPlatform/LifeSciences/tree/e385984b7b814d10facf1eb951be0f0b970ae924/applications/open-agentic-science-engine/skills/hypothesis-entry"

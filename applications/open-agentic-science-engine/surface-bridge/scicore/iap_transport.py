@@ -804,7 +804,7 @@ def _save_iap_credentials_store(path: Path, data: Mapping[str, Any]) -> None:
         raise PermissionError(
             f"SCION_TRANSPORT_SYMLINK_FORBIDDEN: refusing to write credentials to symlink {path}."
         )
-    _fw.write_private_json(path, data)
+    _fw.write_private_json(path, data, migrate_legacy_oase_parent=True)
 
 
 def _find_stored_iap_entry(

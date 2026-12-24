@@ -697,7 +697,7 @@ button:disabled{opacity:.55;cursor:not-allowed}
       if(A(ms.envelopes).length){
         const hv=ms.envelopes[0].human_view||{};
         if(A(hv.summary_bullets).length){const ul=mk("ul","md-ul");hv.summary_bullets.slice(0,3).forEach((b)=>{const li=mk("li");mdInline(li,b);ul.appendChild(li);});card.appendChild(ul);}
-        if(A(hv.metrics).length){const mr=mk("div","metrics-row");hv.metrics.forEach((m)=>mr.appendChild(mk("span","metric-pill"+(m.verified===false?" badge-warn":""),(m.key||"metric")+"="+m.value+(m.verified===false?" [UNVERIFIED]":""))));card.appendChild(mr);}
+        if(A(hv.metrics).length){const mr=mk("div","metrics-row");hv.metrics.forEach((m)=>{if(!m||typeof m!=="object"||Array.isArray(m))return;mr.appendChild(mk("span","metric-pill"+(m.verified===false?" badge-warn":""),(m.key||"metric")+"="+m.value+(m.verified===false?" [UNVERIFIED]":"")));});card.appendChild(mr);}
       }
       const ch=A(ms.provenance_chips);
       if(ch.length||A(ms.envelopes).length){

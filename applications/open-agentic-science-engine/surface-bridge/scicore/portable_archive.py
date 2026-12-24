@@ -43,7 +43,7 @@ import shutil
 import sys
 import tarfile
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -70,42 +70,6 @@ _SKIP_DIR_NAMES = frozenset(
 _SKIP_FILE_NAMES = frozenset({".DS_Store", "Thumbs.db"})
 _SKIP_FILE_SUFFIXES = frozenset({".pyc", ".pyo"})
 
-_TEXT_EXTENSIONS = frozenset(
-    {
-        ".txt",
-        ".md",
-        ".markdown",
-        ".json",
-        ".jsonl",
-        ".yaml",
-        ".yml",
-        ".toml",
-        ".py",
-        ".sh",
-        ".bash",
-        ".zsh",
-        ".env",
-        ".cfg",
-        ".ini",
-        ".conf",
-        ".csv",
-        ".tsv",
-        ".xml",
-        ".html",
-        ".htm",
-        ".css",
-        ".js",
-        ".ts",
-        ".sql",
-        ".sll",
-        ".r",
-        ".log",
-        ".pem",
-        ".key",
-        ".crt",
-    }
-)
-
 _AUDIT_FILENAME_HINTS = (
     "evidence",
     "audit",
@@ -125,6 +89,7 @@ class SecretRule:
     rule_name: str
     description: str
     pattern: re.Pattern[str]
+    allow_left_context_start: bool = False
 
 
 SECRET_RULES: tuple[SecretRule, ...] = (
@@ -159,6 +124,7 @@ SECRET_RULES: tuple[SecretRule, ...] = (
         rule_name="session_cookie_header",
         description="Session cookie credential header (__Host-...=)",
         pattern=re.compile(r"__Host-[A-Za-z0-9_]+="),
+        allow_left_context_start=True,
     ),
     SecretRule(
         rule_name="google_oauth_access_token",
@@ -184,13 +150,16 @@ SECRET_RULES: tuple[SecretRule, ...] = (
         rule_name="oauth_credential_json_field",
         description="OAuth or ADC JSON credential token/secret field",
         pattern=re.compile(
-            r'"(?:accessToken|access_token|refreshToken|refresh_token|idToken|id_token|client_secret)"\s*:\s*"[^"\s]{16,}"'
+            r'"(?:accessToken|access_token|refreshToken|refresh_token|idToken|id_token|client_secret)"\s*:\s*"(?:[^"\s]{16,}"|[^"\s]{64,})'
         ),
     ),
     SecretRule(
         rule_name="private_corp_hostname",
         description="Private internal corporate hostname",
-        pattern=re.compile(r"\b[A-Za-z0-9.-]+\.(?:corp|internal|local|intranet)\b"),
+        pattern=re.compile(
+            r"(?<![A-Za-z0-9.-])[.-]*[A-Za-z0-9][A-Za-z0-9.-]*\.(?:corp|internal|local|intranet)\b"
+        ),
+        allow_left_context_start=True,
     ),
 )
 
@@ -252,53 +221,333 @@ def _sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _is_scannable_text(rel_path: str, data: bytes) -> str | None:
-    """Returns decoded UTF-8 text if the payload is text-scannable, else None."""
-    if not data:
-        return ""
-    p = Path(rel_path)
-    name_low = p.name.lower()
-    suffix = p.suffix.lower()
-    is_known_text = (
-        suffix in _TEXT_EXTENSIONS
-        or name_low in _TEXT_EXTENSIONS
-        or name_low.startswith(".env")
-        or name_low
-        in {".netrc", ".npmrc", ".pypirc", "credentials", "id_rsa", "id_ed25519"}
-    )
-    if is_known_text:
-        return data.decode("utf-8", errors="replace").replace("\x00", "")
-    if b"\x00" in data:
-        if suffix == "":
-            stripped = data.replace(b"\x00", b"")
-            try:
-                return stripped.decode("utf-8")
-            except UnicodeDecodeError:
-                return None
-        return None
-    try:
-        return data.decode("utf-8")
-    except UnicodeDecodeError:
-        return None
+_COMBINED_SECRET_RE = re.compile(
+    "|".join(f"(?:{rule.pattern.pattern})" for rule in SECRET_RULES)
+)
+_SCAN_CHUNK_BYTES = 1024 * 1024
+_SCAN_LOOKAHEAD_BYTES = 65536
+_SCAN_OVERLAP_BYTES = 512
+_SCAN_END_TOKEN_SLOP = 256
+_TOKEN_CONT_RAW = (
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-+/=~"
+)
+_TOKEN_CONT_BYTES = frozenset(_TOKEN_CONT_RAW)
+_WS_ONLY_RAW = b" \t\r\n\x0b\x0c\x1c\x1d\x1e\x1f\x00"
+_WS_ONLY_BYTES = frozenset(_WS_ONLY_RAW)
+_WS_NUL_SEP_RAW = _WS_ONLY_RAW + b':"'
+_WS_NUL_SEP_BYTES = frozenset(_WS_NUL_SEP_RAW)
+_BACKSCAN_BLOCK_BYTES = 8192
+
+
+def _align_back_utf8(data: bytes, pos: int, limit: int) -> int:
+    """Step *pos* back at most 3 bytes to a UTF-8 character start boundary."""
+    utf8_lim = max(limit, pos - 3)
+    while pos > utf8_lim and (data[pos] & 0xC0) == 0x80:
+        pos -= 1
+    return pos
+
+
+def _prev_utf8_char_start(data: bytes, pos: int, limit: int) -> int:
+    """Return the start byte of the UTF-8 character ending at *pos* (at most 4 bytes back)."""
+    c = pos - 1
+    utf8_lim = max(limit, pos - 4)
+    while c > utf8_lim and (data[c] & 0xC0) == 0x80:
+        c -= 1
+    return c
+
+
+def _scan_back_charset(
+    data: bytes, pos: int, limit: int, byte_set: frozenset[int], raw_set: bytes
+) -> int:
+    """Walk *pos* backward down to *limit* across *byte_set* ASCII bytes and UTF-8 whitespace."""
+    i = _align_back_utf8(data, pos, limit) if pos < len(data) else pos
+    while i > limit:
+        b = data[i - 1]
+        if b < 0x80:
+            if b not in byte_set:
+                break
+            win_start = max(limit, i - _BACKSCAN_BLOCK_BYTES)
+            stripped = len(data[win_start:i].rstrip(raw_set))
+            if stripped > 0:
+                i = win_start + stripped
+                if data[i - 1] < 0x80:
+                    break
+                continue
+            i = win_start
+            continue
+        cp_start = _prev_utf8_char_start(data, i, limit)
+        try:
+            ch = data[cp_start:i].decode("utf-8")
+        except UnicodeDecodeError:
+            break
+        if len(ch) == 1 and ch.isspace():
+            i = cp_start
+            continue
+        break
+    return i
+
+
+def _scan_back_separators(data: bytes, pos: int, limit: int) -> int:
+    """Walk *pos* backward down to *limit* across ASCII/UTF-8 whitespace, NUL, ``:``, and ``"``."""
+    return _scan_back_charset(data, pos, limit, _WS_NUL_SEP_BYTES, _WS_NUL_SEP_RAW)
+
+
+def _scan_fwd_ws(data: bytes, pos: int, limit: int) -> int:
+    """Walk *pos* forward up to *limit* across ASCII/UTF-8 whitespace and NUL bytes."""
+    i = pos
+    while i < limit:
+        b = data[i]
+        if b < 0x80:
+            if b not in _WS_ONLY_BYTES:
+                break
+            win_end = min(limit, i + _BACKSCAN_BLOCK_BYTES)
+            rem = len(data[i:win_end].lstrip(_WS_ONLY_RAW))
+            if rem > 0:
+                i = win_end - rem
+                if data[i] < 0x80:
+                    break
+                continue
+            i = win_end
+            continue
+        cp_end = i + 1
+        while cp_end < limit and (data[cp_end] & 0xC0) == 0x80 and (cp_end - i) < 4:
+            cp_end += 1
+        try:
+            ch = data[i:cp_end].decode("utf-8")
+        except UnicodeDecodeError:
+            break
+        if len(ch) == 1 and ch.isspace():
+            i = cp_end
+            continue
+        break
+    return i
+
+
+def _find_chunk_end(data: bytes, start: int) -> int:
+    """Choose a bounded chunk end near ``start + _SCAN_CHUNK_BYTES``, preferring newline/token boundaries."""
+    total = len(data)
+    raw_end = min(start + _SCAN_CHUNK_BYTES, total)
+    if raw_end >= total:
+        return total
+    nl = data.find(b"\n", raw_end, min(raw_end + _SCAN_LOOKAHEAD_BYTES, total))
+    if nl != -1:
+        return nl + 1
+    end = raw_end
+    slop_limit = min(end + _SCAN_END_TOKEN_SLOP, total)
+    while end < slop_limit and (
+        (data[end] & 0xC0) == 0x80
+        or (
+            end > start
+            and data[end - 1] in _TOKEN_CONT_BYTES
+            and data[end] in _TOKEN_CONT_BYTES
+        )
+    ):
+        end += 1
+    return end
+
+
+def _align_back_token(data: bytes, pos: int, min_next: int) -> int:
+    """Walk *pos* backward to the start of the current/immediately preceding token run."""
+    cand = _align_back_utf8(data, pos, min_next)
+    if cand > min_next and (
+        data[cand] in _TOKEN_CONT_BYTES or data[cand - 1] in _TOKEN_CONT_BYTES
+    ):
+        while cand > min_next and data[cand - 1] in _TOKEN_CONT_BYTES:
+            win_start = max(min_next, cand - _BACKSCAN_BLOCK_BYTES)
+            stripped = len(data[win_start:cand].rstrip(_TOKEN_CONT_RAW))
+            if stripped > 0:
+                cand = win_start + stripped
+                break
+            cand = win_start
+    return cand
+
+
+def _fallback_left_context(
+    data: bytes, overlap_target: int, min_next: int
+) -> tuple[int, int]:
+    """Keep overlap at a UTF-8 boundary with 1 non-NUL/non-newline char of left context."""
+    next_start = _align_back_utf8(data, overlap_target, min_next)
+    if next_start > 0:
+        ctx_start = _prev_utf8_char_start(data, next_start, 0)
+        ctx_slice = data[ctx_start:next_start]
+        # Exclude '\n' (would shift line_offset) and '\x00' (would diverge on NUL-stripped view).
+        if b"\x00" not in ctx_slice and b"\n" not in ctx_slice:
+            return next_start, ctx_start
+    return next_start, next_start
+
+
+def _advance_chunk_start(
+    data: bytes, start: int, end: int, max_overlap: int
+) -> tuple[int, int]:
+    """Return ``(next_start, left_ctx_start)`` for the next scan window after ``[start, end)``."""
+    min_next = max(start + 1, end - max_overlap)
+    overlap_target = max(min_next, end - _SCAN_OVERLAP_BYTES)
+    scan_back = _scan_back_separators(data, overlap_target, min_next)
+    if min_next < scan_back < overlap_target:
+        overlap_target = max(min_next, scan_back - _SCAN_OVERLAP_BYTES)
+
+    prev_nl = data.rfind(b"\n", start, overlap_target)
+    if prev_nl != -1 and (prev_nl + 1) > start and (end - (prev_nl + 1)) <= max_overlap:
+        next_start = prev_nl + 1
+        return next_start, next_start
+
+    # Prefer backing up to the start of the current token run (preserving >=512B overlap).
+    cand = _align_back_token(data, overlap_target, min_next)
+    if cand > min_next:
+        # If the token starts right after a JSON/header separator (e.g. `"id_token":"` or
+        # `Bearer `), step back across the separator + overlap so the prefix stays attached.
+        sep_start = _scan_back_separators(data, cand, min_next)
+        if min_next < sep_start < cand:
+            prefix_target = max(min_next, sep_start - _SCAN_OVERLAP_BYTES)
+            prev_nl2 = data.rfind(b"\n", start, prefix_target)
+            if (
+                prev_nl2 != -1
+                and (prev_nl2 + 1) > start
+                and (end - (prev_nl2 + 1)) <= max_overlap
+            ):
+                next_start = prev_nl2 + 1
+                return next_start, next_start
+            cand2 = _align_back_token(data, prefix_target, min_next)
+            if cand2 > min_next:
+                return cand2, cand2
+            return _fallback_left_context(data, prefix_target, min_next)
+        return cand, cand
+
+    # Unbroken token run spans [min_next, overlap_target]: preserve overlap with safe left context.
+    return _fallback_left_context(data, overlap_target, min_next)
+
+
+def _iter_scan_chunks(data: bytes) -> Iterator[tuple[int, bytes, int]]:
+    """Lazily yield ``(line_offset, chunk_bytes, left_context_chars)`` over ~1 MiB bounded overlapping windows."""
+    start = 0
+    left_ctx_start = 0
+    line_offset = 1
+    total = len(data)
+    max_overlap = _SCAN_CHUNK_BYTES // 2
+    while start < total:
+        end = _find_chunk_end(data, start)
+        left_context_chars = (
+            len(data[left_ctx_start:start].decode("utf-8", errors="replace"))
+            if left_ctx_start < start
+            else 0
+        )
+        yield line_offset, data[left_ctx_start:end], left_context_chars
+        if end >= total:
+            break
+        next_start, next_ctx_start = _advance_chunk_start(data, start, end, max_overlap)
+        line_offset += data.count(b"\n", start, next_start)
+        start = next_start
+        left_ctx_start = next_ctx_start
+
+
+def _scan_text_window(
+    rel_path: str,
+    base_lineno: int,
+    text: str,
+    left_context_chars: int,
+    seen: set[tuple[int, str]],
+    findings: list[SecretFinding],
+    *,
+    min_match_end: int = 0,
+) -> None:
+    if _COMBINED_SECRET_RE.search(text) is None:
+        return
+    for rule in SECRET_RULES:
+        for match in rule.pattern.finditer(text):
+            if min_match_end and match.end() <= min_match_end:
+                continue
+            if rule.allow_left_context_start:
+                if match.end() <= left_context_chars:
+                    continue
+            elif match.start() < left_context_chars:
+                continue
+            lineno = base_lineno + text.count("\n", 0, match.start())
+            key = (lineno, rule.rule_name)
+            if key in seen:
+                continue
+            seen.add(key)
+            findings.append(
+                SecretFinding(
+                    path=rel_path,
+                    line_number=lineno,
+                    rule_name=rule.rule_name,
+                    description=rule.description,
+                )
+            )
+
+
+def _scan_stream_for_secrets(
+    rel_path: str,
+    data: bytes,
+    seen: set[tuple[int, str]],
+    findings: list[SecretFinding],
+) -> None:
+    """Scan *data* in ~1 MiB overlapping chunks, bridging >512 KiB whitespace runs via carried prefix."""
+    carried_prefix = b""
+    for base_lineno, chunk, left_context_chars in _iter_scan_chunks(data):
+        text = chunk.decode("utf-8", errors="replace")
+        _scan_text_window(
+            rel_path, base_lineno, text, left_context_chars, seen, findings
+        )
+
+        # Bridge arbitrarily long (>512 KiB) whitespace runs separating a key/prefix from its value.
+        first_non_ws = 0
+        if carried_prefix:
+            first_non_ws = _scan_fwd_ws(chunk, 0, len(chunk))
+            if first_non_ws < len(chunk):
+                bridge_head = chunk[first_non_ws : first_non_ws + _SCAN_OVERLAP_BYTES]
+                prefix_str = carried_prefix.decode("utf-8", errors="replace")
+                bridge_text = (
+                    f"{prefix_str} {bridge_head.decode('utf-8', errors='replace')}"
+                )
+                bridge_lineno = base_lineno + chunk.count(b"\n", 0, first_non_ws)
+                _scan_text_window(
+                    rel_path,
+                    bridge_lineno,
+                    bridge_text,
+                    0,
+                    seen,
+                    findings,
+                    min_match_end=len(prefix_str) + 1,
+                )
+
+        tail_non_ws = _scan_back_charset(
+            chunk, len(chunk), 0, _WS_ONLY_BYTES, _WS_ONLY_RAW
+        )
+        if (len(chunk) - tail_non_ws) >= _SCAN_OVERLAP_BYTES:
+            if tail_non_ws > 0:
+                if (
+                    carried_prefix
+                    and first_non_ws < tail_non_ws
+                    and (tail_non_ws - first_non_ws) < _SCAN_OVERLAP_BYTES
+                ):
+                    carried_prefix = (
+                        carried_prefix + b" " + chunk[first_non_ws:tail_non_ws]
+                    )[-_SCAN_OVERLAP_BYTES:]
+                else:
+                    carried_prefix = chunk[
+                        max(0, tail_non_ws - _SCAN_OVERLAP_BYTES) : tail_non_ws
+                    ]
+        else:
+            carried_prefix = b""
 
 
 def scan_bytes_for_secrets(rel_path: str, data: bytes) -> list[SecretFinding]:
-    """Scans a file's bytes for high-confidence secrets; never returns matched raw values."""
-    text = _is_scannable_text(rel_path, data)
-    if text is None:
+    """Scans a file's bytes for high-confidence secrets; never returns matched raw values.
+
+    Scans every payload regardless of file extension, embedded NUL bytes,
+    multiline formatting, or non-UTF-8 sequences (and runs a dedicated NUL-stripped
+    pass when NUL bytes are present to catch UTF-16LE / NUL-padded secret evasion
+    with full token-boundary alignment and exact ``\\n`` line numbers).
+    """
+    if not data:
         return []
     findings: list[SecretFinding] = []
-    for lineno, line in enumerate(text.splitlines(), start=1):
-        for rule in SECRET_RULES:
-            if rule.pattern.search(line) is not None:
-                findings.append(
-                    SecretFinding(
-                        path=rel_path,
-                        line_number=lineno,
-                        rule_name=rule.rule_name,
-                        description=rule.description,
-                    )
-                )
+    seen: set[tuple[int, str]] = set()
+    _scan_stream_for_secrets(rel_path, data, seen, findings)
+    if b"\x00" in data:
+        _scan_stream_for_secrets(rel_path, data.replace(b"\x00", b""), seen, findings)
+    findings.sort(key=lambda f: (f.line_number, f.rule_name))
     return findings
 
 

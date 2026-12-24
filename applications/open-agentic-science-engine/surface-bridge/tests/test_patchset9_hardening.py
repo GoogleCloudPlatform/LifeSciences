@@ -67,9 +67,11 @@ PROJ_B = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
 def isolated_surface_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Provide an isolated HOME, XDG_CONFIG_HOME, and session state dir."""
     home = tmp_path / "home"
-    home.mkdir(parents=True, exist_ok=True)
+    home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    home.chmod(0o700)
     state_dir = tmp_path / "session_state"
-    state_dir.mkdir(parents=True, exist_ok=True)
+    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    state_dir.chmod(0o700)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
     monkeypatch.setenv("SCION_SESSION_STATE_DIR", str(state_dir))
@@ -765,9 +767,10 @@ class TestSection21And22SessionLockAndRelayIsolation:
     def test_dm_isolation_and_antigravity_never_starves_gemini_agent(
         self, isolated_surface_home: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        state_dir = Path(os.environ["SCION_SESSION_STATE_DIR"])
         # Older active Gemini Agent session for PROJ_A
-        (state_dir / "session_ga.json").write_text(
+        Path(
+            session_store._session_state_file("session_ga", create_dir=True) or ""
+        ).write_text(
             json.dumps(
                 {
                     "session_id": "session_ga",
@@ -782,7 +785,9 @@ class TestSection21And22SessionLockAndRelayIsolation:
             encoding="utf-8",
         )
         # Newer Antigravity session on the SAME project must NOT starve session_ga
-        (state_dir / "session_agy.json").write_text(
+        Path(
+            session_store._session_state_file("session_agy", create_dir=True) or ""
+        ).write_text(
             json.dumps(
                 {
                     "session_id": "session_agy",
@@ -1416,14 +1421,16 @@ class TestPatchset10Hardening:
     ) -> None:
         from datetime import UTC, datetime, timedelta
 
-        state_dir = Path(os.environ["SCION_SESSION_STATE_DIR"])
         now_dt = datetime.now(UTC)
         old_48h = (now_dt - timedelta(hours=48)).isoformat().replace("+00:00", "Z")
         recent_1h = (now_dt - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
         msg_ts = (now_dt - timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
 
-        # <sid>.json updated_at is 48h old (frozen because binding metadata didn't change)
-        (state_dir / "session_multiday.json").write_text(
+        # Binding file updated_at is 48h old (frozen because binding metadata didn't change)
+        bind_path = Path(
+            session_store._session_state_file("session_multiday", create_dir=True) or ""
+        )
+        bind_path.write_text(
             json.dumps(
                 {
                     "session_id": "session_multiday",
@@ -1437,11 +1444,15 @@ class TestPatchset10Hardening:
             ),
             encoding="utf-8",
         )
-        # <sid>.relay.json was updated 1h ago -> session is active and MUST receive wakeups
-        (state_dir / "session_multiday.relay.json").write_text(
+        # Relay ledger was updated 1h ago -> session is active and MUST receive wakeups
+        relay_path = Path(
+            session_store._session_relay_file("session_multiday", create_dir=True) or ""
+        )
+        relay_path.write_text(
             json.dumps(
                 {
                     "session_id": "session_multiday",
+                    "project_id": PROJ_A,
                     "last_inbound_cursor_at": recent_1h,
                     "delivered_message_ids": [],
                     "updated_at": recent_1h,

@@ -40,7 +40,7 @@ BIN_DIR="${OASE_BIN:-${TOOLS_HOME_DIR}/bin}"
 # Hypex is vendored as source. Provisioning builds deployment-local binaries;
 # no generated artifact belongs in Git.
 HYPEX_REVISION="22316b2db118ab3f3f175a05faa75d74c42a698c"
-HYPEX_VENDOR_VERSION="${HYPEX_REVISION}+oase.3"
+HYPEX_VENDOR_VERSION="${HYPEX_REVISION}+oase.4"
 HYPEX_GO_VERSION="1.26.1"
 HYPEX_SHARE_DIR="${TOOLS_HOME_DIR}/share/hypex"
 HYPEX_SOURCE_ROOT="${SCRIPT_DIR}/vendor/hypex"
@@ -598,7 +598,13 @@ install_elo() {
 install_prox() {
     local target="${BIN_DIR}/prox"
     local prox_lib="${HYPEX_SHARE_DIR}/python"
+    local share_dir="${TOOLS_HOME_DIR}/share"
+    local rev_file="${HYPEX_SHARE_DIR}/prox.SOURCE_REVISION"
+    reject_symlink_paths "$TOOLS_HOME_DIR" "$share_dir" "$HYPEX_SHARE_DIR" "$prox_lib" \
+        "$BIN_DIR" "$target" "$rev_file" || return 1
+    # Require `-I -B` in the launcher so upgrades replace legacy PYTHONPATH wrappers.
     if hypex_tool_revision_installed prox && [ -x "$target" ] && \
+            grep -q -- ' -I -B ' "$target" && \
             "$target" --help 2>&1 | grep -q "Commands:"; then
         log "prox ${HYPEX_REVISION} already installed at ${target}"
         return 0
@@ -614,22 +620,119 @@ install_prox() {
     fi
 
     log "Installing prox source from Hypex ${HYPEX_REVISION}"
-    mkdir -p "$HYPEX_SHARE_DIR"
-    local staged
-    staged="$(mktemp -d "${HYPEX_SHARE_DIR}/python.XXXXXX")"
-    cp -R "${HYPEX_SOURCE_ROOT}/hypothesis-explorer/tools/prox/prox" \
-        "${staged}/prox"
-    rm -rf "$prox_lib"
-    mv "$staged" "$prox_lib"
+    if [ ! -d "$TOOLS_HOME_DIR" ] && ! mkdir -p "$TOOLS_HOME_DIR"; then
+        warn "Could not create tools home directory ${TOOLS_HOME_DIR}."
+        return 1
+    fi
+    local dir
+    for dir in "$share_dir" "$HYPEX_SHARE_DIR" "$BIN_DIR"; do
+        reject_symlink_paths "$dir" || return 1
+        if [ ! -d "$dir" ]; then
+            if ! mkdir "$dir"; then
+                warn "Could not create directory ${dir}."
+                return 1
+            fi
+        fi
+    done
+    reject_symlink_paths "$TOOLS_HOME_DIR" "$share_dir" "$HYPEX_SHARE_DIR" "$prox_lib" \
+        "$BIN_DIR" "$target" "$rev_file" || return 1
 
-    cat > "${target}.tmp" <<PROXSH
-#!/usr/bin/env bash
-export PYTHONPATH="${prox_lib}\${PYTHONPATH:+:\${PYTHONPATH}}"
-exec "${VENV_DIR}/bin/python" -c 'from prox.cli import main; main()' "\$@"
-PROXSH
-    chmod 0755 "${target}.tmp"
-    mv "${target}.tmp" "$target"
-    printf '%s\n' "$HYPEX_VENDOR_VERSION" > "${HYPEX_SHARE_DIR}/prox.SOURCE_REVISION"
+    local staged
+    staged="$(mktemp -d "${HYPEX_SHARE_DIR}/python.XXXXXX")" || {
+        warn "Could not create prox staging directory under ${HYPEX_SHARE_DIR}."
+        return 1
+    }
+    if ! cp -R "${HYPEX_SOURCE_ROOT}/hypothesis-explorer/tools/prox/prox" \
+            "${staged}/prox" || \
+            ! chmod 0755 "$staged" || \
+            ! chmod -R u=rwX,go=rX "$staged"; then
+        warn "Could not stage prox Python package."
+        rm -rf "$staged"
+        return 1
+    fi
+
+    reject_symlink_paths "$HYPEX_SHARE_DIR" "$prox_lib" || {
+        rm -rf "$staged"
+        return 1
+    }
+    local old_parent=""
+    if [ -e "$prox_lib" ] || [ -L "$prox_lib" ]; then
+        old_parent="$(mktemp -d "${HYPEX_SHARE_DIR}/.python.old.XXXXXX")" || {
+            warn "Could not prepare backup directory for existing prox install."
+            rm -rf "$staged"
+            return 1
+        }
+        if ! mv -T "$prox_lib" "${old_parent}/python"; then
+            warn "Could not move existing prox install aside."
+            rm -rf "$old_parent" "$staged"
+            return 1
+        fi
+    fi
+
+    if ! reject_symlink_paths "$HYPEX_SHARE_DIR" "$prox_lib" || ! mv -T "$staged" "$prox_lib"; then
+        warn "Could not activate staged prox package."
+        if [ -n "$old_parent" ] && [ -d "${old_parent}/python" ] && [ ! -e "$prox_lib" ]; then
+            mv -T "${old_parent}/python" "$prox_lib" || true
+        fi
+        rm -rf "$staged" ${old_parent:+"$old_parent"}
+        return 1
+    fi
+    if [ -n "$old_parent" ]; then
+        rm -rf "$old_parent"
+    fi
+
+    local abs_prox_lib abs_venv_bin abs_py
+    abs_prox_lib="$(cd "$prox_lib" && pwd -P)" || {
+        warn "Could not resolve canonical path for ${prox_lib}."
+        return 1
+    }
+    abs_venv_bin="$(cd "${VENV_DIR}/bin" && pwd -P)" || {
+        warn "Could not resolve canonical path for ${VENV_DIR}/bin."
+        return 1
+    }
+    abs_py="${abs_venv_bin}/python"
+    case "$abs_prox_lib" in
+        /*) ;;
+        *) warn "Non-absolute canonical prox library path: ${abs_prox_lib}"; return 1 ;;
+    esac
+    case "$abs_py" in
+        /*) ;;
+        *) warn "Non-absolute canonical python path: ${abs_py}"; return 1 ;;
+    esac
+
+    local py_entry='import sys; sys.argv[0] = "prox"; sys.path.append(sys.argv.pop(1)); from prox.cli import main; main()'
+    local quoted_py quoted_entry quoted_lib tmp_launcher tmp_rev
+    printf -v quoted_py '%q' "$abs_py"
+    printf -v quoted_entry '%q' "$py_entry"
+    printf -v quoted_lib '%q' "$abs_prox_lib"
+    tmp_launcher="$(mktemp "${BIN_DIR}/.prox.XXXXXX")" || {
+        warn "Could not create temporary prox launcher under ${BIN_DIR}."
+        return 1
+    }
+    if ! {
+        printf '#!/usr/bin/env bash\n'
+        printf 'exec -- %s -I -B -c %s %s "$@"\n' \
+            "$quoted_py" "$quoted_entry" "$quoted_lib"
+    } > "$tmp_launcher" || ! chmod 0755 "$tmp_launcher" || \
+            ! reject_symlink_paths "$BIN_DIR" "$target" || \
+            ! mv -fT "$tmp_launcher" "$target"; then
+        warn "Could not install prox launcher at ${target}."
+        rm -f "$tmp_launcher"
+        return 1
+    fi
+
+    tmp_rev="$(mktemp "${HYPEX_SHARE_DIR}/.prox.SOURCE_REVISION.XXXXXX")" || {
+        warn "Could not create temporary prox revision stamp."
+        return 1
+    }
+    if ! printf '%s\n' "$HYPEX_VENDOR_VERSION" > "$tmp_rev" || \
+            ! chmod 0644 "$tmp_rev" || \
+            ! reject_symlink_paths "$HYPEX_SHARE_DIR" "$rev_file" || \
+            ! mv -fT "$tmp_rev" "$rev_file"; then
+        warn "Could not write prox revision stamp at ${rev_file}."
+        rm -f "$tmp_rev"
+        return 1
+    fi
 
     if ! "$target" --help 2>&1 | grep -q "Commands:"; then
         warn "prox was installed but failed its --help smoke test."
@@ -652,7 +755,7 @@ _install_rate4site_in() {
     log "Installing rate4site from source (pinned ${RATE4SITE_SHA}, SHA-256 verified)..."
     download_verified_tarball "rate4site source tarball" "$RATE4SITE_URL" \
         "$RATE4SITE_SHA256" "${tmpdir}/r4s.tar.gz" || return 1
-    if ! tar -xzf "${tmpdir}/r4s.tar.gz" -C "$tmpdir" 2>/dev/null; then
+    if ! tar --no-same-owner --no-same-permissions -xzf "${tmpdir}/r4s.tar.gz" -C "$tmpdir" 2>/dev/null; then
         warn "Could not extract verified rate4site source tarball."
         return 1
     fi

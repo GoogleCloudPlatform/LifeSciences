@@ -96,6 +96,13 @@ from scicore.portable_archive import (
 # =============================================================================
 
 
+@pytest.fixture(autouse=True)
+def _isolate_draft_signing_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OASE_SIGNING_KEY_FILE", str(tmp_path / "draft-signing.key"))
+    monkeypatch.delenv("OASE_COLLAB_HMAC_KEY", raising=False)
+    monkeypatch.delenv("OASE_COLLAB_HMAC_KEY_FILE", raising=False)
+
+
 class TestDraftStagingHelpers:
     def test_compute_file_sha256_regular_and_multichunk(self, tmp_path: Path) -> None:
         small = tmp_path / "small.txt"
@@ -408,22 +415,23 @@ class TestDraftStagingLifecycleAndIntegrity:
                 staging_dir=tmp_path / "st",
             )
 
-        # Simulate corrupted copy during staging
-        def _corrupt_copy(src: Path, dst: Path) -> None:
-            Path(dst).write_bytes(b"corrupted-payload-bytes")
-
-        monkeypatch.setattr(draft_staging.shutil, "copy2", _corrupt_copy)
+        # Simulate source mutation / corrupted copy during streaming staging
+        monkeypatch.setattr(
+            draft_staging,
+            "_hash_open_fd",
+            lambda _fd: ("0" * 64, valid_src.stat().st_size),
+        )
+        bad_stage = tmp_path / "st_bad"
         with pytest.raises(DraftIntegrityError, match="Staged copy hash mismatch"):
-            stage_draft(
-                valid_src, target_system="benchling", staging_dir=tmp_path / "st_bad"
-            )
+            stage_draft(valid_src, target_system="benchling", staging_dir=bad_stage)
+        assert not list(bad_stage.rglob("*.json"))
 
     def test_atomic_write_json_cleans_up_temp_on_failure(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         target = tmp_path / "out" / "receipt.json"
 
-        def _boom(src: Path, dst: Path) -> None:
+        def _boom(src: Any, dst: Any, **_kwargs: Any) -> None:
             raise OSError("simulated replace failure")
 
         monkeypatch.setattr(draft_staging.os, "replace", _boom)
@@ -596,6 +604,10 @@ class TestDraftStagingLifecycleAndIntegrity:
             reviewer="a@example.org",
             decided_at_utc=raw3["sign_off"]["decided_at_utc"],
             rationale="no",
+            target_system=raw3["target_system"],
+            target_path_or_uri=raw3["target_path_or_uri"],
+            draft_format=raw3["draft_format"],
+            evidence_lock_sha256=raw3["evidence_lock_sha256"],
         )
         mismatched_dec = json.loads(json.dumps(raw3))
         mismatched_dec["sign_off"] = {
@@ -656,21 +668,22 @@ class TestDraftStagingLifecycleAndIntegrity:
         with pytest.raises(DraftIntegrityError, match="entry tampered"):
             promote_draft(rpath4, destination_dir=tmp_path / "dest4")
 
-        # 5. Promoted copy mismatch & post-promotion tampering in verify_receipt
-        _, rpath5, _ = self._stage_sample(tmp_path / "t5")
+        # 5. Staged artifact tampered before atomic promotion & post-promotion tampering
+        rec5, rpath5, _ = self._stage_sample(tmp_path / "t5")
         record_sign_off(
             rpath5, decision="approve", reviewer="a@example.org", rationale="ok"
         )
-        real_copy2 = draft_staging.shutil.copy2
+        staged5 = Path(rec5.staged_artifact_path)
+        orig_bytes5 = staged5.read_bytes()
+        staged5.write_bytes(b"corrupted-before-promote")
+        bad_dest_dir = tmp_path / "dest5_bad"
+        with pytest.raises(DraftIntegrityError, match="Staged artifact tampered"):
+            promote_draft(rpath5, destination_dir=bad_dest_dir)
+        # Atomic verification must NOT write corrupted bytes or leave temp files at destination.
+        assert not (bad_dest_dir / staged5.name).exists()
+        assert list(bad_dest_dir.iterdir()) == []
 
-        def _bad_promo_copy(src: Path, dst: Path) -> None:
-            Path(dst).write_bytes(b"corrupted-promoted")
-
-        monkeypatch.setattr(draft_staging.shutil, "copy2", _bad_promo_copy)
-        with pytest.raises(DraftIntegrityError, match="Promoted artifact hash"):
-            promote_draft(rpath5, destination_dir=tmp_path / "dest5_bad")
-
-        monkeypatch.setattr(draft_staging.shutil, "copy2", real_copy2)
+        staged5.write_bytes(orig_bytes5)
         promoted5 = promote_draft(rpath5, destination_dir=tmp_path / "dest5_ok")
         assert promoted5.promoted_artifact_path is not None
 
@@ -749,12 +762,15 @@ class TestDraftStagingLifecycleAndIntegrity:
             with pytest.raises(exc_type):
                 DraftStagingReceipt.from_dict(mutated)
 
-    def test_list_staged_drafts_filtering_and_ordering(self, tmp_path: Path) -> None:
+    def test_list_staged_drafts_filtering_and_ordering(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         # Non-existent dir returns []
         assert list_staged_drafts(tmp_path / "does_not_exist") == []
 
         staging = tmp_path / "staging"
-        staging.mkdir()
+        staging.mkdir(mode=0o700)
+        staging.chmod(0o700)
         assert list_staged_drafts(staging) == []
 
         # Invalid status_filter raises ValueError
@@ -764,15 +780,24 @@ class TestDraftStagingLifecycleAndIntegrity:
         # Stage three drafts with controlled timestamps and statuses
         src = tmp_path / "payload.json"
         src.write_text('{"x": 1}', encoding="utf-8")
-        _, r1_path = stage_draft(src, target_system="benchling", staging_dir=staging)
-        _, r2_path = stage_draft(src, target_system="benchling", staging_dir=staging)
-        _, r3_path = stage_draft(src, target_system="benchling", staging_dir=staging)
-
-        # Give deterministic distinct timestamps
-        for idx, rp in enumerate([r1_path, r2_path, r3_path], start=1):
-            d = json.loads(rp.read_text(encoding="utf-8"))
-            d["created_at_utc"] = f"2026-01-0{idx}T00:00:00Z"
-            rp.write_text(json.dumps(d), encoding="utf-8")
+        timestamps = iter(
+            [
+                "2026-01-01T00:00:00Z",
+                "2026-01-02T00:00:00Z",
+                "2026-01-03T00:00:00Z",
+            ]
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(draft_staging, "_now_utc_iso", lambda: next(timestamps))
+            _, r1_path = stage_draft(
+                src, target_system="benchling", staging_dir=staging
+            )
+            _, r2_path = stage_draft(
+                src, target_system="benchling", staging_dir=staging
+            )
+            _, r3_path = stage_draft(
+                src, target_system="benchling", staging_dir=staging
+            )
 
         record_sign_off(
             r2_path, decision="approve", reviewer="a@example.org", rationale="ok"
@@ -799,6 +824,84 @@ class TestDraftStagingLifecycleAndIntegrity:
         rejected_rows = list_staged_drafts(staging, status_filter=STATUS_REJECTED)
         assert len(rejected_rows) == 1
         assert rejected_rows[0]["status"] == STATUS_REJECTED
+
+    def test_list_staged_drafts_rejects_symlinks_fail_closed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        external = tmp_path / "external_0700"
+        external.mkdir(mode=0o700)
+        external.chmod(0o700)
+        src = tmp_path / "payload.json"
+        src.write_text('{"x": 1}', encoding="utf-8")
+        _, ext_receipt = stage_draft(
+            src, target_system="benchling", staging_dir=external
+        )
+
+        # 1. Symlinked staging_dir pointing to a valid 0700 directory
+        link_staging = tmp_path / "staging_link"
+        link_staging.symlink_to(external)
+        with pytest.raises(DraftIntegrityError, match="symlink"):
+            list_staged_drafts(link_staging)
+
+        # 2. Dangling symlink as staging_dir fails closed (never returns [])
+        dangling_staging = tmp_path / "dangling_staging"
+        dangling_staging.symlink_to(tmp_path / "does_not_exist")
+        with pytest.raises(DraftIntegrityError, match="symlink"):
+            list_staged_drafts(dangling_staging)
+
+        # 3. Symlinked ancestor of staging_dir
+        ancestor_parent = tmp_path / "real_parent"
+        (ancestor_parent / "staged").mkdir(parents=True, mode=0o700)
+        ancestor_parent.chmod(0o700)
+        (ancestor_parent / "staged").chmod(0o700)
+        link_parent = tmp_path / "link_parent"
+        link_parent.symlink_to(ancestor_parent)
+        with pytest.raises(DraftIntegrityError, match="symlink"):
+            list_staged_drafts(link_parent / "staged")
+
+        # 4. Top-level symlinked *.receipt.json pointing to external 0700 receipt
+        staging_top = tmp_path / "staging_top"
+        staging_top.mkdir(mode=0o700)
+        staging_top.chmod(0o700)
+        (staging_top / "linked.receipt.json").symlink_to(ext_receipt)
+        with pytest.raises(DraftIntegrityError, match="symlink"):
+            list_staged_drafts(staging_top)
+
+        # 5. Symlinked subdirectory pointing to external 0700 receipt directory
+        staging_sub = tmp_path / "staging_sub"
+        staging_sub.mkdir(mode=0o700)
+        staging_sub.chmod(0o700)
+        (staging_sub / "linked_dir").symlink_to(ext_receipt.parent)
+        with pytest.raises(DraftIntegrityError, match="symlink"):
+            list_staged_drafts(staging_sub)
+
+        # 6. Nested symlinked *.receipt.json inside a real subdirectory
+        staging_nested = tmp_path / "staging_nested"
+        nested_sub = staging_nested / "draft-real"
+        nested_sub.mkdir(parents=True, mode=0o700)
+        staging_nested.chmod(0o700)
+        nested_sub.chmod(0o700)
+        (nested_sub / "evil.receipt.json").symlink_to(ext_receipt)
+        with pytest.raises(DraftIntegrityError, match="symlink"):
+            list_staged_drafts(staging_nested)
+
+        # 7. Real non-symlink staging directory succeeds and preserves unresolved receipt_path
+        rows = list_staged_drafts(external)
+        assert len(rows) == 1
+        assert rows[0]["receipt_path"] == str(ext_receipt)
+
+        # 8. Non-dir_fd fallback works cleanly even when O_DIRECTORY/O_NOFOLLOW are absent
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                draft_staging.figure_waiver, "_POSIX_PINNED_DIR_SUPPORTED", False
+            )
+            mp.delattr(draft_staging.os, "O_DIRECTORY", raising=False)
+            mp.delattr(draft_staging.os, "O_NOFOLLOW", raising=False)
+            fallback_rows = list_staged_drafts(external)
+            assert len(fallback_rows) == 1
+            assert fallback_rows[0]["receipt_path"] == str(ext_receipt)
+            with pytest.raises(DraftIntegrityError, match="symlink"):
+                list_staged_drafts(staging_sub)
 
 
 # =============================================================================
@@ -847,7 +950,11 @@ class TestOaseCollabUtilities:
                 '  {"id": 2, "nested": {"k": "v"}}  ',
             ]
         )
-        parsed = parse_ndjson_records(raw)
+        # Fail-closed by default (strict=True) on malformed JSON lines
+        with pytest.raises(ValueError, match="Malformed NDJSON record"):
+            parse_ndjson_records(raw)
+        # Explicit lenient mode (strict=False) skips malformed/non-object lines
+        parsed = parse_ndjson_records(raw, strict=False)
         assert parsed == [
             {"id": 1, "kind": "ok"},
             {"id": 2, "nested": {"k": "v"}},
@@ -1453,11 +1560,16 @@ class TestPortableArchiveSecretsAndPaths:
             assert sample_value not in str(err)
             assert expected_rule in str(err)
 
-        # Clean text, empty bytes, NUL binary, non-text invalid UTF-8
+        # Clean text, empty bytes, clean binary PNG/non-UTF-8; NUL/non-UTF-8 secret evasion is caught
         assert scan_bytes_for_secrets("clean.md", b"Safe content only.\n") == []
         assert scan_bytes_for_secrets("empty.txt", b"") == []
-        assert scan_bytes_for_secrets("img.png", b"\x00AI" + b"za" + b"A" * 35) == []
+        assert (
+            scan_bytes_for_secrets("img.png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+            == []
+        )
         assert scan_bytes_for_secrets("blob.bin", b"\xff\xfe\xfd") == []
+        nul_evasion = scan_bytes_for_secrets("img.png", b"\x00AI" + b"za" + b"A" * 35)
+        assert [f.rule_name for f in nul_evasion] == ["google_api_key"]
 
         # Text extension with invalid UTF-8 byte still scanned via errors="replace"
         secret_sample = "AK" + "IA" + "1" * 16

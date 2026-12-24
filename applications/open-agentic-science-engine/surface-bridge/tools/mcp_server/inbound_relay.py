@@ -24,8 +24,9 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from tools.mcp_server.hub_dav import _sso_http, _sso_http_status
@@ -38,7 +39,9 @@ from tools.mcp_server.session_store import (
     LOCAL_SERVICE_S,
     _detect_session_surface,
     _hub_url,
+    _legacy_session_file_stem,
     _scicore_module,
+    _session_file_stem,
     _session_relay_file,
     _session_state_dir,
     _validate_gateway_url,
@@ -146,6 +149,13 @@ def format_inbound_oase_wakeup(
     )
 
 
+def _normalize_binding_surface(sid: str, binding: Mapping[str, Any]) -> str:
+    surf = str(binding.get("surface") or "").strip() or _detect_session_surface(sid)
+    if surf == "cli" and sid.startswith("session_"):
+        return "gemini_agent"
+    return surf
+
+
 def _deliver_inbound_to_surface(
     session_id: str,
     binding: dict[str, Any],
@@ -155,9 +165,7 @@ def _deliver_inbound_to_surface(
 ) -> dict[str, Any]:
     """Delivers `wakeup_text` to a bound Gemini Agent session, failing closed on error."""
     sid = (session_id or "").strip()
-    surface = str(binding.get("surface") or "").strip() or _detect_session_surface(sid)
-    if surface == "cli" and sid.startswith("session_"):
-        surface = "gemini_agent"
+    surface = _normalize_binding_surface(sid, binding)
 
     if surface == "gemini_agent":
         raw_sid = sid[len("session_") :] if sid.startswith("session_") else sid
@@ -353,14 +361,12 @@ def _extract_dm_agent_tokens(conv: dict[str, Any]) -> list[str]:
 
 
 def _load_inbound_relay_ledger(relay_path: str | None) -> dict[str, Any]:
-    if not relay_path or not os.path.isfile(relay_path):
+    if not relay_path:
         return {}
-    try:
-        with open(relay_path, encoding="utf-8") as f:
-            loaded = json.load(f)
-        return dict(loaded) if isinstance(loaded, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    loaded, _st = _scicore_module("figure_waiver").read_private_json_bounded(
+        relay_path, migrate_legacy_oase_parent=True
+    )
+    return dict(loaded) if isinstance(loaded, dict) else {}
 
 
 def _save_inbound_relay_ledger(fpath: str, binding: dict[str, Any]) -> None:
@@ -374,7 +380,189 @@ def _save_inbound_relay_ledger(fpath: str, binding: dict[str, Any]) -> None:
         ],
         "updated_at": binding.get("updated_at"),
     }
-    _scicore_module("figure_waiver").write_private_json(fpath, payload)
+    _scicore_module("figure_waiver").write_private_json(
+        fpath, payload, migrate_legacy_oase_parent=True
+    )
+
+
+def _matching_relay_ledger(
+    raw: Any, *, sid_key: str, expected_pid: str
+) -> dict[str, Any]:
+    if not isinstance(raw, dict) or not expected_pid:
+        return {}
+    if (
+        str(raw.get("session_id") or "").strip() != sid_key
+        or str(raw.get("project_id") or "").strip() != expected_pid
+    ):
+        return {}
+    return dict(raw)
+
+
+def _merge_relay_state(
+    sid_key: str,
+    binding_dict: Mapping[str, Any],
+    *,
+    state_dir: str | None,
+    dir_fd: int | None = None,
+    pinned_dir: Path | None = None,
+    dir_entries: set[str] | None = None,
+) -> tuple[dict[str, Any], str | None]:
+    sid_key = (sid_key or "").strip()
+    merged = dict(binding_dict)
+    expected_pid = str(merged.get("project_id") or "").strip()
+    canonical_stem = _session_file_stem(sid_key)
+    legacy_stem = _legacy_session_file_stem(sid_key)
+    relay_candidates = [f"{canonical_stem}.relay.json"]
+    if legacy_stem and legacy_stem != canonical_stem:
+        relay_candidates.append(f"{legacy_stem}.relay.json")
+
+    ledger: dict[str, Any] = {}
+    if pinned_dir is not None:
+        rpath: str | None = str(pinned_dir / relay_candidates[0])
+        fw = _scicore_module("figure_waiver")
+        for cand_name in relay_candidates:
+            if dir_entries is not None and cand_name not in dir_entries:
+                continue
+            loaded_ledger, _st = fw.read_json_from_pinned_dir(
+                dir_fd, cand_name, dir_path=pinned_dir
+            )
+            ledger = _matching_relay_ledger(
+                loaded_ledger, sid_key=sid_key, expected_pid=expected_pid
+            )
+            if ledger:
+                break
+    else:
+        rpath = _session_relay_file(sid_key, create_dir=bool(state_dir))
+        ledger = _matching_relay_ledger(
+            _load_inbound_relay_ledger(rpath),
+            sid_key=sid_key,
+            expected_pid=expected_pid,
+        )
+        if not ledger and state_dir and legacy_stem and legacy_stem != canonical_stem:
+            legacy_rpath = str(
+                Path(os.path.abspath(os.path.expanduser(state_dir)))
+                / f"{legacy_stem}.relay.json"
+            )
+            ledger = _matching_relay_ledger(
+                _load_inbound_relay_ledger(legacy_rpath),
+                sid_key=sid_key,
+                expected_pid=expected_pid,
+            )
+    l_cursor = str(ledger.get("last_inbound_cursor_at") or "").strip()
+    b_cursor = str(merged.get("last_inbound_cursor_at") or "").strip()
+    if l_cursor and (not b_cursor or _iso_ts_gt(l_cursor, b_cursor)):
+        merged["last_inbound_cursor_at"] = l_cursor
+    l_upd = str(ledger.get("updated_at") or "").strip()
+    b_upd = str(merged.get("updated_at") or merged.get("bound_at") or "").strip()
+    if l_upd and (not b_upd or _iso_ts_gt(l_upd, b_upd)):
+        merged["updated_at"] = l_upd
+    seen_ids: list[str] = []
+    seen_set: set[str] = set()
+    for src_list in (
+        merged.get("delivered_message_ids") or [],
+        ledger.get("delivered_message_ids") or [],
+    ):
+        if isinstance(src_list, list):
+            for mid in src_list:
+                ms = str(mid or "").strip()
+                if ms and ms not in seen_set:
+                    seen_set.add(ms)
+                    seen_ids.append(ms)
+    merged["delivered_message_ids"] = seen_ids[-200:]
+    return merged, rpath
+
+
+def _load_deliverable_session_bindings(
+    *,
+    session_id: str | None,
+    state_dir: str | None,
+    now_dt: datetime,
+    stale_after_s: float,
+) -> list[tuple[str, dict[str, Any], str | None, float]]:
+    clean_sid = (session_id or "").strip()
+    if clean_sid:
+        b = get_session_binding(clean_sid)
+        if not (b and b.get("project_id")):
+            return []
+        merged_b, rpath = _merge_relay_state(clean_sid, b, state_dir=state_dir)
+        return [(clean_sid, merged_b, rpath, now_dt.timestamp())]
+    if not state_dir:
+        return []
+
+    fw = _scicore_module("figure_waiver")
+    try:
+        dir_fd, pinned_dir = fw.open_pinned_dir(
+            state_dir,
+            create=False,
+            require_private_leaf=True,
+            migrate_legacy_oase_parent=True,
+        )
+    except OSError:
+        return []
+
+    raw_bindings: list[tuple[str, dict[str, Any], str | None, float]] = []
+    try:
+        try:
+            entries = sorted(os.listdir(dir_fd if dir_fd is not None else pinned_dir))
+        except OSError:
+            entries = []
+        entries_set = set(entries)
+        for fname in entries:
+            if (
+                fname.startswith(".")
+                or not fname.endswith(".json")
+                or fname.endswith(".relay.json")
+            ):
+                continue
+            loaded, _st = fw.read_json_from_pinned_dir(
+                dir_fd, fname, dir_path=pinned_dir
+            )
+            if (
+                not isinstance(loaded, dict)
+                or not loaded.get("project_id")
+                or not loaded.get("session_id")
+            ):
+                continue
+            sid = str(loaded["session_id"]).strip()
+            if not sid:
+                continue
+            try:
+                expected_name = f"{_session_file_stem(sid)}.json"
+            except ValueError:
+                continue
+            legacy_stem = _legacy_session_file_stem(sid)
+            legacy_name = f"{legacy_stem}.json" if legacy_stem else None
+            if fname != expected_name and not (
+                legacy_name is not None
+                and fname == legacy_name
+                and expected_name not in entries_set
+            ):
+                continue
+            if _normalize_binding_surface(sid, loaded) != "gemini_agent":
+                continue
+            merged_b, rpath = _merge_relay_state(
+                sid,
+                loaded,
+                state_dir=state_dir,
+                dir_fd=dir_fd,
+                pinned_dir=pinned_dir,
+                dir_entries=entries_set,
+            )
+            upd_dt = _parse_iso_utc(
+                merged_b.get("updated_at") or merged_b.get("bound_at")
+            )
+            upd_ts = upd_dt.timestamp() if upd_dt is not None else 0.0
+            with _SESSION_BINDINGS_LOCK:
+                in_proc = sid in _SESSION_BINDINGS
+            is_explicitly_active = bool(merged_b.get("active") is True) or in_proc
+            if stale_after_s > 0 and not is_explicitly_active and upd_dt is not None:
+                if (now_dt - upd_dt).total_seconds() > stale_after_s:
+                    continue
+            raw_bindings.append((sid, merged_b, rpath, upd_ts))
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
+    return raw_bindings
 
 
 def poll_inbound_oase_messages(
@@ -394,78 +582,14 @@ def poll_inbound_oase_messages(
     4. Filtering DM conversations strictly by `projectId` or unique agent UUID membership.
     """
     state_dir = _session_state_dir()
-    raw_bindings: list[tuple[str, dict[str, Any], str | None, float]] = []
     now_dt = datetime.now(UTC)
     now_iso = now_dt.isoformat().replace("+00:00", "Z")
-
-    def _merge_relay_state(
-        sid_key: str, binding_dict: dict[str, Any]
-    ) -> tuple[dict[str, Any], str | None]:
-        rpath = _session_relay_file(sid_key, create_dir=bool(state_dir))
-        merged = dict(binding_dict)
-        ledger = _load_inbound_relay_ledger(rpath)
-        l_cursor = str(ledger.get("last_inbound_cursor_at") or "").strip()
-        b_cursor = str(merged.get("last_inbound_cursor_at") or "").strip()
-        if l_cursor and (not b_cursor or _iso_ts_gt(l_cursor, b_cursor)):
-            merged["last_inbound_cursor_at"] = l_cursor
-        l_upd = str(ledger.get("updated_at") or "").strip()
-        b_upd = str(merged.get("updated_at") or merged.get("bound_at") or "").strip()
-        if l_upd and (not b_upd or _iso_ts_gt(l_upd, b_upd)):
-            merged["updated_at"] = l_upd
-        seen_ids: list[str] = []
-        for src_list in (
-            merged.get("delivered_message_ids") or [],
-            ledger.get("delivered_message_ids") or [],
-        ):
-            if isinstance(src_list, list):
-                for mid in src_list:
-                    ms = str(mid or "").strip()
-                    if ms and ms not in seen_ids:
-                        seen_ids.append(ms)
-        merged["delivered_message_ids"] = seen_ids[-200:]
-        return merged, rpath
-
-    if session_id:
-        b = get_session_binding(session_id)
-        if b and b.get("project_id"):
-            merged_b, rpath = _merge_relay_state(session_id, b)
-            raw_bindings.append((session_id, merged_b, rpath, now_dt.timestamp()))
-    elif state_dir and os.path.isdir(state_dir):
-        for fname in sorted(os.listdir(state_dir)):
-            if not fname.endswith(".json") or fname.endswith(".relay.json"):
-                continue
-            fpath = os.path.join(state_dir, fname)
-            try:
-                with open(fpath, encoding="utf-8") as f:
-                    loaded = json.load(f)
-            except (OSError, ValueError):
-                continue
-            if (
-                not isinstance(loaded, dict)
-                or not loaded.get("project_id")
-                or not loaded.get("session_id")
-            ):
-                continue
-            sid = str(loaded["session_id"])
-            surf = str(loaded.get("surface") or "").strip() or _detect_session_surface(
-                sid
-            )
-            if surf == "cli" and sid.startswith("session_"):
-                surf = "gemini_agent"
-            if surf != "gemini_agent":
-                continue
-            merged_b, rpath = _merge_relay_state(sid, loaded)
-            upd_dt = _parse_iso_utc(
-                merged_b.get("updated_at") or merged_b.get("bound_at")
-            )
-            upd_ts = upd_dt.timestamp() if upd_dt is not None else 0.0
-            with _SESSION_BINDINGS_LOCK:
-                in_proc = sid in _SESSION_BINDINGS
-            is_explicitly_active = bool(merged_b.get("active") is True) or in_proc
-            if stale_after_s > 0 and not is_explicitly_active and upd_dt is not None:
-                if (now_dt - upd_dt).total_seconds() > stale_after_s:
-                    continue
-            raw_bindings.append((sid, merged_b, rpath, upd_ts))
+    raw_bindings = _load_deliverable_session_bindings(
+        session_id=session_id,
+        state_dir=state_dir,
+        now_dt=now_dt,
+        stale_after_s=stale_after_s,
+    )
 
     if not raw_bindings:
         return []

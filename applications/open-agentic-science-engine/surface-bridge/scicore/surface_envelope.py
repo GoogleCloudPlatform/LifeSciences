@@ -44,8 +44,8 @@ _STATUS_TOKEN_RE = re.compile(
 )
 _METRIC_KV_RE = re.compile(
     r"(?<![A-Za-z0-9_:/.-])([A-Za-z][A-Za-z0-9_./%-]{1,39})\s*=\s*"
-    r"([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?:\s*(?:%|nM|uM|pM|mM|mg/kg|kcal/mol|ms|s|h))?"
-    r"|PASS|FAIL|GATE_REQUIRED|SCIENTIFICALLY_ACCEPTED|SUPPORTED|PARTIALLY_SUPPORTED)(?![A-Za-z0-9_])"
+    r"([+\-\u2212]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+\-\u2212]?\d+)?(?:\s*(?:%|nM|uM|pM|mM|mg/kg|kcal/mol|ms|s|h))?"
+    r"|PASS|FAIL|GATE_REQUIRED|SCIENTIFICALLY_ACCEPTED|SUPPORTED|PARTIALLY_SUPPORTED)(?![A-Za-z0-9_])(?![.,]\d)"
 )
 _IGNORED_METRIC_KEYS: set[str] = {
     "project",
@@ -64,6 +64,419 @@ _IGNORED_METRIC_KEYS: set[str] = {
     "schema",
     "version",
 }
+_ENVELOPE_META_GATE_LABELS: dict[str, str] = {
+    "agent": "Reporting Agent",
+    "work_order_id": "Work Order ID",
+    "sha256_verbatim": "Verbatim SHA-256",
+    "project_id": "Project ID",
+    "program_slug": "Program",
+    "timestamp_utc": "Timestamp (UTC)",
+}
+_SAFE_AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$")
+_ISO_UTC_TS_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$"
+)
+_SIGN_CHARS = frozenset("-+\u2212")
+_CURRENCY_PREFIX_CHARS = frozenset("$€£¥")
+_NUMERIC_PREFIX_BLOCK_CHARS = frozenset("<>≤≥±~≠≈≪≫≮≯≰≱")
+_UNARY_SIGN_PRECEDERS = frozenset("=:(,;[")
+_ASCII_DIGITS = frozenset("0123456789")
+
+
+def _is_word_char(ch: str) -> bool:
+    return ch == "_" or ch.isalnum()
+
+
+def _is_token_edge_char(ch: str) -> bool:
+    return _is_word_char(ch) or ch in (".", ",") or ch in _SIGN_CHARS
+
+
+def _ends_with_sci_exponent_prefix(val: str) -> bool:
+    """Return True if *val* ends with a numeric scientific-notation mantissa + ``e``/``E``."""
+    if len(val) < 2 or val[-1] not in ("e", "E"):
+        return False
+    return val[-2] in _ASCII_DIGITS or (
+        val[-2] == "." and len(val) >= 3 and val[-3] in _ASCII_DIGITS
+    )
+
+
+def _starts_with_numeric_literal(val: str) -> bool:
+    """Return True if *val* begins with an optional sign, optional currency, and digit/decimal."""
+    if not val:
+        return False
+    idx = 1 if val[0] in _SIGN_CHARS else 0
+    if idx >= len(val):
+        return False
+    ch = val[idx]
+    if ch in _ASCII_DIGITS:
+        return True
+    if ch == "." and idx + 1 < len(val) and val[idx + 1] in _ASCII_DIGITS:
+        return True
+    return (
+        ch in _CURRENCY_PREFIX_CHARS
+        and idx + 1 < len(val)
+        and val[idx + 1] in _ASCII_DIGITS
+    )
+
+
+def _left_boundary_blocked(
+    corpus: str,
+    idx: int,
+    *,
+    starts_with_digit: bool,
+    starts_numeric: bool,
+    starts_with_eq: bool,
+) -> bool:
+    if idx <= 0:
+        return False
+    prev = corpus[idx - 1]
+    if starts_with_eq:
+        return prev in ("<", ">", "!", "=")
+    if _is_word_char(prev) or prev == "." or prev in _SIGN_CHARS:
+        return True
+    if (
+        starts_with_digit
+        and prev == ","
+        and idx >= 2
+        and corpus[idx - 2] in _ASCII_DIGITS
+    ):
+        return True
+    if not starts_numeric:
+        return False
+    k = idx - 1
+    crossed_currency = False
+    if k >= 0 and corpus[k] in _CURRENCY_PREFIX_CHARS:
+        crossed_currency = True
+        k -= 1
+    if crossed_currency and k >= 0 and corpus[k] in _SIGN_CHARS:
+        return True
+    while k >= 0 and corpus[k] in (" ", "\t"):
+        k -= 1
+    if k < 0:
+        return False
+    ch = corpus[k]
+    if ch in _NUMERIC_PREFIX_BLOCK_CHARS:
+        # Exclude prose arrows (`->`, `=>`) so e.g. `IC50 -> 10 nM` is not falsely blocked.
+        if ch == ">" and k >= 1 and corpus[k - 1] in ("-", "="):
+            return False
+        return True
+    if ch == "=" and k >= 1 and corpus[k - 1] in ("<", ">", "!"):
+        return True
+    if ch == "\u2212":
+        return True
+    if ch in ("-", "+"):
+        # Block space-separated unary sign (`net_delta = - $50M`) without flagging prose dashes (`A - 10 nM`).
+        j = k - 1
+        while j >= 0 and corpus[j] in (" ", "\t"):
+            j -= 1
+        if j < 0 or corpus[j] in _UNARY_SIGN_PRECEDERS:
+            return True
+    return False
+
+
+def _right_boundary_blocked(
+    corpus: str, end: int, *, ends_with_digit: bool, sci_prefix: bool
+) -> bool:
+    corpus_len = len(corpus)
+    if end >= corpus_len:
+        return False
+    nxt = corpus[end]
+    if _is_word_char(nxt):
+        return True
+    has_next_digit = end + 1 < corpus_len and corpus[end + 1] in _ASCII_DIGITS
+    if nxt == "." and has_next_digit:
+        return True
+    if ends_with_digit and nxt == "," and has_next_digit:
+        return True
+    return sci_prefix and nxt in _SIGN_CHARS and has_next_digit
+
+
+def _token_grounded(val: str, corpus: str) -> bool:
+    """Return True if *val* occurs in *corpus* on Unicode/numeric token boundaries."""
+    if not val:
+        return False
+    first = val[0]
+    last = val[-1]
+    starts_with_eq = first == "="
+    check_left = (
+        _is_token_edge_char(first) or first in _CURRENCY_PREFIX_CHARS or starts_with_eq
+    )
+    check_right = _is_token_edge_char(last)
+    if not check_left and not check_right:
+        return val in corpus
+    starts_with_digit = first in _ASCII_DIGITS
+    ends_with_digit = last in _ASCII_DIGITS
+    starts_numeric = _starts_with_numeric_literal(val)
+    sci_prefix = _ends_with_sci_exponent_prefix(val)
+    val_len = len(val)
+    pos = 0
+    while (idx := corpus.find(val, pos)) >= 0:
+        pos = idx + 1
+        if check_left and _left_boundary_blocked(
+            corpus,
+            idx,
+            starts_with_digit=starts_with_digit,
+            starts_numeric=starts_numeric,
+            starts_with_eq=starts_with_eq,
+        ):
+            continue
+        if check_right and _right_boundary_blocked(
+            corpus,
+            idx + val_len,
+            ends_with_digit=ends_with_digit,
+            sci_prefix=sci_prefix,
+        ):
+            continue
+        return True
+    return False
+
+
+def _validate_context_gate_field(
+    field_name: str,
+    gf_s: str,
+    *,
+    envelope: dict[str, Any],
+    auth_val: str | None,
+    combined_corpus: str,
+) -> bool:
+    env_val = str(envelope.get(field_name) or "").strip()
+    if auth_val is not None:
+        return bool(auth_val) and gf_s == auth_val and env_val == auth_val
+    return bool(env_val) and gf_s == env_val and _token_grounded(gf_s, combined_corpus)
+
+
+def _validate_metadata_gate_field(
+    gf_k: str,
+    gf_v: Any,
+    *,
+    label_clean: str,
+    envelope: dict[str, Any],
+    expected_sha: str,
+    auth_project_id: str | None,
+    auth_program_slug: str | None,
+    combined_corpus: str,
+) -> dict[str, Any] | None:
+    if gf_v is None or isinstance(gf_v, (bool, dict, list)):
+        return {
+            "kind": "gate_field",
+            "key": gf_k,
+            "value": gf_v,
+            "reason": "metadata gate_field has missing or non-scalar value",
+        }
+    gf_s = str(gf_v).strip()
+    expected_label = _ENVELOPE_META_GATE_LABELS[gf_k]
+    if label_clean and label_clean not in (expected_label, gf_k):
+        return {
+            "kind": "gate_field",
+            "key": gf_k,
+            "label": label_clean,
+            "value": gf_s,
+            "reason": f"metadata gate_field {gf_k!r} has unexpected label {label_clean!r}",
+        }
+    if not gf_s:
+        return {
+            "kind": "gate_field",
+            "key": gf_k,
+            "value": gf_s,
+            "reason": f"metadata gate_field {gf_k!r} has empty value",
+        }
+    if gf_k == "sha256_verbatim":
+        if gf_s != expected_sha:
+            return {
+                "kind": "gate_field",
+                "key": gf_k,
+                "value": gf_s,
+                "reason": "metadata gate_field 'sha256_verbatim' does not match verbatim SHA-256",
+            }
+        return None
+    if gf_k == "agent":
+        clean_env_agent = _clean_agent_name(envelope.get("agent"))
+        if (
+            not clean_env_agent
+            or _clean_agent_name(gf_s) != clean_env_agent
+            or gf_s != clean_env_agent
+            or not _SAFE_AGENT_ID_RE.match(clean_env_agent)
+        ):
+            return {
+                "kind": "gate_field",
+                "key": gf_k,
+                "value": gf_s,
+                "reason": "metadata gate_field 'agent' does not match validated envelope agent",
+            }
+        return None
+    if gf_k == "work_order_id":
+        raw_wo = envelope.get("work_order_id")
+        if raw_wo is not None and not isinstance(raw_wo, str):
+            return {
+                "kind": "gate_field",
+                "key": gf_k,
+                "value": gf_s,
+                "reason": "envelope 'work_order_id' must be a string or null",
+            }
+        expected_wo = (raw_wo or "").strip() or "UNSPECIFIED"
+        if gf_s != expected_wo:
+            return {
+                "kind": "gate_field",
+                "key": gf_k,
+                "value": gf_s,
+                "reason": "metadata gate_field 'work_order_id' does not match authoritative envelope field",
+            }
+        return None
+    if gf_k == "timestamp_utc":
+        env_ts = str(envelope.get("timestamp_utc") or "").strip()
+        if not env_ts or gf_s != env_ts or not _ISO_UTC_TS_RE.match(gf_s):
+            return {
+                "kind": "gate_field",
+                "key": gf_k,
+                "value": gf_s,
+                "reason": "metadata gate_field 'timestamp_utc' must be an ISO-8601 UTC timestamp matching envelope",
+            }
+        return None
+    if gf_k == "project_id":
+        if not _validate_context_gate_field(
+            "project_id",
+            gf_s,
+            envelope=envelope,
+            auth_val=auth_project_id,
+            combined_corpus=combined_corpus,
+        ):
+            return {
+                "kind": "gate_field",
+                "key": gf_k,
+                "value": gf_s,
+                "reason": "metadata gate_field 'project_id' is not verified against authoritative project context",
+            }
+        return None
+    if gf_k == "program_slug":
+        if not _validate_context_gate_field(
+            "program_slug",
+            gf_s,
+            envelope=envelope,
+            auth_val=auth_program_slug,
+            combined_corpus=combined_corpus,
+        ):
+            return {
+                "kind": "gate_field",
+                "key": gf_k,
+                "value": gf_s,
+                "reason": "metadata gate_field 'program_slug' is not verified against authoritative program context",
+            }
+        return None
+    return None
+
+
+def _validate_grounded_item(
+    kind: str,
+    *,
+    key: str,
+    label: str,
+    value: str,
+    corpus: str,
+    unit: str = "",
+    required_fields: frozenset[str] = frozenset({"value"}),
+) -> dict[str, Any] | None:
+    """Verify key, label, value, and optional unit against *corpus* on token boundaries."""
+    val_ok = _token_grounded(value, corpus)
+    unit_ok = (not unit) or _token_grounded(unit, corpus)
+    is_default_metric = key.lower() == "metric" and label.lower() in ("", "metric")
+    key_ok = (
+        is_default_metric
+        or (not key and "key" not in required_fields)
+        or (bool(key) and _token_grounded(key, corpus))
+    )
+    label_ok = (
+        (not label)
+        or (label == key)
+        or is_default_metric
+        or _token_grounded(label, corpus)
+    )
+    if val_ok and unit_ok and key_ok and label_ok:
+        return None
+    if not val_ok:
+        reason = f"{kind} value not found in verbatim_raw or known_events"
+    elif not unit_ok:
+        reason = f"{kind} unit not found in verbatim_raw or known_events"
+    elif not key_ok:
+        reason = f"{kind} key not found in verbatim_raw or known_events"
+    else:
+        reason = f"{kind} label not found in verbatim_raw or known_events"
+    entry: dict[str, Any] = {
+        "kind": kind,
+        "key": key,
+        "label": label or None,
+        "value": value,
+        "reason": reason,
+    }
+    if unit:
+        entry["unit"] = unit
+    return entry
+
+
+def _validate_content_gate_field(
+    gf_k: str,
+    gf_v: Any,
+    *,
+    label_clean: str,
+    combined_corpus: str,
+) -> dict[str, Any] | None:
+    if gf_v is None or isinstance(gf_v, (bool, dict, list)):
+        return {
+            "kind": "gate_field",
+            "key": gf_k,
+            "value": gf_v,
+            "reason": "gate_field has missing or non-scalar value",
+        }
+    gf_s = str(gf_v).strip()
+    if not gf_s:
+        return {
+            "kind": "gate_field",
+            "key": gf_k,
+            "value": gf_s,
+            "reason": "gate_field has empty value",
+        }
+    return _validate_grounded_item(
+        "gate_field",
+        key=gf_k,
+        label=label_clean,
+        value=gf_s,
+        corpus=combined_corpus,
+        required_fields=frozenset({"value", "key"}),
+    )
+
+
+def _validate_metric_entry(
+    m_obj: dict[str, Any], *, combined_corpus: str
+) -> dict[str, Any] | None:
+    raw_key = str(m_obj.get("key") or "").strip()
+    raw_label = str(m_obj.get("label") or "").strip()
+    m_key = raw_key or raw_label
+    raw_val = m_obj.get("value")
+    if raw_val is None or isinstance(raw_val, (bool, dict, list)):
+        return {
+            "kind": "metric",
+            "key": m_key,
+            "value": raw_val,
+            "reason": "metric has missing or non-scalar value",
+        }
+    m_val = str(raw_val).strip()
+    raw_unit = m_obj.get("unit")
+    if raw_unit is not None and isinstance(raw_unit, (bool, dict, list)):
+        return {
+            "kind": "metric",
+            "key": m_key,
+            "unit": raw_unit,
+            "value": m_val,
+            "reason": "metric unit has non-scalar value",
+        }
+    m_unit = str(raw_unit).strip() if raw_unit is not None else ""
+    return _validate_grounded_item(
+        "metric",
+        key=m_key,
+        label=raw_label,
+        value=m_val,
+        unit=m_unit,
+        corpus=combined_corpus,
+    )
 
 
 def _now_utc_iso() -> str:
@@ -482,6 +895,8 @@ def sanitize_human_view(
     *,
     known_agents: Iterable[str] | None = None,
     known_events: Iterable[Any] | None = None,
+    expected_project_id: str | None = None,
+    expected_program_slug: str | None = None,
 ) -> dict[str, Any]:
     """Anti-hallucination verifier (`swarm_board` `sanitizeView` pattern).
 
@@ -533,114 +948,151 @@ def sanitize_human_view(
                 }
             )
 
+    if expected_project_id is not None:
+        exp_pid = str(expected_project_id).strip()
+        env_pid_top = str(envelope.get("project_id") or "").strip()
+        checked_items += 1
+        if env_pid_top != exp_pid:
+            unverified_items.append(
+                {
+                    "kind": "project_id",
+                    "claimed": envelope.get("project_id"),
+                    "expected": exp_pid,
+                    "reason": "envelope project_id does not match expected project context",
+                }
+            )
+
+    if expected_program_slug is not None:
+        exp_slug = str(expected_program_slug).strip()
+        env_slug_top = str(envelope.get("program_slug") or "").strip()
+        checked_items += 1
+        if env_slug_top != exp_slug:
+            unverified_items.append(
+                {
+                    "kind": "program_slug",
+                    "claimed": envelope.get("program_slug"),
+                    "expected": exp_slug,
+                    "reason": "envelope program_slug does not match expected program context",
+                }
+            )
+
     human_view = envelope.get("human_view")
     if not isinstance(human_view, dict):
         human_view = {}
         envelope["human_view"] = human_view
 
-    def _token_grounded(val: str, corpus: str) -> bool:
-        if not val:
-            return False
-        left = r"(?<![A-Za-z0-9_.-])" if re.match(r"[A-Za-z0-9_.]", val[0]) else ""
-        right = (
-            r"(?![A-Za-z0-9_]|(?:\.[0-9]))"
-            if re.match(r"[A-Za-z0-9_.]", val[-1])
-            else ""
-        )
-        return re.search(left + re.escape(val) + right, corpus) is not None
-
     # 1. Verify every metric in human_view["metrics"]
     metrics_list = human_view.get("metrics")
     if isinstance(metrics_list, list):
         for m_obj in metrics_list:
-            if not isinstance(m_obj, dict):
-                continue
-            m_key = str(m_obj.get("key") or m_obj.get("label") or "").strip()
-            m_val = str(
-                m_obj.get("value") if m_obj.get("value") is not None else ""
-            ).strip()
             checked_items += 1
-            val_grounded = _token_grounded(m_val, combined_corpus)
-            key_grounded = (not m_key) or (m_key in combined_corpus)
-            is_ok = bool(val_grounded and key_grounded)
-            m_obj["verified"] = is_ok
-            if not is_ok:
+            if not isinstance(m_obj, dict):
                 unverified_items.append(
                     {
                         "kind": "metric",
-                        "key": m_key,
-                        "value": m_val,
-                        "reason": (
-                            "metric value not found in verbatim_raw or known_events"
-                            if not val_grounded
-                            else "metric key not found in verbatim_raw or known_events"
-                        ),
+                        "key": "",
+                        "value": m_obj,
+                        "reason": "metric entry must be an object",
                     }
                 )
+                continue
+            err = _validate_metric_entry(m_obj, combined_corpus=combined_corpus)
+            m_obj["verified"] = err is None
+            if err is not None:
+                unverified_items.append(err)
+    elif metrics_list is not None:
+        checked_items += 1
+        unverified_items.append(
+            {
+                "kind": "metric",
+                "key": "",
+                "value": metrics_list,
+                "reason": "human_view.metrics must be a list",
+            }
+        )
 
     # 1b. Verify human_view["gate_fields"] (list of {key, value} dicts or dict) if present
     gate_fields = human_view.get("gate_fields")
-    _ENVELOPE_META_GATE_KEYS = frozenset(
-        {
-            "agent",
-            "work_order_id",
-            "sha256_verbatim",
-            "timestamp_utc",
-            "project_id",
-            "program_slug",
-        }
+    auth_project_id = (
+        str(expected_project_id).strip() if expected_project_id is not None else None
     )
+    auth_program_slug = (
+        str(expected_program_slug).strip()
+        if expected_program_slug is not None
+        else None
+    )
+
+    def _check_gate_field(gf_k: str, gf_v: Any, *, gf_label: str | None = None) -> None:
+        nonlocal checked_items
+        checked_items += 1
+        label_clean = str(gf_label or "").strip()
+        if gf_k in _ENVELOPE_META_GATE_LABELS:
+            err = _validate_metadata_gate_field(
+                gf_k,
+                gf_v,
+                label_clean=label_clean,
+                envelope=envelope,
+                expected_sha=expected_sha,
+                auth_project_id=auth_project_id,
+                auth_program_slug=auth_program_slug,
+                combined_corpus=combined_corpus,
+            )
+        else:
+            err = _validate_content_gate_field(
+                gf_k,
+                gf_v,
+                label_clean=label_clean,
+                combined_corpus=combined_corpus,
+            )
+        if err is not None:
+            unverified_items.append(err)
+
     if isinstance(gate_fields, list):
         for gf in gate_fields:
             if not isinstance(gf, dict):
-                continue
-            gf_k = str(gf.get("key") or gf.get("label") or "").strip()
-            gf_v = gf.get("value")
-            if (
-                gf_k in _ENVELOPE_META_GATE_KEYS
-                or gf_v is None
-                or isinstance(gf_v, (bool, dict, list))
-            ):
-                continue
-            gf_s = str(gf_v).strip()
-            if not gf_s:
-                continue
-            checked_items += 1
-            if not _token_grounded(gf_s, combined_corpus):
+                checked_items += 1
                 unverified_items.append(
                     {
                         "kind": "gate_field",
-                        "key": gf_k,
-                        "value": gf_s,
-                        "reason": "gate_field value not found in verbatim_raw or known_events",
+                        "key": "",
+                        "value": gf,
+                        "reason": "gate_field entry must be an object",
                     }
                 )
+                continue
+            raw_key = str(gf.get("key") or "").strip()
+            raw_label = str(gf.get("label") or "").strip()
+            gf_k = raw_key or raw_label
+            _check_gate_field(gf_k, gf.get("value"), gf_label=raw_label or None)
     elif isinstance(gate_fields, dict):
         for gf_k, gf_v in gate_fields.items():
-            if (
-                str(gf_k) in _ENVELOPE_META_GATE_KEYS
-                or gf_v is None
-                or isinstance(gf_v, (bool, dict, list))
-            ):
-                continue
-            gf_s = str(gf_v).strip()
-            if not gf_s:
-                continue
-            checked_items += 1
-            if not _token_grounded(gf_s, combined_corpus):
-                unverified_items.append(
-                    {
-                        "kind": "gate_field",
-                        "key": str(gf_k),
-                        "value": gf_s,
-                        "reason": "gate_field value not found in verbatim_raw or known_events",
-                    }
-                )
+            _check_gate_field(str(gf_k).strip(), gf_v)
+    elif gate_fields is not None:
+        checked_items += 1
+        unverified_items.append(
+            {
+                "kind": "gate_field",
+                "key": "",
+                "value": gate_fields,
+                "reason": "human_view.gate_fields must be a list or object",
+            }
+        )
 
     # 2. Verify every work_order_id in human_view["work_order_ids"] and envelope["work_order_id"]
     wo_candidates: list[str] = []
-    if envelope.get("work_order_id"):
-        wo_candidates.append(str(envelope["work_order_id"]).strip())
+    raw_env_wo = envelope.get("work_order_id")
+    if raw_env_wo is not None:
+        if not isinstance(raw_env_wo, str):
+            checked_items += 1
+            unverified_items.append(
+                {
+                    "kind": "work_order_id",
+                    "value": raw_env_wo,
+                    "reason": "envelope work_order_id must be a string or null",
+                }
+            )
+        elif raw_env_wo.strip():
+            wo_candidates.append(raw_env_wo.strip())
     if isinstance(human_view.get("work_order_ids"), list):
         for w in human_view["work_order_ids"]:
             w_clean = str(w or "").strip()

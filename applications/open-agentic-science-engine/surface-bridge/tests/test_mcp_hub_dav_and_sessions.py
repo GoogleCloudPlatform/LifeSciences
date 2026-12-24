@@ -1146,6 +1146,21 @@ class TestDavListReadCacheAndNdjson:
         )
 
         # Case 1: 404 -> If-None-Match: *, 412 retry -> 200 with ETag -> If-Match -> 204
+        from scicore import oase_collab
+
+        prev_note = oase_collab.build_scientist_note_record(
+            author="alice@example.org",
+            body="initial note",
+            project_id=PROJ_A,
+            program_slug="prog-a",
+        )
+        new_note = oase_collab.build_scientist_note_record(
+            author="bob@example.org",
+            body="follow-up note",
+            project_id=PROJ_A,
+            program_slug="prog-a",
+        )
+        prev_line = json.dumps(prev_note, sort_keys=True, ensure_ascii=True)
         step = {"n": 0}
         put_headers: list[dict[str, str] | None] = []
 
@@ -1155,7 +1170,7 @@ class TestDavListReadCacheAndNdjson:
             step["n"] += 1
             if step["n"] == 1:
                 return 404, {}, ""
-            return 200, {"etag": '"e-prev"'}, '{"id":0}\n'
+            return 200, {"etag": '"e-prev"'}, prev_line + "\n"
 
         def fake_put(
             url: str,
@@ -1167,16 +1182,22 @@ class TestDavListReadCacheAndNdjson:
             put_headers.append(extra_headers)
             if len(put_headers) == 1:
                 return 412, "precondition failed"
-            assert b'{"id":0}\n{"id": 1}\n' == content_bytes
+            lines = content_bytes.decode("utf-8").splitlines()
+            assert len(lines) == 2
+            assert lines[0] == prev_line
+            written_rec = json.loads(lines[1])
+            assert written_rec["body"] == new_note["body"]
+            assert written_rec["stream_seq"] == 2
+            assert written_rec["prev_record_sha256"] == prev_note["sha256"]
             return 204, ""
 
         monkeypatch.setattr(hub_dav, "_impl_dav_get", fake_get)
         monkeypatch.setattr(hub_dav, "_impl_dav_put", fake_put)
 
         rel = hub_dav._dav_append_ndjson(
-            PROJ_A, "prog-a", "collab/notes.ndjson", {"id": 1}
+            PROJ_A, "prog-a", "program-state/scientist-notes.ndjson", new_note
         )
-        assert rel == "prog-a/collab/notes.ndjson"
+        assert rel == "prog-a/program-state/scientist-notes.ndjson"
         assert put_headers[0] == {"If-None-Match": "*"}
         assert put_headers[1] == {"If-Match": '"e-prev"'}
         assert len(mkcols) == 2
@@ -1185,29 +1206,40 @@ class TestDavListReadCacheAndNdjson:
         monkeypatch.setattr(
             hub_dav, "_impl_dav_put", lambda *a, **kw: (412, "conflict")
         )
+        monkeypatch.setattr(
+            hub_dav,
+            "_impl_dav_get",
+            lambda url, extra=None, timeout=None: (404, {}, ""),
+        )
         with pytest.raises(RuntimeError, match="optimistic concurrency conflict"):
             hub_dav._dav_append_ndjson(
-                PROJ_A, "prog-a", "collab/notes.ndjson", {"id": 2}, max_attempts=2
+                PROJ_A,
+                "prog-retry",
+                "program-state/scientist-notes.ndjson",
+                new_note,
+                max_attempts=2,
             )
 
-        # Collaboration bundle concurrent fetch handles 200 and 404/error
+        # Collaboration bundle concurrent fetch verifies 200 records and handles 404
+        valid_note = oase_collab.build_scientist_note_record(
+            author="alice@example.org",
+            body="check IC50",
+            project_id=PROJ_A,
+            program_slug="prog-bundle",
+        )
+
         def fake_collab_get(
             url: str, extra: Any = None, timeout: Any = None
         ) -> tuple[int, dict[str, str], str]:
             if url.endswith("notes.ndjson"):
-                return (
-                    200,
-                    {},
-                    json.dumps(
-                        {"note_id": "N-1", "author": "alice", "body": "check IC50"}
-                    )
-                    + "\n",
-                )
+                return 200, {}, json.dumps(valid_note) + "\n"
             return 404, {}, ""
 
         monkeypatch.setattr(hub_dav, "_impl_dav_get", fake_collab_get)
-        bundle = hub_dav._fetch_collaboration_bundle_optional(PROJ_A, "prog-a")
+        bundle = hub_dav._fetch_collaboration_bundle_optional(PROJ_A, "prog-bundle")
         assert isinstance(bundle, dict)
+        assert len(bundle["notes"]) == 1
+        assert bundle["integrity_errors"] == {}
 
 
 class TestHubToolsRestAndCli:
@@ -2512,6 +2544,26 @@ class TestSessionStoreLockingAndConfinement:
         with pytest.raises(ValueError, match="LOCAL_PATH_SYMLINK_FORBIDDEN"):
             session_store._collect_local_staged_drafts({"campaign_dir": str(cdir2)})
 
+        # OASE_DRAFT_STAGING_DIR preserves symlinks so list_staged_drafts fails closed
+        ext_stage = tmp_path / "ext_stage"
+        ext_stage.mkdir(mode=0o700)
+        ext_stage.chmod(0o700)
+        env_link = tmp_path / "env_stage_link"
+        env_link.symlink_to(ext_stage)
+        dangling_link = tmp_path / "env_dangling_link"
+        dangling_link.symlink_to(tmp_path / "missing_stage_target")
+        from scicore.draft_staging import DraftIntegrityError
+
+        with monkeypatch.context() as mp:
+            mp.setenv("OASE_DRAFT_STAGING_DIR", str(tmp_path / "not_created_yet"))
+            assert session_store._collect_local_staged_drafts({}) == []
+            mp.setenv("OASE_DRAFT_STAGING_DIR", str(env_link))
+            with pytest.raises(DraftIntegrityError, match="symlink"):
+                session_store._collect_local_staged_drafts({})
+            mp.setenv("OASE_DRAFT_STAGING_DIR", str(dangling_link))
+            with pytest.raises(DraftIntegrityError, match="symlink"):
+                session_store._collect_local_staged_drafts({})
+
 
 # =============================================================================
 # 4. tools/mcp_server/inbound_relay.py
@@ -2686,7 +2738,9 @@ class TestInboundRelay:
         old_cursor = "2026-05-01T12:00:00Z"
 
         # Write a stale session, an older duplicate session for PROJ_A, and a fresh active session for PROJ_A
-        (state_dir / "session_stale.json").write_text(
+        Path(
+            session_store._session_state_file("session_stale", create_dir=True) or ""
+        ).write_text(
             json.dumps(
                 {
                     "session_id": "session_stale",
@@ -2698,7 +2752,9 @@ class TestInboundRelay:
             ),
             encoding="utf-8",
         )
-        (state_dir / "session_older.json").write_text(
+        Path(
+            session_store._session_state_file("session_older", create_dir=True) or ""
+        ).write_text(
             json.dumps(
                 {
                     "session_id": "session_older",
@@ -2711,7 +2767,9 @@ class TestInboundRelay:
             ),
             encoding="utf-8",
         )
-        newest_file = state_dir / "session_newest.json"
+        newest_file = Path(
+            session_store._session_state_file("session_newest", create_dir=True) or ""
+        )
         newest_file.write_text(
             json.dumps(
                 {
@@ -2730,7 +2788,9 @@ class TestInboundRelay:
         # Also drop junk & cli files to verify they are skipped cleanly
         (state_dir / "ignore.txt").write_text("hi", encoding="utf-8")
         (state_dir / "corrupt.json").write_text("{bad", encoding="utf-8")
-        (state_dir / "cli_only.json").write_text(
+        Path(
+            session_store._session_state_file("cli-only", create_dir=True) or ""
+        ).write_text(
             json.dumps(
                 {"session_id": "cli-only", "project_id": PROJ_A, "surface": "cli"}
             ),
@@ -2883,8 +2943,10 @@ class TestInboundRelay:
         assert "ALERT: second" in delivered_payloads[1]["body"]["text"]
         assert len(marked_read) == 2
 
-        # Cursor persisted to dedicated relay ledger (<sid>.relay.json); second poll yields zero duplicate events
-        relay_file = newest_file.with_name(f"{newest_file.stem}.relay.json")
+        # Cursor persisted to collision-free relay ledger; second poll yields zero duplicate events
+        relay_file_str = session_store._session_relay_file("session_newest")
+        assert relay_file_str is not None
+        relay_file = Path(relay_file_str)
         persisted = json.loads(relay_file.read_text(encoding="utf-8"))
         assert persisted["last_inbound_cursor_at"] == "2026-05-01T14:05:00+02:00"
         assert "m-dm-1" in persisted["delivered_message_ids"]
