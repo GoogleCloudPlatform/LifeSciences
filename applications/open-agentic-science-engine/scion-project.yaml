@@ -1,0 +1,150 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+apiVersion: scion.dev/v1alpha2
+kind: ProjectTemplateBundle
+metadata:
+  name: oase
+  displayName: Open Agentic Science Engine (oase)
+  version: 1.0.0
+  description: >-
+    Multi-agent preclinical pharmaceutical R&D orchestration system with
+    single-writer provenance, independent finding validation, Hypex hypothesis
+    tournaments, and human stage gates.
+  authors:
+    - name: Google Cloud Life Sciences
+      url: https://github.com/GoogleCloudPlatform/LifeSciences
+  license: Apache-2.0
+  homepage: https://github.com/GoogleCloudPlatform/LifeSciences/tree/main/applications/open-agentic-science-engine
+  tags:
+    - life-sciences
+    - drug-discovery
+    - oase
+    - multi-agent
+application:
+  mountName: oase
+  path: true
+  platforms:
+    - linux/amd64
+requirements:
+  minScionVersion: 0.5.0-preview.2
+project:
+  sharedDirs:
+    - name: tools
+      read_only: false
+settings:
+  defaultModel: auto
+templates:
+  - slug: admet-dmpk-scientist
+    path: templates/admet-dmpk-scientist
+  - slug: bootstrapper
+    path: templates/bootstrapper
+  - slug: computational-biologist
+    path: templates/computational-biologist
+  - slug: computational-chemist
+    path: templates/computational-chemist
+  - slug: experimental-biologist
+    path: templates/experimental-biologist
+  - slug: finding-validator
+    path: templates/finding-validator
+  - slug: head-of-discovery
+    path: templates/head-of-discovery
+  - slug: hillclimb-verifier
+    path: templates/hillclimb-verifier
+  - slug: hypex-evolution
+    path: templates/hypex-evolution
+  - slug: hypex-generation
+    path: templates/hypex-generation
+  - slug: hypex-meta-review
+    path: templates/hypex-meta-review
+  - slug: hypex-proximity
+    path: templates/hypex-proximity
+  - slug: hypex-reflection
+    path: templates/hypex-reflection
+  - slug: hypex-supervisor
+    path: templates/hypex-supervisor
+  - slug: hypex-tournament
+    path: templates/hypex-tournament
+  - slug: medicinal-chemist
+    path: templates/medicinal-chemist
+  - slug: preclinical-toxicologist
+    path: templates/preclinical-toxicologist
+  - slug: project-curator
+    path: templates/project-curator
+  - slug: regulatory-scientist
+    path: templates/regulatory-scientist
+  - slug: research-operations-controller
+    path: templates/research-operations-controller
+  - slug: science-program-lead
+    path: templates/science-program-lead
+  - slug: scientific-reviewer
+    path: templates/scientific-reviewer
+  - slug: structural-biologist
+    path: templates/structural-biologist
+skills:
+  - slug: admet-property-prediction
+  - slug: artifact-conventions
+  - slug: binding-mode-analysis
+  - slug: bioactivity-landscape
+  - slug: brain-atlas
+  - slug: citation-resolution
+  - slug: citation-verification
+  - slug: competitive-differentiation
+  - slug: compound-identity-resolution
+  - slug: compound-property-profile
+  - slug: debate-protocol
+  - slug: disease-transcriptomics
+  - slug: elo-tournament
+  - slug: evolution-operators
+  - slug: hypex-tool-setup
+  - slug: hypothesis-entry
+  - slug: hypothesis-run-corpus
+  - slug: hypothesis-schema
+  - slug: in-vivo-pk-analysis
+  - slug: literature-search
+  - slug: manufacturing-feasibility
+  - slug: meta-review-protocol
+  - slug: model-organism-phenotype
+  - slug: oase-hillclimb
+  - slug: pocket-druggability
+  - slug: preclinical-safety-assessment
+  - slug: program-state-management
+  - slug: protein-structure-confidence
+  - slug: proximity-protocol
+  - slug: regulatory-variant-effect
+  - slug: review-rubric
+  - slug: run-protocol
+  - slug: safety-screen
+  - slug: sar-series-analysis
+  - slug: single-cell-expression
+  - slug: site-generation
+  - slug: stage1-gate-evaluation
+  - slug: structure-screening
+  - slug: structure-similarity-search
+  - slug: target-genetic-evidence
+  - slug: tissue-expression-profile
+  - slug: tournament-corpus
+envVars:
+  - key: OASE_APP_MOUNT
+    value: /scion-volumes/oase
+    description: Read-only Scion Application mount path for lightweight oase CLI wrappers and templates
+  - key: OASE_SCIENCE_PREFIX
+    value: /opt/oase-science
+    description: Container-baked heavy Python .venv and compiled science binaries (fpocket, vina, hypex, elo)
+  - key: EPO_OPS_CONSUMER_KEY
+    sensitive: true
+    description: Optional European Patent Office OPS v3.2 consumer key for standing patent checks
+  - key: EPO_OPS_CONSUMER_SECRET
+    sensitive: true
+    description: Optional European Patent Office OPS v3.2 consumer secret for standing patent checks
